@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Temponizer -> Pushover + Toast + Mail + SMS + Quick "Intet Svar" (AjourCare)
 // @namespace    ajourcare.dk
-// @version      7.14.40
+// @version      7.14.41
 // @description  Notifikation ved nye indgaaende vikarbeskeder, interesse og IPnordic-opkald, Pushover/Toast, Mail-status, SMS, hurtig telefonregistrering, vikaroverblik og autorisationskontrol.
 // @match        https://ajourcare.temponizer.dk/*
 // @grant        GM_xmlhttpRequest
@@ -25,7 +25,7 @@
 
 (() => {
   'use strict';
-  const TP_VERSION = '7.14.40';
+  const TP_VERSION = '7.14.41';
   const IS_TEST = globalThis.__TP_TEST_MODE__ === true;
 
   const PUSHOVER_CONFIG_KEY = 'tpPushoverAppConfigV1';
@@ -6213,6 +6213,7 @@
       '#tpHandoverPanel button:disabled{opacity:.55;cursor:default}#tpHandoverPanel button[aria-pressed=true],#tpHandoverPanel .tpHoPrimary{background:#185378;color:#fff}',
       '#tpHandoverPanel textarea{display:block;width:100%;margin:5px 0;min-height:84px;resize:vertical}#tpHandoverPanel .tpHoMail,#tpHandoverPanel form{background:#f4f6f7;border-radius:5px;padding:6px 9px;margin:6px 0}',
       '#tpHandoverPanel .tpHoMail p{margin:8px 0}#tpHandoverPanel .tpHoImportant{color:#962b2b;font-weight:bold}#tpHandoverPanel article,#tpHandoverPanel details{border-top:1px solid #d5dce0;padding:7px 0}',
+      '#tpHandoverPanel .tpHoArchiveDate{display:flex;align-items:baseline;justify-content:space-between;gap:6px;flex-wrap:wrap;width:100%;margin-top:5px;text-align:left}',
       '#tpHandoverPanel article article{margin-left:10px;border-left:2px solid #d5dce0;padding-left:8px}#tpHandoverPanel small{color:#475762}#tpHandoverPanel summary{cursor:pointer;color:#174c65}#tpHandoverPanel :focus-visible{outline:2px solid #185378;outline-offset:1px}',
       '#tpHandoverPanel .tpHoDelete{float:right;min-width:30px;padding:1px 5px;color:#59666c;border-color:transparent}#tpHandoverPanel .tpHoDelete:hover{border-color:#bdc8ce}#tpHandoverPanel dialog{width:min(360px,calc(100vw - 24px));max-height:80vh;overflow:auto;padding:16px;border:1px solid #bdc8ce;border-radius:8px;color:#202b31}#tpHandoverPanel dialog::backdrop{background:#17242d55}#tpHandoverPanel dialog blockquote{margin:8px 0;padding-left:8px;border-left:2px solid #bdc8ce;white-space:pre-wrap;overflow-wrap:anywhere;max-height:35vh;overflow:auto}',
       '@media(pointer:coarse){#tpHandoverPanel button,#tpHandoverPanel summary{min-height:44px}#tpHandoverPanel textarea,#tpHandoverPanel input{font-size:16px}}'
@@ -6271,6 +6272,7 @@
       return new Intl.DateTimeFormat('da-DK',{weekday:'long',day:'numeric',month:'long',year:'numeric',timeZone:'UTC'}).format(new Date(value+'T12:00:00Z'));
     }
     const accessError='Adgang til overleveringen i SharePoint blev afvist. Kontrollér, at du er logget ind i Microsoft 365 med din arbejdskonto, og at kontoen har adgang til listen.';
+    const lockedEditor='Overleveringen er låst. Du kan stadig kopiere din tekst.';
     function readError(error) {
       return error?.code==='HANDOVER_ACCESS' || [401,403].includes(error?.status) ? accessError : 'Kunne ikke hente overleveringen. Prøv igen.';
     }
@@ -6506,20 +6508,44 @@
       if (popup.hidden || editor || view === 'archive' || !day || rollToToday()) return;
       const heading=el('h3',formatDate(selectedDate));
       content.replaceChildren(heading);
-      if (previewOpen) content.append(el('small',states[day.state] || 'Ukendt status'));
+      if (view==='archiveDay' && day.state==='sent') {
+        appendSent(content,day);
+        return;
+      }
+      if (view==='archiveDay' && day.state==='outlook') {
+        content.append(el('small',states.outlook));
+        appendMail(content,day.delivery,true,true);
+        appendSignature();
+        outlookActions();
+        return;
+      }
+      if (previewOpen || day.state!=='open') content.append(el('small',states[day.state] || 'Ukendt status'));
       const open = day.state === 'open', actions = el('div',undefined,'tpHoRow');
       if (open && !previewOpen) actions.append(action('Tilføj hændelse',()=>startEdit(null)));
       actions.append(action(previewOpen?'Tilbage til hændelser':'Mailudkast',()=>{
         if (rollToToday()) return;
         previewOpen=!previewOpen;mail=null;ownerId=null;status.textContent='';
-        if (previewOpen) refresh(true);
+        if (previewOpen || day.state==='outlook') refresh(true);
         else {++generation;loading=false;}
         renderDay();
         content.querySelector('.tpHoActions button:last-child')?.focus();
       }));
       actions.classList.add('tpHoActions');
       content.append(actions);
-      if (!previewOpen) {appendNotes(content,day,open);return;}
+      if (!previewOpen) {
+        if (day.state==='outlook') {
+          content.append(el('p','Redigeringen er låst. '+day.delivery.requestedBy+' har klargjort mailen.'));
+          if (ownerId && ownerId===day.delivery.requestedById) {
+            const row=el('div',undefined,'tpHoRow');
+            appendReopenAction(row,'Genåbn kladde',day.date,day.delivery.id);
+            content.append(row);
+          }
+        } else if (day.state==='sent') {
+          content.append(el('p','Overleveringen er registreret som sendt. Hændelserne er låst.'));
+        }
+        appendNotes(content,day,open);
+        return;
+      }
       if (!open && day.delivery) appendMail(content,day.delivery,true,day.state==='outlook');
       else if (mail) appendMail(content,mail,false);
       else content.append(el('p',loading?'Henter mailudkast …':'Mailudkastet er ikke tilgængeligt.'));
@@ -6550,7 +6576,7 @@
         }
         if (previewOpen && next.state === 'open') {
           try {nextMail = await getMail(next,{...manual.values});} catch { /* note editing stays available */ }
-        } else if (previewOpen && next.state==='outlook') {
+        } else if (next.state==='outlook') {
           try {nextOwner=(await store.getCurrentUser()).id;} catch(error) {identityError=error;}
         }
         if (!current(token)) return;
@@ -6562,10 +6588,12 @@
         day=next;mail=nextMail;ownerId=nextOwner;loading=false;
         if (identityError) status.textContent=readError(identityError);
         else if ([readError(),accessError].includes(status.textContent)) status.textContent='';
-        if (editor && day.state !== 'open') {
-          editor.save.disabled=true;
-          status.textContent='Overleveringen er låst. Du kan stadig kopiere din tekst.';
-        } else if (!editor && (changed || force)) renderDay();
+        if (editor) {
+          editor.save.disabled=day.state!=='open';
+          if (!identityError && editor.save.disabled) status.textContent=lockedEditor;
+          else if (status.textContent===lockedEditor || status.textContent===writingError({code:'HANDOVER_CLOSED'})) status.textContent='';
+        } else if (changed || force) renderDay();
+        return next;
       } catch(error) {
         if (current(token)) {
           status.textContent=readError(error);
@@ -6584,6 +6612,7 @@
     }
     function startEdit(replyTo) {
       if (!day || day.state!=='open' || saving || rollToToday()) return;
+      ++generation;loading=false;
       const form = el('form'), label=el('label',replyTo?'Hvad er opfølgningen?':'Hvad skal næste vagt vide?');
       const text=el('textarea'); text.required=true; text.maxLength=2000; label.append(text);
       if (!replyTo) text.placeholder='Hvad er der sket? Hvad er aftalt? Skriv gerne hvem der følger op og hvornår, hvis noget stadig er åbent.';
@@ -6631,20 +6660,45 @@
         sendAttempt={id:crypto.randomUUID(),revision,subject:shown.subject,body:shown.body,authorId:shown.authorId};
         if (shown.format?.length) sendAttempt.format=shown.format;
       }
+      const attempt=sendAttempt;
       controls(true); ++generation; loading=false;
       for (const b of content.querySelectorAll('button,input')) b.disabled=true;
       try {
-        const accepted=await store.prepareOutlook(date,sendAttempt);
-        if (accepted?.date!==date || accepted.state!=='outlook' || accepted.delivery?.id!==sendAttempt.id) throw Error();
-        composeId=accepted.openDraft===true?sendAttempt.id:null;
+        const accepted=await store.prepareOutlook(date,attempt);
+        if (accepted?.date!==date || accepted.state!=='outlook' || accepted.delivery?.id!==attempt.id) throw Error();
+        composeId=accepted.openDraft===true?attempt.id:null;
         day=accepted;ownerId=shown.authorId;mail=null;controls(false);
         if (rollToToday()) status.textContent='Mailen for '+formatDate(date)+' er klargjort og kan åbnes i Arkiv.';
         else { renderDay();status.textContent=''; }
       } catch(error) {
         controls(false);
-        await refresh(true);
-        if (!popup.hidden && view!=='archive' && selectedDate===date) status.textContent=writingError(error);
-      } finally {controls(false);}
+        await reconcileOutlook(date,error,record=>{
+          const d=record.delivery;
+          if (d?.id!==attempt.id || d.requestedById!==attempt.authorId || d.source!=='manual-outlook' ||
+              d.subject!==attempt.subject || d.body!==attempt.body ||
+              JSON.stringify(d.format||[])!==JSON.stringify(attempt.format||[])) return;
+          if (record.state==='outlook') return 'Mailen er klargjort til Outlook.';
+          if (sentReceipt(record,attempt.id,attempt.authorId)) return 'Afsendelsen er bekræftet.';
+        });
+      }
+    }
+    function sentReceipt(record,id,userId) {
+      const d=record.delivery;
+      return record.state==='sent' && d?.id===id && d.requestedById===userId &&
+        d.receipt==='manual-outlook' && !!d.finishedAt;
+    }
+    async function reconcileOutlook(date,error,describe) {
+      if (popup.hidden || selectedDate!==date || view==='archive') return;
+      const read=refresh(true), token=generation;
+      const record=await read;
+      if (!current(token) || selectedDate!==date || editor) return;
+      if (status.textContent===accessError || readError(error)===accessError || error?.causeCode==='HANDOVER_ACCESS') {
+        status.textContent=accessError;
+        return;
+      }
+      if (!record) return;
+      if (error?.code && error.code!=='HANDOVER_UNCONFIRMED') {status.textContent=writingError(error);return;}
+      status.textContent=describe(record) || (error?writingError(error):'Overleveringens status er ændret.');
     }
     function link(label,url) {
       const a=el('a',label);a.href=url;a.target='_blank';a.rel='noopener noreferrer';return a;
@@ -6686,27 +6740,48 @@
       } else actions.append(link('Åbn Kladder i Outlook','https://outlook.office.com/mail/drafts/'));
       content.append(el('p','En ny Outlook-kladde har vikar@ajourcare.dk som modtager. Kontrollér modtageren og afsenderen. Indsæt mailteksten over din egen signatur. Hvis signaturen mangler, vælg din signatur i Outlook, før du sender.'),actions);
       content.append(link('Kontrollér Sendt post i Outlook','https://outlook.office.com/mail/sentitems/'));
-      const finish=el('div',undefined,'tpHoRow');
-      const cancel=action('Annuller klargøring',()=>{
-        finish.replaceChildren(el('p','Frigiv kun kladden, hvis mailen ikke er sendt.'),
-          action('Jeg har ikke sendt mailen',()=>finishMail(false)),action('Fortryd',renderDay));
-      });
-      finish.append(action('Jeg har sendt mailen',()=>finishMail(true)),cancel);content.append(finish);
+      const finish=el('div',undefined,'tpHoRow'), date=day.date;
+      finish.append(action('Jeg har sendt mailen',()=>finishMail(true,date,delivery.id)));
+      appendReopenAction(finish,'Annuller klargøring',date,delivery.id);
+      content.append(finish);
     }
-    async function finishMail(sent) {
-      if (saving || rollToToday() || day?.state!=='outlook' || !ownerId || ownerId!==day.delivery?.requestedById) return;
-      const date=day.date, id=day.delivery.id;
+    function appendReopenAction(row,label,date,id) {
+      const reopen=action(label,()=>{
+        const cancel=action('Fortryd',()=>{
+          renderDay();
+          Array.from(content.querySelectorAll('button')).find(b=>b.textContent===label)?.focus();
+        });
+        row.replaceChildren(el('p','Kontrollér Sendt post i Outlook. Genåbn kun kladden, hvis mailen ikke er sendt.'),
+          action('Jeg har ikke sendt mailen',()=>{if (row.isConnected) finishMail(false,date,id);}),cancel);
+        cancel.focus();
+      });
+      row.append(reopen);
+    }
+    async function finishMail(sent,date,id) {
+      if (saving || rollToToday() || day?.state!=='outlook' || day.date!==date || day.delivery?.id!==id ||
+          !ownerId || ownerId!==day.delivery.requestedById) return;
+      const userId=ownerId;
+      let writeError;
       controls(true);++generation;loading=false;
       for (const el of content.querySelectorAll('button,input')) el.disabled=true;
       try {
         const result=sent?await store.confirmOutlook(date,{id}):await store.cancelOutlook(date,{id});
-        if (result?.date!==date || !Object.hasOwn(states,result.state) || (sent && result.state!=='sent')) throw Error();
-        composeId=null;sendAttempt=null;day=result;mail=null;previewOpen=sent;controls(false);
-        status.textContent=sent?'Afsendelsen er bekræftet.':'Klargøringen er annulleret.';
-        renderDay();await refresh(true);
+        if (result?.date!==date || !Object.hasOwn(states,result.state) ||
+            (sent && (result.state!=='sent' || result.delivery?.id!==id))) throw Error();
+        composeId=null;sendAttempt=null;day=result;mail=null;ownerId=null;previewOpen=sent;controls(false);
+        status.textContent='';
+        renderDay();
       } catch(error) {
-        controls(false);await refresh(true);status.textContent=writingError(error);
-      } finally {controls(false);}
+        writeError=error;controls(false);
+      }
+      await reconcileOutlook(date,writeError,record=>{
+        if (sent && sentReceipt(record,id,userId)) return 'Afsendelsen er bekræftet.';
+        if (!sent && record.state==='open' && (!writeError ||
+            record.outlookCancellations?.some(entry=>entry.id===id && entry.byId===userId))) {
+          if (previewOpen) {previewOpen=false;mail=null;renderDay();}
+          return 'Kladden er genåbnet.';
+        }
+      });
     }
     function safeReportLink(value) {
       if (typeof value !== 'string') return null;
@@ -6730,27 +6805,28 @@
       }).catch(()=>{ /* The shared inbox remains available. */ });
       return a;
     }
-    function archivedDay(parent,record) {
-      const item=details(parent,formatDate(record.date)+' · '+(states[record.state]||'Ukendt status'));
-      if (record.state==='sent' && record.closedAt) {
+    function appendSent(target,record) {
+      target.append(el('small',states.sent));
+      if (record.closedAt) {
         const stamp=new Date(record.closedAt).toLocaleString('da-DK',{timeZone:'Europe/Copenhagen',dateStyle:'short',timeStyle:'short'});
         const evidence=record.delivery?.source==='manual-outlook'?'Bekræftet af afsender':'Sendt';
-        item.append(el('small',[evidence+' '+stamp,record.closedBy].filter(Boolean).join(' · ')));
+        target.append(el('p',[evidence+' '+stamp,record.closedBy].filter(Boolean).join(' · ')));
       }
-      if (record.delivery) appendMail(item,record.delivery,true);
-      if (record.notes?.length) appendNotes(details(item,'Interne notater'),record,false);
-      item.append(action('Åbn hændelser',()=>openDay(record.date,'archiveDay')));
-      return item;
+      appendMail(target,record.delivery,true);
     }
     async function latest() {
       if (saving || editor) return;
       const token=++generation;loading=false;setView('archive');
+      archiveTab.focus();
       content.replaceChildren(el('p','Henter seneste overlevering …'));
       try {
         const record=await store.getLatestClosed();
         if (!current(token)) return;
         content.replaceChildren(action('Tilbage til arkiv',()=>openArchive()));
-        if (record?.state==='sent') archivedDay(content,record).open=true;
+        if (record?.state==='sent') {
+          content.append(el('h3',formatDate(record.date)));
+          appendSent(content,record);
+        }
         else content.append(el('p','Ingen overlevering sendt fra panelet endnu.'));
         content.append(dailyArchiveLink(token));
       } catch(error) {
@@ -6759,7 +6835,8 @@
     }
     async function openArchive() {
       if (saving || editor) return;
-      const token=++generation;loading=false;setView('archive');content.replaceChildren(action('Læs seneste overlevering',latest));
+      const token=++generation;loading=false;setView('archive');archiveTab.focus();
+      content.replaceChildren(action('Læs seneste overlevering',latest));
       const daily=el('section'), weekly=el('section');
       daily.append(el('h3','Daglige overleveringer'),dateControl());weekly.append(el('h3','Ugerapporter'));content.append(daily,weekly);
       daily.append(dailyArchiveLink(token));
@@ -6770,7 +6847,12 @@
           if (!current(token)) return;
           more?.remove();
           if (!records.length && !before) daily.append(el('p','Ingen overleveringer i arkivet.'));
-          for (const record of records) archivedDay(daily,record);
+          for (const record of records) {
+            const row=action(formatDate(record.date),()=>openDay(record.date,'archiveDay'));
+            row.className='tpHoArchiveDate';
+            row.append(el('small',record.state==='open'?'Kladde':states[record.state]));
+            daily.append(row);
+          }
           if (records.length===12) {
             const next=action('Vis ældre overleveringer',()=>list(records[records.length-1].date,next));
             daily.append(next);
