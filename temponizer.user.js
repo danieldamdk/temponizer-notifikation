@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Temponizer -> Pushover + Toast + Mail + SMS + Quick "Intet Svar" (AjourCare)
 // @namespace    ajourcare.dk
-// @version      7.14.38
+// @version      7.14.39
 // @description  Notifikation ved nye indgaaende vikarbeskeder, interesse og IPnordic-opkald, Pushover/Toast, Mail-status, SMS, hurtig telefonregistrering, vikaroverblik og autorisationskontrol.
 // @match        https://ajourcare.temponizer.dk/*
 // @grant        GM_xmlhttpRequest
@@ -25,7 +25,7 @@
 
 (() => {
   'use strict';
-  const TP_VERSION = '7.14.38';
+  const TP_VERSION = '7.14.39';
   const IS_TEST = globalThis.__TP_TEST_MODE__ === true;
 
   const PUSHOVER_CONFIG_KEY = 'tpPushoverAppConfigV1';
@@ -5694,7 +5694,8 @@
       }, (row, user) => {
         if (row.document.state !== 'open') throw failure('HANDOVER_CLOSED');
         if (input.revision !== row.etag) throw failure('HANDOVER_CONFLICT');
-        const delivery = { id: input.id, source: 'manual-outlook', subject: input.subject, body: input.body, requestedById: user.id,
+        const delivery = { id: input.id, source: 'manual-outlook', signatureMode: 'outlook',
+          subject: input.subject, body: input.body, requestedById: user.id,
           requestedBy: user.name, requestedAt: user.time, finishedAt: null, receipt: null };
         return { ...row.document, state: 'outlook', delivery };
       }, (row, wrote) => ({ ...view(row), openDraft: wrote && row.document.state === 'outlook' }));
@@ -5819,7 +5820,7 @@
       for (const key of ['created','booked']) {
         if (counts[key] === null && validCount(overrides?.[key])) counts[key] = overrides[key];
       }
-      const signed = Number.isSafeInteger(user?.id) && user.id > 0 && typeof user.name === 'string'
+      const verifiedSender = Number.isSafeInteger(user?.id) && user.id > 0 && typeof user.name === 'string'
         && !!user.name.trim() && !/[\r\n]/.test(user.name);
       const lines = [];
       function add(text, important = false) { lines.push({ text, important }); }
@@ -5842,13 +5843,11 @@
           }
         }
       }
-      add(''); add('Rigtig god vagt'); add(''); add('Venlig hilsen');
-      add(signed ? user.name.trim() : 'Afsender kunne ikke bekræftes');
-      add('Vikarkonsulent · AjourCare');
+      add(''); add('Rigtig god vagt');
       const body = lines.map(line => line.text).join('\n');
       return { subject: 'Overlevering (' + day.date.split('-').reverse().join('.') + ')', body, lines,
-        complete: signed && counts.created !== null && counts.booked !== null && body.length <= 48000,
-        authorId: signed ? user.id : null, counts, sourceCounts };
+        complete: verifiedSender && counts.created !== null && counts.booked !== null && body.length <= 48000,
+        authorId: verifiedSender ? user.id : null, signatureName: verifiedSender ? user.name.trim() : null, counts, sourceCounts };
     }
 
     let archiveFolders = null, pendingFolders = null;
@@ -5947,7 +5946,7 @@
     popup.append(css,nav,status,content);
     document.body.append(popup);
 
-    let selectedDate, day, mail, view, editor, timer, observer, saving = false, log = false;
+    let selectedDate, day, mail, view, editor, timer, observer, saving = false, previewOpen = false;
     let generation = 0, sendAttempt = null, loading = false, manual = null;
     let ownerId=null, composeId=null;
     const states = {open:'Fælles kladde', outlook:'Klargjort til Outlook', sent:'Sendt'};
@@ -6001,19 +6000,45 @@
       if (error?.code === 'HANDOVER_FORBIDDEN') return 'Kun medarbejderen, som klargjorde mailen, kan afslutte den.';
       return 'Handlingen kunne ikke bekræftes. Kontrollér status, før du prøver igen.';
     }
-    function appendMail(target, draft, frozen) {
+    function legacySignature(draft) {
+      if (!draft || draft.signatureMode!==undefined || draft.source!=='manual-outlook' || !draft.requestedBy) return '';
+      const suffix='\n\nVenlig hilsen\n'+draft.requestedBy+'\nVikarkonsulent · AjourCare';
+      return draft.body.endsWith(suffix)?suffix:'';
+    }
+    function appendMail(target, draft, frozen, forOutlook = false) {
       const block = el('div',undefined,'tpHoMail');
       block.append(el('h3',draft.subject));
       if (!frozen && Array.isArray(draft.lines)) {
         for (const line of draft.lines) block.append(el('p',line.text,line.important?'tpHoImportant':''));
       } else {
         const body=el('p');
-        for (const line of draft.body.split(/(?<=\n)/)) {
-          body.append(line.startsWith('Vigtigt · ')?el('strong',line,'tpHoImportant'):document.createTextNode(line));
+        const copyable=el('span',undefined,'tpHoCopy');
+        let text=draft.body;
+        // 7.14.38 sealed its generated signature into the snapshot without a format marker.
+        const suffix=forOutlook && legacySignature(draft);
+        if (suffix) text=text.slice(0,-suffix.length);
+        for (const line of text.split(/(?<=\n)/)) {
+          copyable.append(line.startsWith('Vigtigt · ')?el('strong',line,'tpHoImportant'):document.createTextNode(line));
         }
+        body.append(copyable,document.createTextNode(draft.body.slice(text.length)));
         block.append(body);
       }
       target.append(block);
+    }
+    function appendSignature() {
+      const signature=el('div',undefined,'tpHoSignature');
+      const open=day.state==='open', name=open?mail?.signatureName:day.delivery?.requestedBy;
+      const heading=name?(open?'Din Outlook-signatur':'Afsenderens Outlook-signatur'):'Signatur fra Outlook';
+      signature.append(el('small',heading));
+      if (name && (open || (day.state==='outlook' && day.delivery?.signatureMode==='outlook'))) {
+        signature.append(el('p','Venlig hilsen'),el('strong',name));
+      } else if (name && !legacySignature(day.delivery)) {
+        signature.append(el('p',name));
+      }
+      const hint=day.state==='sent'?'Se den sendte mail i Outlook for den faktiske signatur.':
+        open && name?'Din fulde signatur indsættes i Outlook.':'Den fulde signatur vælges i Outlook.';
+      signature.append(el('p',hint));
+      content.append(signature);
     }
     function manualFields(send) {
       const missing=['created','booked'].filter(key=>mail?.sourceCounts?.[key]===null);
@@ -6059,7 +6084,8 @@
         const node = el('article');
         const timestamp = new Date(note.createdAt);
         const time = Number.isFinite(timestamp.getTime()) ? timestamp.toLocaleTimeString('da-DK',{hour:'2-digit',minute:'2-digit',timeZone:'Europe/Copenhagen'}) : '';
-        node.append(el('small',[note.initials||note.author,time].filter(Boolean).join(' · ')));
+        const author=note.author && note.initials && note.author!==note.initials ? note.author+' ('+note.initials+')' : note.author||note.initials;
+        node.append(el('small',[author,time].filter(Boolean).join(' · ')));
         if (note.important) node.append(el('strong',' · Vigtigt','tpHoImportant'));
         node.append(el('p',note.text));
         if (editable && !note.replyTo) node.append(action('Tilføj opfølgning',()=>startEdit(note.id)));
@@ -6074,23 +6100,30 @@
         if (dateOK(field.value)) openDay(field.value);
         else field.value = selectedDate;
       });
-      label.append(field); row.append(label,el('small',states[day.state] || 'Ukendt status'));
+      label.append(field);row.append(label);
+      if (previewOpen) row.append(el('small',states[day.state] || 'Ukendt status'));
       return row;
     }
     function renderDay() {
       if (popup.hidden || editor || view !== 'day' || !day) return;
       content.replaceChildren(dateControl());
       const open = day.state === 'open', actions = el('div',undefined,'tpHoRow');
-      if (open) actions.append(action('Tilføj hændelse',()=>startEdit(null)));
-      if (open || day.notes.length) actions.append(action(log?'Se mailudkast':'Vis interne notater',()=>{
-        log=!log;renderDay();
+      if (open && !previewOpen) actions.append(action('Tilføj hændelse',()=>startEdit(null)));
+      actions.append(action(previewOpen?'Tilbage til hændelser':'Mailudkast',()=>{
+        previewOpen=!previewOpen;mail=null;ownerId=null;status.textContent='';
+        if (previewOpen) refresh(true);
+        else {++generation;loading=false;}
+        renderDay();
+        content.querySelector('.tpHoActions button:last-child')?.focus();
       }));
+      actions.classList.add('tpHoActions');
       content.append(actions);
-      if (log) appendNotes(content,day,open);
-      else if (!open && day.delivery) appendMail(content,day.delivery,true);
+      if (!previewOpen) {appendNotes(content,day,open);return;}
+      if (!open && day.delivery) appendMail(content,day.delivery,true,day.state==='outlook');
       else if (mail) appendMail(content,mail,false);
-      else content.append(el('p','Mailudkastet er ikke tilgængeligt.'));
-      if (open && !log) {
+      else content.append(el('p',loading?'Henter mailudkast …':'Mailudkastet er ikke tilgængeligt.'));
+      if (mail || day.delivery) appendSignature();
+      if (open) {
         const send = action('Klargør til Outlook',prepareMail);
         send.disabled = !mail?.complete || !Number.isSafeInteger(mail.authorId) || mail.authorId<=0 ||
           !mail.body?.trim() || !mail.subject?.trim();
@@ -6098,7 +6131,7 @@
         content.append(send);
         if (mail && !mail.complete) content.append(el('small',' Udfyld mailudkastet, før det klargøres.'));
       }
-      if (day.state==='outlook' && !log) outlookActions();
+      if (day.state==='outlook') outlookActions();
       if (day.state==='sent' && day.delivery?.source==='manual-outlook') content.append(el('small','Bekræftet af afsender'));
       content.append(action('Læs seneste overlevering',latest));
     }
@@ -6114,17 +6147,17 @@
         if (!manual || manual.date!==date || manual.revision!==next.revision) {
           manual={date,revision:next.revision,values:{},draft:{}};
         }
-        if (next.state === 'open') {
+        if (previewOpen && next.state === 'open') {
           try {nextMail = await getMail(next,{...manual.values});} catch { /* note editing stays available */ }
-        } else if (next.state==='outlook') {
+        } else if (previewOpen && next.state==='outlook') {
           try {nextOwner=(await store.getCurrentUser()).id;} catch(error) {identityError=error;}
         }
         if (!current(token)) return;
         const changed = !day || next.revision !== day.revision || next.state !== day.state || nextOwner!==ownerId ||
           nextMail?.body !== mail?.body || nextMail?.complete !== mail?.complete ||
-          nextMail?.subject !== mail?.subject || nextMail?.authorId !== mail?.authorId ||
+          nextMail?.subject !== mail?.subject || nextMail?.authorId !== mail?.authorId || nextMail?.signatureName !== mail?.signatureName ||
           nextMail?.sourceCounts?.created !== mail?.sourceCounts?.created || nextMail?.sourceCounts?.booked !== mail?.sourceCounts?.booked;
-        day=next; mail=nextMail; ownerId=nextOwner;
+        day=next;mail=nextMail;ownerId=nextOwner;loading=false;
         if (identityError) status.textContent=readError(identityError);
         else if ([readError(),accessError].includes(status.textContent)) status.textContent='';
         if (editor && day.state !== 'open') {
@@ -6142,7 +6175,7 @@
     }
     function openDay(date) {
       if (saving || editor) return;
-      ++generation; loading=false; log=false; selectedDate=date || today(); day=null; mail=null; sendAttempt=null;
+      ++generation; loading=false; previewOpen=false; selectedDate=date || today(); day=null; mail=null; sendAttempt=null;
       setView('day'); content.replaceChildren(el('p','Henter overlevering …'));
       refresh(true);
     }
@@ -6171,7 +6204,7 @@
         try {
           const saved=await store.addNote(selectedDate,payload);
           if (!saved || saved.date!==selectedDate || !saved.notes.some(n=>n.id===entry.id)) throw Error();
-          day=saved; mail=null; editor=null; log=false;
+          day=saved; mail=null; editor=null; previewOpen=false;
           controls(false); status.textContent='Gemt i fælles kladde.';
           renderDay(); await refresh(true);
         } catch(error) {
@@ -6181,7 +6214,7 @@
       });
     }
     async function prepareMail() {
-      if (saving || day?.state!=='open' || !mail?.complete || !Number.isSafeInteger(mail.authorId) || mail.authorId<=0 || log || editor) return;
+      if (saving || day?.state!=='open' || !mail?.complete || !Number.isSafeInteger(mail.authorId) || mail.authorId<=0 || !previewOpen || editor) return;
       const shown=mail, revision=day.revision, date=selectedDate;
       if (!sendAttempt || sendAttempt.revision!==revision || sendAttempt.body!==shown.body ||
           sendAttempt.subject!==shown.subject || sendAttempt.authorId!==shown.authorId) {
@@ -6236,9 +6269,9 @@
       if (!delivery) return;
       content.append(el('p','Klargjort af '+delivery.requestedBy+'.'));
       if (!ownerId || ownerId!==delivery.requestedById) return;
-      const body=content.querySelector('.tpHoMail p');
+      const body=content.querySelector('.tpHoMail .tpHoCopy');
       const actions=el('div',undefined,'tpHoRow');
-      actions.append(action('Kopiér mailtekst',()=>copyMail(delivery.body,body)));
+      actions.append(action('Kopiér mailtekst',()=>copyMail(body.textContent,body)));
       if (composeId===delivery.id) {
         const url='https://outlook.office.com/mail/deeplink/compose?subject='+encodeURIComponent(delivery.subject)
           +'&to='+encodeURIComponent('vikar@ajourcare.dk');
@@ -6246,7 +6279,7 @@
         compose.addEventListener('click',()=>{composeId=null;compose.textContent='Åbn Kladder i Outlook';setTimeout(()=>{compose.href='https://outlook.office.com/mail/drafts/';},0);},{once:true});
         actions.append(compose);
       } else actions.append(link('Åbn Kladder i Outlook','https://outlook.office.com/mail/drafts/'));
-      content.append(el('p','En ny Outlook-kladde har vikar@ajourcare.dk som modtager. Kontrollér modtageren og afsenderen, indsæt mailteksten, og send mailen.'),actions);
+      content.append(el('p','En ny Outlook-kladde har vikar@ajourcare.dk som modtager. Kontrollér modtageren og afsenderen. Indsæt mailteksten over din egen signatur. Hvis signaturen mangler, vælg din signatur i Outlook, før du sender.'),actions);
       content.append(link('Kontrollér Sendt post i Outlook','https://outlook.office.com/mail/sentitems/'));
       const finish=el('div',undefined,'tpHoRow');
       const cancel=action('Annuller klargøring',()=>{
@@ -6263,7 +6296,7 @@
       try {
         const result=sent?await store.confirmOutlook(date,{id}):await store.cancelOutlook(date,{id});
         if (result?.date!==date || !Object.hasOwn(states,result.state) || (sent && result.state!=='sent')) throw Error();
-        composeId=null;sendAttempt=null;day=result;mail=null;controls(false);
+        composeId=null;sendAttempt=null;day=result;mail=null;previewOpen=sent;controls(false);
         status.textContent=sent?'Afsendelsen er bekræftet.':'Klargøringen er annulleret.';
         renderDay();await refresh(true);
       } catch(error) {
@@ -6301,8 +6334,7 @@
       }
       if (record.delivery) appendMail(item,record.delivery,true);
       if (record.notes?.length) appendNotes(details(item,'Interne notater'),record,false);
-      if (record.state==='open') item.append(action('Åbn kladde',()=>openDay(record.date)));
-      if (record.state==='outlook') item.append(action('Åbn klargøring',()=>openDay(record.date)));
+      item.append(action('Åbn hændelser',()=>openDay(record.date)));
       return item;
     }
     async function latest() {
