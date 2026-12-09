@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Temponizer -> Pushover + Toast + Mail + SMS + Quick "Intet Svar" (AjourCare)
 // @namespace    ajourcare.dk
-// @version      7.14.39
+// @version      7.14.40
 // @description  Notifikation ved nye indgaaende vikarbeskeder, interesse og IPnordic-opkald, Pushover/Toast, Mail-status, SMS, hurtig telefonregistrering, vikaroverblik og autorisationskontrol.
 // @match        https://ajourcare.temponizer.dk/*
 // @grant        GM_xmlhttpRequest
@@ -25,7 +25,7 @@
 
 (() => {
   'use strict';
-  const TP_VERSION = '7.14.39';
+  const TP_VERSION = '7.14.40';
   const IS_TEST = globalThis.__TP_TEST_MODE__ === true;
 
   const PUSHOVER_CONFIG_KEY = 'tpPushoverAppConfigV1';
@@ -5416,6 +5416,35 @@
     paintIPnordicSetupStatus('idle');
   }
 
+  // All offsets count UTF-16 code units, as in textarea.selectionStart and String.slice.
+  function handoverFormatRanges(text, format) {
+    function invalid() {
+      throw Object.assign(new Error('Ugyldig tekstformatering.'), { code: 'HANDOVER_INVALID' });
+    }
+    function element(array, index) {
+      const property = Object.getOwnPropertyDescriptor(array, index);
+      if (!property || !Object.hasOwn(property, 'value')) invalid();
+      return property.value;
+    }
+    if (typeof text !== 'string') invalid();
+    if (format === undefined) return [];
+    if (!Array.isArray(format) || format.length > text.length || Reflect.ownKeys(format).length !== format.length + 1) invalid();
+    const ranges = [];
+    for (let i = 0; i < format.length; i++) {
+      const tuple = element(format, i);
+      if (!Array.isArray(tuple) || tuple.length !== 3 || Reflect.ownKeys(tuple).length !== 4) invalid();
+      const start = element(tuple, 0), end = element(tuple, 1), mask = element(tuple, 2);
+      const previous = ranges[ranges.length - 1];
+      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start >= end || end > text.length
+        || !Number.isSafeInteger(mask) || mask < 1 || mask > 15 || (previous && start < previous[1])) invalid();
+      // A boundary after the high surrogate would split one character between two HTML nodes.
+      if (text.codePointAt(start - 1) > 0xffff || text.codePointAt(end - 1) > 0xffff) invalid();
+      if (previous && start === previous[1] && mask === previous[2]) previous[1] = end;
+      else ranges.push([start, end, mask]);
+    }
+    return ranges;
+  }
+
   function createHandoverStore({ site = TP_MAIL_PUSH.spSite, request = gmRequest, digest = getSharePointDigest } = {}) {
     const web = site.replace(/\/$/, '') + '/_api/web';
     const list = web + "/lists/getbytitle('TemponizerOverlevering')";
@@ -5432,7 +5461,8 @@
         HANDOVER_SETUP: 'SharePoint-listen er ikke klar til sikker skrivning.',
         HANDOVER_FORBIDDEN: 'Kun den medarbejder, der åbnede Outlook-kladden, kan afslutte den.',
         HANDOVER_ACCESS: 'Microsoft 365 afviste adgang til overleveringen.',
-        HANDOVER_FULL: 'Notatet fylder mere end den plads, der er tilbage til dagens overlevering.'
+        HANDOVER_FULL: 'Notatet fylder mere end den plads, der er tilbage til dagens overlevering.',
+        HANDOVER_DATE: 'Du kan kun slette hændelser fra i dag.'
       };
       return Object.assign(new Error(messages[code]), { code });
     }
@@ -5463,17 +5493,38 @@
 
     function positiveId(value) { return Number.isSafeInteger(value) && value > 0; }
 
+    function formatOf(record, text) {
+      const property = Object.getOwnPropertyDescriptor(record, 'format');
+      if (!property) {
+        requireValid(!('format' in record));
+        return [];
+      }
+      requireValid(Object.hasOwn(property, 'value'));
+      return handoverFormatRanges(text, property.value);
+    }
+
     function empty(date) { return { schema: 1, date, state: 'open', notes: [], delivery: null }; }
 
     function checked(document, date) {
       requireValid(document && document.schema === 1 && validDate(date) && document.date === date
         && states.includes(document.state) && Array.isArray(document.notes));
+      const removals = document.removedNotes;
+      if (removals !== undefined) requireValid(Array.isArray(removals));
+      const removedIds = new Set();
+      for (const removal of removals || []) {
+        requireValid(removal && Array.isArray(removal.replies) && positiveId(removal.byId) && validTime(removal.at));
+        for (const id of [removal.id, ...removal.replies]) {
+          requireValid(validId(id) && !removedIds.has(id));
+          removedIds.add(id);
+        }
+      }
       const ids = new Set();
       for (const note of document.notes) {
         requireValid(note && validId(note.id) && !ids.has(note.id) && validText(note.text, 12000)
           && positiveId(note.authorId) && validText(note.author, 255) && validText(note.initials, 12)
           && validTime(note.createdAt) && typeof note.important === 'boolean'
-          && (note.replyTo === null || ids.has(note.replyTo)));
+          && (note.replyTo === null || ids.has(note.replyTo) || removedIds.has(note.replyTo)));
+        formatOf(note, note.text);
         ids.add(note.id);
       }
       const cancellations = document.outlookCancellations;
@@ -5491,8 +5542,15 @@
           && !/[\r\n]/.test(delivery.subject) && validText(delivery.body, 48000)
           && positiveId(delivery.requestedById) && validText(delivery.requestedBy, 255) && validTime(delivery.requestedAt));
         requireValid(!cancelledIds.has(delivery.id) && delivery.source === 'manual-outlook');
+        formatOf(delivery, delivery.body);
         if (document.state === 'sent') requireValid(delivery.receipt === 'manual-outlook' && validTime(delivery.finishedAt));
         else requireValid(delivery.receipt === null && delivery.finishedAt === null);
+      }
+      // Older open tabs may replay a removed note and even attach a new reply to it.
+      // Suppress only the confirmed IDs; keep an unconfirmed reply as its own event.
+      if (document.notes.some(note => removedIds.has(note.id) || removedIds.has(note.replyTo))) {
+        return { ...document, notes: document.notes.filter(note => !removedIds.has(note.id))
+          .map(note => removedIds.has(note.replyTo) ? { ...note, replyTo: null } : note) };
       }
       return document;
     }
@@ -5590,7 +5648,7 @@
     async function write(row, document, token) {
       const encoded = JSON.stringify(checked(document, document.date));
       // Reserve space within SharePoint's multiline field for the final receipt.
-      requireValid(encoded.length <= (document.state === 'sent' ? 63999 : 60000));
+      if (encoded.length > (document.state === 'sent' ? 63999 : 60000)) throw failure('HANDOVER_FULL');
       const headers = { Accept: accept, 'Content-Type': accept, 'X-RequestDigest': token };
       const payload = { __metadata: { type: entityType }, Notat: encoded };
       let url = list + '/items';
@@ -5608,17 +5666,23 @@
     async function mutate(date, equivalent, change, result = view) {
       requireValid(validDate(date));
       await ensureSchema();
-      const user = await identity();
+      let user = await identity();
       let row = await find(date);
       for (let attempt = 0; attempt < 4; attempt++) {
         if (equivalent(row.document, user)) return result(row, false);
+        if (attempt) {
+          // A retry can straddle local midnight or an account switch after the conflicting write.
+          const current = await identity();
+          if (current.id !== user.id) throw failure('HANDOVER_CONFLICT');
+          user = current;
+        }
         const next = change(row, user);
         let token;
         try { token = await digest(); } catch (error) { throw accessError(error); }
         let writeError = null;
         try { await write(row, next, token); }
         catch (error) {
-          if (error?.code === 'HANDOVER_INVALID') throw error;
+          if (error?.code === 'HANDOVER_INVALID' || error?.code === 'HANDOVER_FULL') throw error;
           writeError = accessError(error);
         }
         let fresh;
@@ -5653,50 +5717,97 @@
         const prefixLength = note.important ? content.split('\n').filter(Boolean).length * 'Vigtigt · '.length : 0;
         bodyLength += content.length + prefixLength + 2;
         storedLength += JSON.stringify(content).length - 2 + prefixLength + 4;
+        // A span can split at line breaks when mapped into a mail paragraph. Both
+        // final offsets are at most five digits and the largest mask is 15.
+        for (const [start, end] of note.format || []) {
+          const breaks = note.text.slice(start, end).match(/\r\n?|\n/g);
+          storedLength += (1 + (breaks?.length || 0)) * '[48000,48000,15],'.length;
+        }
       }
       if (bodyLength > 48000 || storedLength > 60000) throw failure('HANDOVER_FULL');
     }
 
-    function addNote(date, input) {
+    async function addNote(date, input) {
+      requireValid(input && validId(input.id) && validText(input.text, 12000)
+        && (input.important == null || typeof input.important === 'boolean')
+        && (input.replyTo == null || validId(input.replyTo)));
+      const { id, text } = input;
+      const important = input.important === true, replyTo = input.replyTo ?? null;
+      const format = formatOf(input, text);
       return mutate(date, (document, user) => {
-        requireValid(input && validId(input.id) && validText(input.text, 12000)
-          && (input.important == null || typeof input.important === 'boolean')
-          && (input.replyTo == null || validId(input.replyTo)));
-        const note = document.notes.find(entry => entry.id === input.id);
+        const note = document.notes.find(entry => entry.id === id);
         if (!note) return false;
-        if (note.authorId !== user.id || note.text !== input.text || note.important !== (input.important === true)
-          || note.replyTo !== (input.replyTo ?? null)) throw failure('HANDOVER_CONFLICT');
+        if (note.authorId !== user.id || note.text !== text || note.important !== important || note.replyTo !== replyTo
+          || JSON.stringify(formatOf(note, note.text)) !== JSON.stringify(format)) throw failure('HANDOVER_CONFLICT');
         return true;
       }, (row, user) => {
         const day = row.document;
         if (day.state !== 'open') throw failure('HANDOVER_CLOSED');
-        const note = { id: input.id, text: input.text, important: input.important === true, replyTo: input.replyTo ?? null,
+        if (day.removedNotes?.some(r => r.id === id || r.replies.includes(id)
+          || r.id === replyTo || r.replies.includes(replyTo))) throw failure('HANDOVER_CONFLICT');
+        const note = { id, text, important, replyTo,
           authorId: user.id, author: user.name, initials: user.initials, createdAt: user.time };
+        if (format.length) note.format = format;
         const next = { ...day, notes: [...day.notes, note] };
         ensureMailFits(next);
         return next;
       });
     }
 
-    function prepareOutlook(date, input) {
+    async function removeNote(date, input) {
+      requireValid(input && validId(input.id) && Array.isArray(input.expectedReplies));
+      const id = input.id;
+      const expected = new Set(input.expectedReplies);
+      requireValid(expected.size === input.expectedReplies.length && !expected.has(id));
+      for (const replyId of expected) requireValid(validId(replyId));
+      const selected = new Set([id, ...expected]);
+      let firstSnapshot = null;
+      const sameReplies = ids => ids.length === expected.size && ids.every(replyId => expected.has(replyId));
+      return mutate(date, (day, user) => {
+        const receipt = day.removedNotes?.find(entry => entry.id === id);
+        if (!receipt) return false;
+        if (receipt.byId !== user.id || !sameReplies(receipt.replies)) throw failure('HANDOVER_CONFLICT');
+        return true;
+      }, (row, user) => {
+        const day = row.document;
+        const localDate = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Copenhagen',
+          year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(user.time));
+        if (date !== localDate) throw failure('HANDOVER_DATE');
+        if (day.state !== 'open') throw failure('HANDOVER_CLOSED');
+        const replies = day.notes.filter(note => note.replyTo === id).map(note => note.id);
+        if (!day.notes.some(note => note.id === id) || !sameReplies(replies)
+          || day.notes.some(note => expected.has(note.replyTo))) throw failure('HANDOVER_CONFLICT');
+        const snapshot = JSON.stringify(day.notes.filter(note => selected.has(note.id)));
+        if (firstSnapshot !== null && snapshot !== firstSnapshot) throw failure('HANDOVER_CONFLICT');
+        firstSnapshot = snapshot;
+        const receipt = { id, replies, byId: user.id, at: user.time };
+        return { ...day, notes: day.notes.filter(note => !selected.has(note.id)),
+          removedNotes: [...(day.removedNotes || []), receipt] };
+      });
+    }
+
+    async function prepareOutlook(date, input) {
+      requireValid(input && validId(input.id) && validText(input.subject, 255) && !/[\r\n]/.test(input.subject)
+        && validText(input.body, 48000) && (input.revision === null || typeof input.revision === 'string') && positiveId(input.authorId));
+      const { id, subject, body, revision, authorId } = input;
+      const format = formatOf(input, body);
       return mutate(date, (document, user) => {
-        requireValid(input && validId(input.id) && validText(input.subject, 255) && !/[\r\n]/.test(input.subject)
-          && validText(input.body, 48000) && (input.revision === null || typeof input.revision === 'string'));
-        requireValid(positiveId(input.authorId));
-        if (input.authorId !== user.id) throw failure('HANDOVER_CONFLICT');
-        if (document.outlookCancellations?.some(entry => entry.id === input.id)) throw failure('HANDOVER_CONFLICT');
+        if (authorId !== user.id) throw failure('HANDOVER_CONFLICT');
+        if (document.outlookCancellations?.some(entry => entry.id === id)) throw failure('HANDOVER_CONFLICT');
         const delivery = document.delivery;
-        if (!delivery || delivery.id !== input.id) return false;
-        if (delivery.requestedById !== user.id || delivery.subject !== input.subject || delivery.body !== input.body) {
+        if (!delivery || delivery.id !== id) return false;
+        if (delivery.requestedById !== user.id || delivery.subject !== subject || delivery.body !== body
+          || JSON.stringify(formatOf(delivery, delivery.body)) !== JSON.stringify(format)) {
           throw failure('HANDOVER_CONFLICT');
         }
         return true;
       }, (row, user) => {
         if (row.document.state !== 'open') throw failure('HANDOVER_CLOSED');
-        if (input.revision !== row.etag) throw failure('HANDOVER_CONFLICT');
-        const delivery = { id: input.id, source: 'manual-outlook', signatureMode: 'outlook',
-          subject: input.subject, body: input.body, requestedById: user.id,
+        if (revision !== row.etag) throw failure('HANDOVER_CONFLICT');
+        const delivery = { id, source: 'manual-outlook', signatureMode: 'outlook',
+          subject, body, requestedById: user.id,
           requestedBy: user.name, requestedAt: user.time, finishedAt: null, receipt: null };
+        if (format.length) delivery.format = format;
         return { ...row.document, state: 'outlook', delivery };
       }, (row, wrote) => ({ ...view(row), openDraft: wrote && row.document.state === 'outlook' }));
     }
@@ -5726,7 +5837,7 @@
       });
     }
 
-    return { async getDay(date) { return view(await find(date)); }, getLatestClosed, listDays, addNote, prepareOutlook,
+    return { async getDay(date) { return view(await find(date)); }, getLatestClosed, listDays, addNote, removeNote, prepareOutlook,
       confirmOutlook: (date, input) => finishOutlook(date, input, true),
       cancelOutlook: (date, input) => finishOutlook(date, input, false),
       async getCurrentUser() { const { id, name, initials } = await identity(); return { id, name, initials }; } };
@@ -5822,8 +5933,36 @@
       }
       const verifiedSender = Number.isSafeInteger(user?.id) && user.id > 0 && typeof user.name === 'string'
         && !!user.name.trim() && !/[\r\n]/.test(user.name);
-      const lines = [];
-      function add(text, important = false) { lines.push({ text, important }); }
+      const lines = [], bodyFormat = [];
+      let nextLineStart = 0;
+      function add(text, important = false, format = []) {
+        const line = { text, important };
+        if (format.length) {
+          line.format = format;
+          for (const [from,to,mask] of format) bodyFormat.push([nextLineStart+from,nextLineStart+to,mask]);
+        }
+        lines.push(line);
+        nextLineStart += text.length + 1;
+      }
+      function addNote(note) {
+        const ranges = note.format ? handoverFormatRanges(note.text, note.format) : [];
+        // Keep the original delimiter widths for note offsets; the mail joins lines with one LF.
+        const parts = note.text.split(/(\r\n|\r|\n)/);
+        let start = 0, firstRange = 0;
+        for (let i=0; i<parts.length; i+=2) {
+          const text = parts[i], end = start + text.length;
+          const important = !!note.important && !!text, prefix = important ? 'Vigtigt · ' : '';
+          const format = [];
+          while (firstRange < ranges.length && ranges[firstRange][1] <= start) firstRange++;
+          for (let j=firstRange; j<ranges.length && ranges[j][0]<end; j++) {
+            const [from,to,mask] = ranges[j];
+            const left = Math.max(start,from), right = Math.min(end,to);
+            if (left < right) format.push([prefix.length+left-start,prefix.length+right-start,mask]);
+          }
+          add(prefix + text, important, format);
+          start = end + (parts[i+1]?.length || 0);
+        }
+      }
       add('Godmorgen 😊'); add('');
       add('Der er oprettet ' + (counts.created ?? '…') + ' ' + (counts.created === 1 ? 'vagt' : 'vagter')
         + ' og booket ' + (counts.booked ?? '…') + '.');
@@ -5837,15 +5976,12 @@
       }
       for (const group of cases) {
         add('');
-        for (const note of group) {
-          for (const paragraph of note.text.replace(/\r\n?/g, '\n').split('\n')) {
-            add(note.important && paragraph ? 'Vigtigt · ' + paragraph : paragraph, !!note.important && !!paragraph);
-          }
-        }
+        for (const note of group) addNote(note);
       }
       add(''); add('Rigtig god vagt');
       const body = lines.map(line => line.text).join('\n');
       return { subject: 'Overlevering (' + day.date.split('-').reverse().join('.') + ')', body, lines,
+        ...(bodyFormat.length ? {format:bodyFormat} : {}),
         complete: verifiedSender && counts.created !== null && counts.booked !== null && body.length <= 48000,
         authorId: verifiedSender ? user.id : null, signatureName: verifiedSender ? user.name.trim() : null, counts, sourceCounts };
     }
@@ -5899,6 +6035,148 @@
     return { store, today, getMail, getWeeklyReports, getDailyArchiveUrl };
   }
 
+  function initHandoverFormatting(textarea) {
+    const label=textarea.closest('label');
+    const name=label.textContent.trim();
+    const rich=document.createElement('div'), bar=document.createElement('div'), toolbar=document.createElement('span'), status=document.createElement('small');
+    let active=false, range=null;
+    function button(name) {
+      const b=document.createElement('button');b.type='button';b.textContent=name;return b;
+    }
+    const toggle=button('Aa');
+    toggle.title='Tekstformatering';toggle.setAttribute('aria-expanded','false');
+    bar.className='tpHoRow';
+    toolbar.id='tpHoFormattingTools';toolbar.style.display='contents';toolbar.hidden=true;
+    toolbar.setAttribute('role','group');toolbar.setAttribute('aria-label','Tekstformatering');
+    toggle.setAttribute('aria-controls',toolbar.id);
+    rich.hidden=true;rich.contentEditable='true';rich.setAttribute('role','textbox');
+    rich.setAttribute('aria-multiline','true');rich.setAttribute('aria-label',name);
+    rich.style.cssText='white-space:pre-wrap;overflow-wrap:anywhere;min-height:84px;max-height:40vh;overflow:auto;background:white;border:1px solid #87959c;border-radius:4px;padding:4px;margin:5px 0';
+    status.setAttribute('aria-live','polite');
+    bar.append(toggle,toolbar);label.after(rich,bar,status);
+
+    // The browser's editing commands retain native text selection and undo. Only this allowlist is serialized.
+    const blue='#174c85', yellow='#fff2a8';
+    const isBlue=c=>['#174c85','rgb(23,76,133)'].includes(String(c).toLowerCase().replace(/\s/g,''));
+    const isYellow=c=>['#fff2a8','rgb(255,242,168)'].includes(String(c).toLowerCase().replace(/\s/g,''));
+    const commands=[
+      {label:'Fed',cmd:'bold'}, {label:'Kursiv',cmd:'italic'},
+      {label:'Blå tekst',cmd:'foreColor',on:blue,off:'#202b31',matches:isBlue},
+      {label:'Gul fremhævning',cmd:'hiliteColor',state:'backColor',on:yellow,off:'transparent',matches:isYellow}
+    ];
+    function pressed(c) {
+      return c.matches?c.matches(document.queryCommandValue(c.state || c.cmd)):document.queryCommandState(c.cmd);
+    }
+    function remember() {
+      const s=window.getSelection();
+      if (!s?.rangeCount || !rich.contains(s.anchorNode) || !rich.contains(s.focusNode)) return;
+      range=s.getRangeAt(0).cloneRange();
+      for (const c of commands) c.button.setAttribute('aria-pressed',String(pressed(c)));
+    }
+    function restore() {
+      rich.focus();
+      if (!range || !rich.contains(range.commonAncestorContainer)) {
+        range=document.createRange();range.selectNodeContents(rich);range.collapse(false);
+      }
+      const s=window.getSelection();s.removeAllRanges();s.addRange(range);
+    }
+    function apply(c) {
+      if (textarea.disabled || !active) return;
+      restore();
+      document.execCommand(c.cmd,false,c.matches?(pressed(c)?c.off:c.on):null);
+      remember();
+    }
+    for (const c of commands) {
+      c.button=button(c.label);c.button.setAttribute('aria-pressed','false');
+      if (c.cmd==='bold') c.button.style.fontWeight='700';
+      if (c.cmd==='italic') c.button.style.fontStyle='italic';
+      c.button.addEventListener('mousedown',e=>{remember();e.preventDefault();});
+      c.button.addEventListener('click',()=>apply(c));toolbar.append(c.button);
+    }
+    function focus() {if (active) rich.focus();else textarea.focus();}
+    toggle.addEventListener('click',()=>{
+      if (!active) {
+        const from=textarea.selectionStart,to=textarea.selectionEnd;
+        const initial=document.createTextNode(textarea.value);rich.replaceChildren(initial);
+        range=document.createRange();range.setStart(initial,from);range.setEnd(initial,to);
+        active=true;textarea.required=false;textarea.hidden=true;rich.hidden=false;
+      }
+      toolbar.hidden=!toolbar.hidden;toggle.setAttribute('aria-expanded',String(!toolbar.hidden));restore();
+    });
+    label.addEventListener('click',event=>{if(active){event.preventDefault();focus();}});
+    for (const type of ['keyup','mouseup','input','focusout']) rich.addEventListener(type,remember);
+    rich.addEventListener('keydown',e=>{
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && ['b','i'].includes(e.key.toLowerCase())) {
+        e.preventDefault();remember();apply(commands[e.key.toLowerCase()==='b'?0:1]);
+      }
+    });
+    function insertPlain(event, transfer) {
+      event.preventDefault();
+      if (textarea.disabled || !transfer) return;
+      const text=transfer.getData('text/plain').replace(/\r\n?/g,'\n');
+      if (!text) return;
+      if (event.type==='drop' && document.caretRangeFromPoint) {
+        const target=document.caretRangeFromPoint(event.clientX,event.clientY);
+        if (target && rich.contains(target.startContainer)) range=target;
+      } else remember();
+      restore();
+      if (rich.innerText.length-window.getSelection().toString().length+text.length>textarea.maxLength) {
+        status.textContent='Notatet må højst være '+textarea.maxLength+' tegn.';return;
+      }
+      document.execCommand('insertText',false,text);remember();
+    }
+    rich.addEventListener('paste',e=>insertPlain(e,e.clipboardData));
+    rich.addEventListener('dragover',e=>e.preventDefault());
+    rich.addEventListener('drop',e=>insertPlain(e,e.dataTransfer));
+    rich.addEventListener('input',()=>{status.textContent='';});
+
+    function value() {
+      if (!active) return {text:textarea.value.trim()};
+      let raw='';const ranges=[];
+      function emit(value,mask) {
+        if (!value) return;
+        const start=raw.length;raw+=value;
+        if (!mask) return;
+        const previous=ranges[ranges.length-1];
+        if (previous && previous[1]===start && previous[2]===mask) previous[1]=raw.length;
+        else ranges.push([start,raw.length,mask]);
+      }
+      function visit(parent,mask) {
+        let lastBlock=false,first=true;
+        for (const n of parent.childNodes) {
+          if (n.nodeType===3 && !n.length) continue;
+          const block=n.nodeName==='DIV' || n.nodeName==='P';
+          // A preceding inline BR or literal newline already starts the next block's line.
+          // Adjacent blocks still need a separator, including intentionally empty paragraphs.
+          if (!first && (lastBlock || (block && !raw.endsWith('\n')))) emit('\n',0);
+          first=false;lastBlock=block;
+          if (n.nodeType===3) {emit(n.data.replace(/\u00a0/g,' '),mask);continue;}
+          if (n.nodeType!==1) continue;
+          if (n.nodeName==='BR') {if(parent.childNodes.length!==1) emit('\n',0);continue;}
+          const style=n.style;let m=mask;
+          if (n.matches('b,strong')) m|=1;
+          if (n.matches('i,em')) m|=2;
+          if (style.fontWeight) m=style.fontWeight==='bold'||Number(style.fontWeight)>=600?m|1:m&~1;
+          if (style.fontStyle) m=style.fontStyle==='italic'?m|2:m&~2;
+          const color=style.color || (n.nodeName==='FONT' && n.getAttribute('color'));
+          if (color) m=isBlue(color)?m|4:m&~4;
+          if (style.backgroundColor) m=isYellow(style.backgroundColor)?m|8:m&~8;
+          visit(n,m);
+        }
+      }
+      visit(rich,0);
+      const text=raw.trim();
+      if (text.length>textarea.maxLength) {
+        status.textContent='Notatet må højst være '+textarea.maxLength+' tegn.';focus();return null;
+      }
+      const from=raw.length-raw.trimStart().length,to=from+text.length;
+      const format=ranges.filter(([a,b])=>a<to && b>from)
+        .map(([a,b,mask])=>[Math.max(a,from)-from,Math.min(b,to)-from,mask]);
+      return format.length?{text,format}:{text};
+    }
+    return {value,focus,setDisabled(disabled){rich.contentEditable=String(!disabled);}};
+  }
+
   function initHandoverPanel(button, {store, today, getMail, getWeeklyReports, getDailyArchiveUrl}) {
     if (!button || button.dataset.tpHandoverBound) return;
     button.dataset.tpHandoverBound = '1';
@@ -5930,11 +6208,13 @@
       '#tpHandoverPanel *{box-sizing:border-box}#tpHandoverPanel h3,#tpHandoverPanel p{margin:5px 0}',
       '#tpHandoverPanel p{white-space:pre-wrap}#tpHandoverPanel .tpHoRow{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:6px 0}',
       '#tpHandoverPanel .tpHoRow label{display:inline-flex;align-items:center;gap:4px}#tpHandoverPanel input[type=checkbox]{width:auto;margin:0}',
+      '#tpHandoverPanel form>small{display:block;margin-bottom:3px}',
       '#tpHandoverPanel button,#tpHandoverPanel input,#tpHandoverPanel textarea{font:inherit}#tpHandoverPanel button{color:#174c65;border:1px solid #bdc8ce;background:#fff;border-radius:4px;padding:4px 8px;cursor:pointer;min-height:30px}',
       '#tpHandoverPanel button:disabled{opacity:.55;cursor:default}#tpHandoverPanel button[aria-pressed=true],#tpHandoverPanel .tpHoPrimary{background:#185378;color:#fff}',
       '#tpHandoverPanel textarea{display:block;width:100%;margin:5px 0;min-height:84px;resize:vertical}#tpHandoverPanel .tpHoMail,#tpHandoverPanel form{background:#f4f6f7;border-radius:5px;padding:6px 9px;margin:6px 0}',
       '#tpHandoverPanel .tpHoMail p{margin:8px 0}#tpHandoverPanel .tpHoImportant{color:#962b2b;font-weight:bold}#tpHandoverPanel article,#tpHandoverPanel details{border-top:1px solid #d5dce0;padding:7px 0}',
       '#tpHandoverPanel article article{margin-left:10px;border-left:2px solid #d5dce0;padding-left:8px}#tpHandoverPanel small{color:#475762}#tpHandoverPanel summary{cursor:pointer;color:#174c65}#tpHandoverPanel :focus-visible{outline:2px solid #185378;outline-offset:1px}',
+      '#tpHandoverPanel .tpHoDelete{float:right;min-width:30px;padding:1px 5px;color:#59666c;border-color:transparent}#tpHandoverPanel .tpHoDelete:hover{border-color:#bdc8ce}#tpHandoverPanel dialog{width:min(360px,calc(100vw - 24px));max-height:80vh;overflow:auto;padding:16px;border:1px solid #bdc8ce;border-radius:8px;color:#202b31}#tpHandoverPanel dialog::backdrop{background:#17242d55}#tpHandoverPanel dialog blockquote{margin:8px 0;padding-left:8px;border-left:2px solid #bdc8ce;white-space:pre-wrap;overflow-wrap:anywhere;max-height:35vh;overflow:auto}',
       '@media(pointer:coarse){#tpHandoverPanel button,#tpHandoverPanel summary{min-height:44px}#tpHandoverPanel textarea,#tpHandoverPanel input{font-size:16px}}'
     ].join('\n');
     const nav = el('div',undefined,'tpHoRow'), content = el('div'), status = el('div');
@@ -5963,6 +6243,8 @@
       clearInterval(timer);
       observer?.disconnect();
       window.removeEventListener('resize',position);
+      window.removeEventListener('focus',rollToToday);
+      document.removeEventListener('visibilitychange',rollToToday);
       button.setAttribute('aria-expanded','false');
       // Keep an unsaved edit in this tab while the user visits another Temponizer panel.
       if (!editor) {content.replaceChildren();day=null;mail=null;}
@@ -5973,13 +6255,14 @@
     function setView(next) {
       view = next;
       dayTab.setAttribute('aria-pressed',String(next === 'day'));
-      archiveTab.setAttribute('aria-pressed',String(next === 'archive'));
+      archiveTab.setAttribute('aria-pressed',String(next !== 'day'));
       status.textContent = '';
     }
     function controls(disabled) {
       saving = disabled;
       for (const b of [dayTab,archiveTab,close]) b.disabled = disabled || (!!editor && b !== close);
       if (editor) for (const node of editor.form.elements) node.disabled = disabled;
+      editor?.formatting.setDisabled(disabled);
     }
     function dateOK(value) {
       return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) && value <= today();
@@ -6005,11 +6288,54 @@
       const suffix='\n\nVenlig hilsen\n'+draft.requestedBy+'\nVikarkonsulent · AjourCare';
       return draft.body.endsWith(suffix)?suffix:'';
     }
+    function appendFormattedText(target,text,format=[],offset=0,rangeIndex=0,important=false) {
+      let written=0;
+      while (rangeIndex<format.length) {
+        const [from,to,mask]=format[rangeIndex];
+        if (from>=offset+text.length) break;
+        if (to>offset) {
+          const start=Math.max(0,from-offset), end=Math.min(text.length,to-offset);
+          target.append(text.slice(written,start));
+          const run=el('span',text.slice(start,end));
+          if (mask&1) run.style.fontWeight='bold';
+          if (mask&2) run.style.fontStyle='italic';
+          if ((mask&4) && !important) run.style.color='#174c85';
+          if (mask&8) run.style.backgroundColor='#fff2a8';
+          target.append(run);written=end;
+          if (to>offset+text.length) break;
+        }
+        rangeIndex++;
+      }
+      target.append(text.slice(written));
+      return rangeIndex;
+    }
+    function appendMailBody(target,text,format,forClipboard=false) {
+      let offset=0, rangeIndex=0;
+      for (const line of text.split('\n')) {
+        const important=line.startsWith('Vigtigt · ');
+        const part=important?el('strong',undefined,'tpHoImportant'):document.createDocumentFragment();
+        if (important) part.style.color='#962b2b';
+        rangeIndex=appendFormattedText(part,line,format,offset,rangeIndex,important);
+        if (forClipboard) {
+          const paragraph=el('p');
+          paragraph.append(line?part:el('br'));
+          target.append(paragraph);
+        } else {
+          if (offset) target.append('\n');
+          target.append(part);
+        }
+        offset+=line.length+1;
+      }
+    }
     function appendMail(target, draft, frozen, forOutlook = false) {
       const block = el('div',undefined,'tpHoMail');
       block.append(el('h3',draft.subject));
       if (!frozen && Array.isArray(draft.lines)) {
-        for (const line of draft.lines) block.append(el('p',line.text,line.important?'tpHoImportant':''));
+        for (const line of draft.lines) {
+          const paragraph=el('p',undefined,line.important?'tpHoImportant':'');
+          appendFormattedText(paragraph,line.text,line.format,0,0,line.important);
+          block.append(paragraph);
+        }
       } else {
         const body=el('p');
         const copyable=el('span',undefined,'tpHoCopy');
@@ -6017,9 +6343,7 @@
         // 7.14.38 sealed its generated signature into the snapshot without a format marker.
         const suffix=forOutlook && legacySignature(draft);
         if (suffix) text=text.slice(0,-suffix.length);
-        for (const line of text.split(/(?<=\n)/)) {
-          copyable.append(line.startsWith('Vigtigt · ')?el('strong',line,'tpHoImportant'):document.createTextNode(line));
-        }
+        appendMailBody(copyable,text,draft.format);
         body.append(copyable,document.createTextNode(draft.body.slice(text.length)));
         block.append(body);
       }
@@ -6077,6 +6401,67 @@
       if (dirty()) send.disabled=true;
       content.append(form);
     }
+    function appendDeleteNote(node, note, record) {
+      if (view!=='day' || record.state!=='open' || record.date!==today()) return;
+      const label=note.replyTo?'Slet opfølgning':'Slet hændelse';
+      const trigger=action('×',ask);
+      trigger.className='tpHoDelete';trigger.dataset.noteId=note.id;
+      trigger.setAttribute('aria-label',label);trigger.title=label;
+      node.prepend(trigger);
+      function ask() {
+        if (saving || popup.hidden || !trigger.isConnected || previewOpen || view!=='day'
+          || day?.state!=='open' || day.date!==record.date || popup.querySelector('dialog[open]')) return;
+        if (record.date!==today()) {openDay(today());return;}
+        const expectedReplies=record.notes.filter(reply=>reply.replyTo===note.id).map(reply=>reply.id);
+        const dialog=el('dialog'), title=label+'?', actions=el('div',undefined,'tpHoRow');
+        dialog.setAttribute('aria-label',title);
+        dialog.append(el('strong',title),el('blockquote',note.text));
+        if (expectedReplies.length) dialog.append(el('p',expectedReplies.length+' '+(expectedReplies.length===1?'opfølgning slettes':'opfølgninger slettes')+' også.'));
+        else if (!note.replyTo) dialog.append(el('p','Ingen opfølgninger slettes.'));
+        let processing=false;
+        function dismiss() {
+          dialog.close();dialog.remove();
+          const buttons=Array.from(content.querySelectorAll('.tpHoDelete'));
+          const focus=buttons.find(b=>b.dataset.noteId===note.id) || buttons.find(b=>b.dataset.noteId===note.replyTo)
+            || content.querySelector('button') || dayTab;
+          if (!popup.hidden) focus.focus();
+        }
+        const cancel=action('Annuller',()=>{if (!processing) dismiss();});
+        const confirm=action('Slet',async()=>{
+          if (processing || saving || !dialog.open || popup.hidden) return;
+          if (record.date!==today() || selectedDate!==record.date || view!=='day' || previewOpen || day?.state!=='open') {
+            dismiss();
+            if (view==='day' && record.date!==today()) openDay(today());
+            status.textContent='Du kan kun slette fra dagens åbne kladde.';
+            return;
+          }
+          processing=true;cancel.disabled=true;confirm.disabled=true;
+          controls(true);++generation;loading=false;
+          let message;
+          try {
+            const updated=await store.removeNote(record.date,{id:note.id,expectedReplies});
+            if (updated?.date!==record.date || !Object.hasOwn(states,updated.state) || !Array.isArray(updated.notes)
+              || updated.notes.some(n=>n.id===note.id || n.replyTo===note.id || expectedReplies.includes(n.id))) throw Error();
+            day=updated;mail=null;controls(false);renderDay();
+            message=note.replyTo?'Opfølgningen er slettet.':'Hændelsen er slettet.';
+          } catch(error) {
+            controls(false);
+            await refresh(true);
+            if (error?.code==='HANDOVER_CONFLICT') message='Hændelsen er ændret. Gennemgå opfølgningerne, og bekræft sletningen igen.';
+            else if (error?.code==='HANDOVER_DATE') message='Du kan kun slette fra dagens åbne kladde.';
+            else message=writingError(error);
+            if (!day && status.textContent && status.textContent!==message) message+=' '+status.textContent;
+          } finally {
+            controls(false);dismiss();
+          }
+          status.textContent=message;
+        });
+        actions.append(cancel,confirm);dialog.append(actions);popup.append(dialog);
+        dialog.addEventListener('keydown',event=>{if(event.key==='Escape')event.stopPropagation();});
+        dialog.addEventListener('cancel',event=>{event.preventDefault();if (!processing) dismiss();});
+        dialog.showModal();cancel.focus();
+      }
+    }
     function appendNotes(target, record, editable) {
       const nodes = new Map(), notes = record.notes || [];
       if (!notes.length) target.append(el('p','Ingen notater endnu.'));
@@ -6087,29 +6472,45 @@
         const author=note.author && note.initials && note.author!==note.initials ? note.author+' ('+note.initials+')' : note.author||note.initials;
         node.append(el('small',[author,time].filter(Boolean).join(' · ')));
         if (note.important) node.append(el('strong',' · Vigtigt','tpHoImportant'));
-        node.append(el('p',note.text));
+        const paragraph=el('p');
+        appendFormattedText(paragraph,note.text,note.format);
+        node.append(paragraph);
+        if (editable) appendDeleteNote(node,note,record);
         if (editable && !note.replyTo) node.append(action('Tilføj opfølgning',()=>startEdit(note.id)));
         nodes.set(note.id,node);
       }
       for (const note of notes) (nodes.get(note.replyTo) || target).append(nodes.get(note.id));
     }
     function dateControl() {
-      const row = el('div',undefined,'tpHoRow'), label = el('label','Arbejdsdato');
-      const field = el('input'); field.type='date'; field.value=selectedDate; field.max=today();
-      field.addEventListener('change',()=>{
-        if (dateOK(field.value)) openDay(field.value);
-        else field.value = selectedDate;
+      const form = el('form',undefined,'tpHoRow'), label = el('label','Arbejdsdato');
+      const field=el('input');field.type='date';field.required=true;field.max=today();
+      const open=el('button','Åbn dato');open.type='submit';
+      field.addEventListener('focus',()=>{field.max=today();});
+      form.addEventListener('submit',e=>{
+        e.preventDefault();
+        if (dateOK(field.value)) openDay(field.value,'archiveDay');
       });
-      label.append(field);row.append(label);
-      if (previewOpen) row.append(el('small',states[day.state] || 'Ukendt status'));
-      return row;
+      label.append(field);form.append(label,open);
+      return form;
+    }
+    function rollToToday() {
+      if (!popup.hidden && view==='archive') {
+        const picker=content.querySelector('input[type=date]');
+        if (picker) picker.max=today();
+      }
+      if (popup.hidden || view !== 'day' || editor || saving || selectedDate === today()) return false;
+      openDay(today());
+      return true;
     }
     function renderDay() {
-      if (popup.hidden || editor || view !== 'day' || !day) return;
-      content.replaceChildren(dateControl());
+      if (popup.hidden || editor || view === 'archive' || !day || rollToToday()) return;
+      const heading=el('h3',formatDate(selectedDate));
+      content.replaceChildren(heading);
+      if (previewOpen) content.append(el('small',states[day.state] || 'Ukendt status'));
       const open = day.state === 'open', actions = el('div',undefined,'tpHoRow');
       if (open && !previewOpen) actions.append(action('Tilføj hændelse',()=>startEdit(null)));
       actions.append(action(previewOpen?'Tilbage til hændelser':'Mailudkast',()=>{
+        if (rollToToday()) return;
         previewOpen=!previewOpen;mail=null;ownerId=null;status.textContent='';
         if (previewOpen) refresh(true);
         else {++generation;loading=false;}
@@ -6136,12 +6537,12 @@
       content.append(action('Læs seneste overlevering',latest));
     }
     async function refresh(force = false) {
-      if (popup.hidden || saving || view !== 'day' || (loading && !force)) return;
+      if (popup.hidden || saving || rollToToday() || view === 'archive' || (loading && !force)) return;
       const token = ++generation, date = selectedDate;
       loading = true;
       try {
         const next = await store.getDay(date);
-        if (!current(token)) return;
+        if (!current(token) || rollToToday()) return;
         if (next.date !== date || !Object.hasOwn(states,next.state)) throw Error();
         let nextMail = null, nextOwner=null, identityError=null;
         if (!manual || manual.date!==date || manual.revision!==next.revision) {
@@ -6155,6 +6556,7 @@
         if (!current(token)) return;
         const changed = !day || next.revision !== day.revision || next.state !== day.state || nextOwner!==ownerId ||
           nextMail?.body !== mail?.body || nextMail?.complete !== mail?.complete ||
+          JSON.stringify(nextMail?.format)!==JSON.stringify(mail?.format) ||
           nextMail?.subject !== mail?.subject || nextMail?.authorId !== mail?.authorId || nextMail?.signatureName !== mail?.signatureName ||
           nextMail?.sourceCounts?.created !== mail?.sourceCounts?.created || nextMail?.sourceCounts?.booked !== mail?.sourceCounts?.booked;
         day=next;mail=nextMail;ownerId=nextOwner;loading=false;
@@ -6173,16 +6575,18 @@
         }
       } finally {if (current(token)) loading=false;}
     }
-    function openDay(date) {
+    function openDay(date,context='day') {
       if (saving || editor) return;
       ++generation; loading=false; previewOpen=false; selectedDate=date || today(); day=null; mail=null; sendAttempt=null;
-      setView('day'); content.replaceChildren(el('p','Henter overlevering …'));
+      if (content.contains(document.activeElement)) (context==='day'?dayTab:archiveTab).focus();
+      setView(context); content.replaceChildren(el('p','Henter overlevering …'));
       refresh(true);
     }
     function startEdit(replyTo) {
-      if (!day || day.state!=='open' || saving) return;
+      if (!day || day.state!=='open' || saving || rollToToday()) return;
       const form = el('form'), label=el('label',replyTo?'Hvad er opfølgningen?':'Hvad skal næste vagt vide?');
       const text=el('textarea'); text.required=true; text.maxLength=2000; label.append(text);
+      if (!replyTo) text.placeholder='Hvad er der sket? Hvad er aftalt? Skriv gerne hvem der følger op og hvornår, hvis noget stadig er åbent.';
       const mark=el('input');mark.type='checkbox';
       const important=el('label');important.append(mark,document.createTextNode('Vigtigt'));
       const save=el('button','Gem','tpHoPrimary');save.type='submit';
@@ -6192,21 +6596,26 @@
         content.querySelector('button')?.focus();
       });
       const row=el('div',undefined,'tpHoRow');row.append(important,save,cancel);
-      form.append(label,row);content.replaceChildren(form);
-      editor={form,text,mark,save,replyTo,id:crypto.randomUUID()};
-      controls(false);status.textContent='';text.focus();
+      const editDate=day.date;
+      form.append(el('small',formatDate(editDate)),label,row);content.replaceChildren(form);
+      const formatting=initHandoverFormatting(text);
+      editor={form,formatting,save,id:crypto.randomUUID()};
+      controls(false);status.textContent='';formatting.focus();
       form.addEventListener('submit',async e=>{
         e.preventDefault();
-        if (saving || day?.state!=='open' || !text.value.trim()) return;
+        if (saving || day?.state!=='open') return;
+        const note=formatting.value();
+        if (!note?.text) {formatting.focus();return;}
         // A failed request may already have reached the store. A retry sends the same event id.
-        const entry=editor, payload={id:entry.id,text:text.value.trim(),important:mark.checked,replyTo};
+        const entry=editor, payload={id:entry.id,...note,important:mark.checked,replyTo};
         controls(true); ++generation;loading=false;
         try {
-          const saved=await store.addNote(selectedDate,payload);
-          if (!saved || saved.date!==selectedDate || !saved.notes.some(n=>n.id===entry.id)) throw Error();
+          const saved=await store.addNote(editDate,payload);
+          if (!saved || saved.date!==editDate || !saved.notes.some(n=>n.id===entry.id)) throw Error();
           day=saved; mail=null; editor=null; previewOpen=false;
           controls(false); status.textContent='Gemt i fælles kladde.';
-          renderDay(); await refresh(true);
+          if (rollToToday()) status.textContent='Gemt i overleveringen for '+formatDate(editDate)+'.';
+          else { renderDay(); await refresh(true); }
         } catch(error) {
           status.textContent=writingError(error);controls(false);
           if (error?.code==='HANDOVER_CLOSED') {entry.save.disabled=true;refresh(true);}
@@ -6214,11 +6623,13 @@
       });
     }
     async function prepareMail() {
-      if (saving || day?.state!=='open' || !mail?.complete || !Number.isSafeInteger(mail.authorId) || mail.authorId<=0 || !previewOpen || editor) return;
+      if (saving || rollToToday() || day?.state!=='open' || !mail?.complete || !Number.isSafeInteger(mail.authorId) || mail.authorId<=0 || !previewOpen || editor) return;
       const shown=mail, revision=day.revision, date=selectedDate;
       if (!sendAttempt || sendAttempt.revision!==revision || sendAttempt.body!==shown.body ||
-          sendAttempt.subject!==shown.subject || sendAttempt.authorId!==shown.authorId) {
+          sendAttempt.subject!==shown.subject || sendAttempt.authorId!==shown.authorId ||
+          JSON.stringify(sendAttempt.format)!==JSON.stringify(shown.format)) {
         sendAttempt={id:crypto.randomUUID(),revision,subject:shown.subject,body:shown.body,authorId:shown.authorId};
+        if (shown.format?.length) sendAttempt.format=shown.format;
       }
       controls(true); ++generation; loading=false;
       for (const b of content.querySelectorAll('button,input')) b.disabled=true;
@@ -6226,27 +6637,21 @@
         const accepted=await store.prepareOutlook(date,sendAttempt);
         if (accepted?.date!==date || accepted.state!=='outlook' || accepted.delivery?.id!==sendAttempt.id) throw Error();
         composeId=accepted.openDraft===true?sendAttempt.id:null;
-        day=accepted;ownerId=shown.authorId;mail=null;renderDay();
-        status.textContent='';
+        day=accepted;ownerId=shown.authorId;mail=null;controls(false);
+        if (rollToToday()) status.textContent='Mailen for '+formatDate(date)+' er klargjort og kan åbnes i Arkiv.';
+        else { renderDay();status.textContent=''; }
       } catch(error) {
         controls(false);
         await refresh(true);
-        if (!popup.hidden && view==='day' && selectedDate===date) status.textContent=writingError(error);
+        if (!popup.hidden && view!=='archive' && selectedDate===date) status.textContent=writingError(error);
       } finally {controls(false);}
     }
     function link(label,url) {
       const a=el('a',label);a.href=url;a.target='_blank';a.rel='noopener noreferrer';return a;
     }
-    async function copyMail(body, container) {
+    async function copyMail(body, container, format) {
       const rich=el('div');
-      for (const line of body.split('\n')) {
-        const paragraph=el('p');
-        if (line.startsWith('Vigtigt · ')) {
-          const bold=el('strong',line);bold.style.color='#962b2b';paragraph.append(bold);
-        } else if (line) paragraph.textContent=line;
-        else paragraph.append(el('br'));
-        rich.append(paragraph);
-      }
+      appendMailBody(rich,body,format,true);
       try {
         const data = new ClipboardItem({'text/plain':new Blob([body],{type:'text/plain'}),
           'text/html':new Blob([rich.outerHTML],{type:'text/html'})});
@@ -6271,7 +6676,7 @@
       if (!ownerId || ownerId!==delivery.requestedById) return;
       const body=content.querySelector('.tpHoMail .tpHoCopy');
       const actions=el('div',undefined,'tpHoRow');
-      actions.append(action('Kopiér mailtekst',()=>copyMail(body.textContent,body)));
+      actions.append(action('Kopiér mailtekst',()=>copyMail(body.textContent,body,delivery.format)));
       if (composeId===delivery.id) {
         const url='https://outlook.office.com/mail/deeplink/compose?subject='+encodeURIComponent(delivery.subject)
           +'&to='+encodeURIComponent('vikar@ajourcare.dk');
@@ -6289,7 +6694,7 @@
       finish.append(action('Jeg har sendt mailen',()=>finishMail(true)),cancel);content.append(finish);
     }
     async function finishMail(sent) {
-      if (saving || day?.state!=='outlook' || !ownerId || ownerId!==day.delivery?.requestedById) return;
+      if (saving || rollToToday() || day?.state!=='outlook' || !ownerId || ownerId!==day.delivery?.requestedById) return;
       const date=day.date, id=day.delivery.id;
       controls(true);++generation;loading=false;
       for (const el of content.querySelectorAll('button,input')) el.disabled=true;
@@ -6334,7 +6739,7 @@
       }
       if (record.delivery) appendMail(item,record.delivery,true);
       if (record.notes?.length) appendNotes(details(item,'Interne notater'),record,false);
-      item.append(action('Åbn hændelser',()=>openDay(record.date)));
+      item.append(action('Åbn hændelser',()=>openDay(record.date,'archiveDay')));
       return item;
     }
     async function latest() {
@@ -6356,7 +6761,7 @@
       if (saving || editor) return;
       const token=++generation;loading=false;setView('archive');content.replaceChildren(action('Læs seneste overlevering',latest));
       const daily=el('section'), weekly=el('section');
-      daily.append(el('h3','Daglige overleveringer'));weekly.append(el('h3','Ugerapporter'));content.append(daily,weekly);
+      daily.append(el('h3','Daglige overleveringer'),dateControl());weekly.append(el('h3','Ugerapporter'));content.append(daily,weekly);
       daily.append(dailyArchiveLink(token));
       async function list(before,more) {
         if (more) more.disabled=true;
@@ -6389,8 +6794,10 @@
       if (!popup.hidden) {hide();return;}
       popup.hidden=false;button.setAttribute('aria-expanded','true');
       position();window.addEventListener('resize',position);
+      window.addEventListener('focus',rollToToday);
+      document.addEventListener('visibilitychange',rollToToday);
       if (typeof ResizeObserver==='function') {observer=new ResizeObserver(position);observer.observe(dock);}
-      if (editor) {refresh(true);editor.text.focus();}
+      if (editor) {refresh(true);editor.formatting.focus();}
       else {openDay(today());dayTab.focus();}
       timer=setInterval(()=>refresh(),30000);
     });
