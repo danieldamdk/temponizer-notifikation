@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Temponizer -> Pushover + Toast + Mail + SMS + Quick "Intet Svar" (AjourCare)
 // @namespace    ajourcare.dk
-// @version      7.14.37
+// @version      7.14.38
 // @description  Notifikation ved nye indgaaende vikarbeskeder, interesse og IPnordic-opkald, Pushover/Toast, Mail-status, SMS, hurtig telefonregistrering, vikaroverblik og autorisationskontrol.
 // @match        https://ajourcare.temponizer.dk/*
 // @grant        GM_xmlhttpRequest
@@ -25,7 +25,7 @@
 
 (() => {
   'use strict';
-  const TP_VERSION = '7.14.37';
+  const TP_VERSION = '7.14.38';
   const IS_TEST = globalThis.__TP_TEST_MODE__ === true;
 
   const PUSHOVER_CONFIG_KEY = 'tpPushoverAppConfigV1';
@@ -5416,6 +5416,956 @@
     paintIPnordicSetupStatus('idle');
   }
 
+  function createHandoverStore({ site = TP_MAIL_PUSH.spSite, request = gmRequest, digest = getSharePointDigest } = {}) {
+    const web = site.replace(/\/$/, '') + '/_api/web';
+    const list = web + "/lists/getbytitle('TemponizerOverlevering')";
+    const accept = 'application/json;odata=verbose';
+    const states = ['open', 'outlook', 'sent'];
+    let entityType;
+
+    function failure(code) {
+      const messages = {
+        HANDOVER_INVALID: 'Overleveringens data kunne ikke valideres.',
+        HANDOVER_CLOSED: 'Overleveringen er låst for nye notater.',
+        HANDOVER_CONFLICT: 'Overleveringen er ændret. Hent den seneste version.',
+        HANDOVER_UNCONFIRMED: 'SharePoint kunne ikke bekræfte ændringen.',
+        HANDOVER_SETUP: 'SharePoint-listen er ikke klar til sikker skrivning.',
+        HANDOVER_FORBIDDEN: 'Kun den medarbejder, der åbnede Outlook-kladden, kan afslutte den.',
+        HANDOVER_ACCESS: 'Microsoft 365 afviste adgang til overleveringen.',
+        HANDOVER_FULL: 'Notatet fylder mere end den plads, der er tilbage til dagens overlevering.'
+      };
+      return Object.assign(new Error(messages[code]), { code });
+    }
+
+    function requireValid(condition) {
+      if (!condition) throw failure('HANDOVER_INVALID');
+    }
+
+    function validDate(value) {
+      if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+      const stamp = Date.parse(value + 'T00:00:00Z');
+      return Number.isFinite(stamp) && new Date(stamp).toISOString().slice(0, 10) === value;
+    }
+
+    function validTime(value) {
+      return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,7})?Z$/.test(value)
+        && validDate(value.slice(0, 10)) && Number.isFinite(Date.parse(value));
+    }
+
+    function validText(value, maxLength) {
+      return typeof value === 'string' && value.trim().length > 0 && value.length <= maxLength
+        && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(value);
+    }
+
+    function validId(value) {
+      return typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}$/.test(value);
+    }
+
+    function positiveId(value) { return Number.isSafeInteger(value) && value > 0; }
+
+    function empty(date) { return { schema: 1, date, state: 'open', notes: [], delivery: null }; }
+
+    function checked(document, date) {
+      requireValid(document && document.schema === 1 && validDate(date) && document.date === date
+        && states.includes(document.state) && Array.isArray(document.notes));
+      const ids = new Set();
+      for (const note of document.notes) {
+        requireValid(note && validId(note.id) && !ids.has(note.id) && validText(note.text, 12000)
+          && positiveId(note.authorId) && validText(note.author, 255) && validText(note.initials, 12)
+          && validTime(note.createdAt) && typeof note.important === 'boolean'
+          && (note.replyTo === null || ids.has(note.replyTo)));
+        ids.add(note.id);
+      }
+      const cancellations = document.outlookCancellations;
+      if (cancellations !== undefined) requireValid(Array.isArray(cancellations));
+      const cancelledIds = new Set();
+      for (const entry of cancellations || []) {
+        requireValid(entry && validId(entry.id) && !cancelledIds.has(entry.id) && positiveId(entry.byId) && validTime(entry.at));
+        cancelledIds.add(entry.id);
+      }
+      const delivery = document.delivery;
+      if (document.state === 'open') {
+        requireValid(delivery === null);
+      } else {
+        requireValid(delivery && validId(delivery.id) && validText(delivery.subject, 255)
+          && !/[\r\n]/.test(delivery.subject) && validText(delivery.body, 48000)
+          && positiveId(delivery.requestedById) && validText(delivery.requestedBy, 255) && validTime(delivery.requestedAt));
+        requireValid(!cancelledIds.has(delivery.id) && delivery.source === 'manual-outlook');
+        if (document.state === 'sent') requireValid(delivery.receipt === 'manual-outlook' && validTime(delivery.finishedAt));
+        else requireValid(delivery.receipt === null && delivery.finishedAt === null);
+      }
+      return document;
+    }
+
+    function view(row) {
+      const day = row.document;
+      const closed = day.state === 'sent';
+      return { ...day, revision: row.etag, closed, closedAt: closed ? day.delivery.finishedAt : null,
+        closedBy: closed ? day.delivery.requestedBy : null };
+    }
+
+    function json(response) {
+      try { return JSON.parse(response.responseText).d; }
+      catch (_) { throw failure('HANDOVER_INVALID'); }
+    }
+
+    function accessError(error) {
+      return error?.status === 401 || error?.status === 403 ? failure('HANDOVER_ACCESS') : error;
+    }
+
+    async function read(url) {
+      try { return await request({ url, headers: { Accept: accept, 'Cache-Control': 'no-cache', Pragma: 'no-cache' } }); }
+      catch (error) { throw accessError(error); }
+    }
+
+    async function identity() {
+      const response = await read(web + '/currentuser?$select=Id,Title');
+      const user = json(response);
+      const serverDate = /^Date:[ \t]*([^\r\n]+)/im.exec(response.responseHeaders || '');
+      requireValid(user && positiveId(user.Id) && validText(user.Title, 255)
+        && serverDate && Number.isFinite(Date.parse(serverDate[1])));
+      const name = user.Title.trim();
+      const words = name.split(/\s+/);
+      const initials = Array.from(words[0])[0] + (words.length > 1 ? Array.from(words[words.length - 1])[0] : '');
+      return { id: user.Id, name, initials: initials.toLocaleUpperCase('da-DK'), time: new Date(serverDate[1]).toISOString() };
+    }
+
+    async function ensureSchema() {
+      if (entityType) return;
+      const [title, note, metadata] = await Promise.all([
+        read(list + "/fields/getbyinternalnameortitle('Title')?$select=EnforceUniqueValues,Indexed"),
+        read(list + "/fields/getbyinternalnameortitle('Notat')?$select=TypeAsString,RichText,AppendOnly"),
+        read(list + '?$select=ListItemEntityTypeFullName')
+      ]);
+      const field = json(title), multiline = json(note), type = json(metadata)?.ListItemEntityTypeFullName;
+      if (field?.EnforceUniqueValues !== true || field.Indexed !== true || multiline?.TypeAsString !== 'Note'
+        || multiline.RichText !== false || multiline.AppendOnly !== false
+        || typeof type !== 'string' || !/^SP\.Data\.[A-Za-z0-9_]+$/.test(type)) throw failure('HANDOVER_SETUP');
+      entityType = type;
+    }
+
+    async function query(filter, count) {
+      const params = '/items?$select=Id,Title,Notat&$orderby=Title%20desc&$top=' + count
+        + (filter ? '&$filter=' + encodeURIComponent(filter) : '');
+      const page = json(await read(list + params));
+      requireValid(page && Array.isArray(page.results) && page.results.length <= count && (!page.__next || page.results.length === count));
+      return page.results.map(item => {
+        const etag = item?.__metadata?.etag;
+        requireValid(item && positiveId(item.Id) && typeof etag === 'string' && /^(?:W\/)?"[^"\r\n]+"$/.test(etag)
+          && typeof item.Notat === 'string');
+        let value;
+        try { value = JSON.parse(item.Notat); } catch (_) { throw failure('HANDOVER_INVALID'); }
+        return { id: item.Id, etag, document: checked(value, item.Title) };
+      });
+    }
+
+    async function find(date) {
+      requireValid(validDate(date));
+      const rows = await query("Title eq '" + date + "'", 2);
+      requireValid(rows.length <= 1 && (!rows[0] || rows[0].document.date === date));
+      return rows[0] || { id: null, etag: null, document: empty(date) };
+    }
+
+    async function listDays({ before, limit = 14 } = {}) {
+      requireValid((before == null || validDate(before)) && Number.isInteger(limit) && limit >= 1 && limit <= 100);
+      const rows = await query(before ? "Title lt '" + before + "'" : '', limit);
+      let previous = before;
+      for (const row of rows) {
+        requireValid(!previous || row.document.date < previous);
+        previous = row.document.date;
+      }
+      return rows.map(view);
+    }
+
+    async function getLatestClosed(before) {
+      while (true) {
+        const page = await listDays({ before, limit: 25 });
+        if (!page.length) return null;
+        const closed = page.find(day => day.closed);
+        if (closed) return closed;
+        before = page[page.length - 1].date;
+      }
+    }
+
+    async function write(row, document, token) {
+      const encoded = JSON.stringify(checked(document, document.date));
+      // Reserve space within SharePoint's multiline field for the final receipt.
+      requireValid(encoded.length <= (document.state === 'sent' ? 63999 : 60000));
+      const headers = { Accept: accept, 'Content-Type': accept, 'X-RequestDigest': token };
+      const payload = { __metadata: { type: entityType }, Notat: encoded };
+      let url = list + '/items';
+      if (row.id) {
+        url += '(' + row.id + ')';
+        headers['IF-MATCH'] = row.etag;
+        headers['X-HTTP-Method'] = 'MERGE';
+      } else {
+        payload.Title = document.date;
+      }
+      const response = await request({ method: 'POST', url, headers, data: JSON.stringify(payload) });
+      if (response.status !== (row.id ? 204 : 201)) throw failure('HANDOVER_UNCONFIRMED');
+    }
+
+    async function mutate(date, equivalent, change, result = view) {
+      requireValid(validDate(date));
+      await ensureSchema();
+      const user = await identity();
+      let row = await find(date);
+      for (let attempt = 0; attempt < 4; attempt++) {
+        if (equivalent(row.document, user)) return result(row, false);
+        const next = change(row, user);
+        let token;
+        try { token = await digest(); } catch (error) { throw accessError(error); }
+        let writeError = null;
+        try { await write(row, next, token); }
+        catch (error) {
+          if (error?.code === 'HANDOVER_INVALID') throw error;
+          writeError = accessError(error);
+        }
+        let fresh;
+        try { fresh = await find(date); }
+        catch (error) {
+          if (writeError?.code === 'HANDOVER_ACCESS') throw writeError;
+          const uncertain = failure('HANDOVER_UNCONFIRMED');
+          uncertain.causeCode = error?.code;
+          throw uncertain;
+        }
+        if (equivalent(fresh.document, user)) return result(fresh, !writeError);
+        if (writeError?.code === 'HANDOVER_ACCESS') throw writeError;
+        // SharePoint can return 400, 409 or 500 for a concurrent unique Title insertion.
+        // Only retry after reading the exact new row; the next write is ETag-conditional.
+        const raced = row.id ? writeError?.status === 412
+          : fresh.id && [400, 409, 500].includes(writeError?.status);
+        if (!raced) throw failure('HANDOVER_UNCONFIRMED');
+        row = fresh;
+      }
+      throw failure('HANDOVER_CONFLICT');
+    }
+
+    function ensureMailFits(day) {
+      // The final body contains each note once, with up to two separating line breaks
+      // and the mail formatter's visible prefix on each important non-empty line.
+      // The frame budgets cover greeting, totals, fixed subject, IDs, two occurrences
+      // of a 255-character sender name (including JSON escapes), and receipt fields.
+      let bodyLength = 768;
+      let storedLength = JSON.stringify(day).length + 4096;
+      for (const note of day.notes) {
+        const content = note.text.replace(/\r\n?/g, '\n');
+        const prefixLength = note.important ? content.split('\n').filter(Boolean).length * 'Vigtigt · '.length : 0;
+        bodyLength += content.length + prefixLength + 2;
+        storedLength += JSON.stringify(content).length - 2 + prefixLength + 4;
+      }
+      if (bodyLength > 48000 || storedLength > 60000) throw failure('HANDOVER_FULL');
+    }
+
+    function addNote(date, input) {
+      return mutate(date, (document, user) => {
+        requireValid(input && validId(input.id) && validText(input.text, 12000)
+          && (input.important == null || typeof input.important === 'boolean')
+          && (input.replyTo == null || validId(input.replyTo)));
+        const note = document.notes.find(entry => entry.id === input.id);
+        if (!note) return false;
+        if (note.authorId !== user.id || note.text !== input.text || note.important !== (input.important === true)
+          || note.replyTo !== (input.replyTo ?? null)) throw failure('HANDOVER_CONFLICT');
+        return true;
+      }, (row, user) => {
+        const day = row.document;
+        if (day.state !== 'open') throw failure('HANDOVER_CLOSED');
+        const note = { id: input.id, text: input.text, important: input.important === true, replyTo: input.replyTo ?? null,
+          authorId: user.id, author: user.name, initials: user.initials, createdAt: user.time };
+        const next = { ...day, notes: [...day.notes, note] };
+        ensureMailFits(next);
+        return next;
+      });
+    }
+
+    function prepareOutlook(date, input) {
+      return mutate(date, (document, user) => {
+        requireValid(input && validId(input.id) && validText(input.subject, 255) && !/[\r\n]/.test(input.subject)
+          && validText(input.body, 48000) && (input.revision === null || typeof input.revision === 'string'));
+        requireValid(positiveId(input.authorId));
+        if (input.authorId !== user.id) throw failure('HANDOVER_CONFLICT');
+        if (document.outlookCancellations?.some(entry => entry.id === input.id)) throw failure('HANDOVER_CONFLICT');
+        const delivery = document.delivery;
+        if (!delivery || delivery.id !== input.id) return false;
+        if (delivery.requestedById !== user.id || delivery.subject !== input.subject || delivery.body !== input.body) {
+          throw failure('HANDOVER_CONFLICT');
+        }
+        return true;
+      }, (row, user) => {
+        if (row.document.state !== 'open') throw failure('HANDOVER_CLOSED');
+        if (input.revision !== row.etag) throw failure('HANDOVER_CONFLICT');
+        const delivery = { id: input.id, source: 'manual-outlook', subject: input.subject, body: input.body, requestedById: user.id,
+          requestedBy: user.name, requestedAt: user.time, finishedAt: null, receipt: null };
+        return { ...row.document, state: 'outlook', delivery };
+      }, (row, wrote) => ({ ...view(row), openDraft: wrote && row.document.state === 'outlook' }));
+    }
+
+    function finishOutlook(date, input, confirm) {
+      return mutate(date, (document, user) => {
+        requireValid(input && validId(input.id));
+        const cancelled = document.outlookCancellations?.find(entry => entry.id === input.id);
+        if (cancelled) {
+          if (cancelled.byId !== user.id) throw failure('HANDOVER_FORBIDDEN');
+          if (confirm) throw failure('HANDOVER_CONFLICT');
+          return true;
+        }
+        const delivery = document.delivery;
+        if (!delivery || delivery.source !== 'manual-outlook' || delivery.id !== input.id) throw failure('HANDOVER_CONFLICT');
+        if (delivery.requestedById !== user.id) throw failure('HANDOVER_FORBIDDEN');
+        if (document.state === 'outlook') return false;
+        if (confirm && document.state === 'sent') return true;
+        throw failure('HANDOVER_CLOSED');
+      }, (row, user) => {
+        const day = row.document;
+        if (confirm) {
+          return { ...day, state: 'sent', delivery: { ...day.delivery, receipt: 'manual-outlook', finishedAt: user.time } };
+        }
+        const cancelled = { id: input.id, byId: user.id, at: user.time };
+        return { ...day, state: 'open', delivery: null, outlookCancellations: [...(day.outlookCancellations || []), cancelled] };
+      });
+    }
+
+    return { async getDay(date) { return view(await find(date)); }, getLatestClosed, listDays, addNote, prepareOutlook,
+      confirmOutlook: (date, input) => finishOutlook(date, input, true),
+      cancelOutlook: (date, input) => finishOutlook(date, input, false),
+      async getCurrentUser() { const { id, name, initials } = await identity(); return { id, name, initials }; } };
+  }
+
+  function createHandoverDependencies() {
+    const store = createHandoverStore();
+    const danishDay = new Intl.DateTimeFormat('sv-SE', {
+      timeZone: 'Europe/Copenhagen', year: 'numeric', month: '2-digit', day: '2-digit'
+    });
+    const today = () => danishDay.format(new Date());
+    const index = new URL('/index.php', ORIGIN).href;
+    const bookedUrl = date => index + '?page=vis_vagter_booket_idag&dato=' + date;
+    const validCount = n => Number.isSafeInteger(n) && n >= 0;
+    const unknownCounts = () => ({ created: null, booked: null });
+
+    async function readPage(url) {
+      const source = await fetchText(url, {redirect:'error', mode:'same-origin'});
+      return parseHtml(source);
+    }
+
+    function dashboardCounts(doc, date) {
+      const tables = [...doc.querySelectorAll('#aktivitet_idag table.formtable, #themaincontent .dashboard_content_inner table.formtable')]
+        .filter(table => [...table.rows].some(row => row.cells[0]?.textContent.trim() === 'Booket:'));
+      if (tables.length !== 1) return unknownCounts();
+      const rows = [...tables[0].rows];
+      function cells(label) {
+        const found = rows.filter(row => row.cells[0]?.textContent.trim() === label);
+        return found.length === 1 && found[0].cells.length === 2 ? found[0].cells[1] : null;
+      }
+      function number(cell) {
+        const text = cell?.textContent.trim();
+        if (!text || !/^\d+$/.test(text)) return null;
+        const n = Number(text);
+        return validCount(n) ? n : null;
+      }
+      const booked = cells('Booket:');
+      const links = booked?.querySelectorAll('a[href]');
+      if (links?.length !== 1 || new URL(links[0].getAttribute('href'), index).href !== bookedUrl(date)) {
+        return unknownCounts();
+      }
+      return { created: number(cells('Oprettet:')), booked: number(booked) };
+    }
+
+    function datedBookings(doc) {
+      const panels = doc.querySelectorAll('#themaincontent');
+      if (panels.length !== 1) return null;
+      const panel = panels[0], tables = panel.querySelectorAll('table.vagtlist');
+      if (tables.length !== 1) return null;
+      const controls = panel.querySelectorAll('a,button,input,select,[role="button"],[rel="next"]');
+      if ([...controls].some(el => !el.closest('tr[id^="vagtrow_booket_"]'))) return null;
+      const [heading, ...rows] = tables[0].rows;
+      if (!heading) return null;
+      const labels = [...heading.cells].map(cell => cell.textContent.trim());
+      if (rows.length === 1 && rows[0].cells.length === 1
+        && rows[0].cells[0].textContent.trim() === 'Ingen vagter fundet'
+        && labels.join('|') === 'Dato|Tidsrum|Timer|Uddannelse|Vikar|Kunde') return 0;
+      const col = labels.indexOf('Vagt ID');
+      if (col < 0 || labels.lastIndexOf('Vagt ID') !== col || !labels.includes('Kunde') || !labels.includes('Vikar')) return null;
+      const seen = new Set();
+      for (const row of rows) {
+        if (row.cells.length === 1 && row.cells[0].classList.contains('rapport_grupper_header')
+          && (row.hidden || row.style.display === 'none')) continue;
+        const id = row.cells[col]?.textContent.trim();
+        if (row.cells.length !== labels.length || !id || !/^\d+$/.test(id)
+          || row.id !== 'vagtrow_booket_' + id || seen.has(id)) return null;
+        seen.add(id);
+      }
+      return seen.size || null;
+    }
+
+    async function countsFor(date) {
+      let counts = unknownCounts();
+      if (date === today()) {
+        try { counts = dashboardCounts(await readPage(index), date); }
+        catch (_) { /* A dated booking list can still confirm the booked count. */ }
+      }
+      if (counts.booked === null) {
+        try { counts.booked = datedBookings(await readPage(bookedUrl(date))); }
+        catch (_) { /* A missing figure stays unknown until confirmed by the author. */ }
+      }
+      return counts;
+    }
+
+    async function getMail(day, overrides = {}) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(day?.date) || !Array.isArray(day.notes)) throw new Error('Ugyldig arbejdsdag.');
+      const stamp = new Date(day.date + 'T12:00:00Z');
+      if (!Number.isFinite(stamp.getTime()) || stamp.toISOString().slice(0,10) !== day.date) throw new Error('Ugyldig arbejdsdag.');
+      const [sourceCounts, user] = await Promise.all([countsFor(day.date), store.getCurrentUser().catch(() => null)]);
+      const counts = { ...sourceCounts };
+      for (const key of ['created','booked']) {
+        if (counts[key] === null && validCount(overrides?.[key])) counts[key] = overrides[key];
+      }
+      const signed = Number.isSafeInteger(user?.id) && user.id > 0 && typeof user.name === 'string'
+        && !!user.name.trim() && !/[\r\n]/.test(user.name);
+      const lines = [];
+      function add(text, important = false) { lines.push({ text, important }); }
+      add('Godmorgen 😊'); add('');
+      add('Der er oprettet ' + (counts.created ?? '…') + ' ' + (counts.created === 1 ? 'vagt' : 'vagter')
+        + ' og booket ' + (counts.booked ?? '…') + '.');
+      // Keep later follow-ups alongside their case, including when another case was opened in between.
+      const cases = [], caseByNote = new Map();
+      for (const note of day.notes) {
+        let group = caseByNote.get(note.replyTo);
+        if (!group) { group = []; cases.push(group); }
+        group.push(note);
+        caseByNote.set(note.id, group);
+      }
+      for (const group of cases) {
+        add('');
+        for (const note of group) {
+          for (const paragraph of note.text.replace(/\r\n?/g, '\n').split('\n')) {
+            add(note.important && paragraph ? 'Vigtigt · ' + paragraph : paragraph, !!note.important && !!paragraph);
+          }
+        }
+      }
+      add(''); add('Rigtig god vagt'); add(''); add('Venlig hilsen');
+      add(signed ? user.name.trim() : 'Afsender kunne ikke bekræftes');
+      add('Vikarkonsulent · AjourCare');
+      const body = lines.map(line => line.text).join('\n');
+      return { subject: 'Overlevering (' + day.date.split('-').reverse().join('.') + ')', body, lines,
+        complete: signed && counts.created !== null && counts.booked !== null && body.length <= 48000,
+        authorId: signed ? user.id : null, counts, sourceCounts };
+    }
+
+    let archiveFolders = null, pendingFolders = null;
+    function checkedFolder(value) {
+      if (typeof value !== 'string' || value.length > 4096 || /[\s\\?#]/.test(value)) return null;
+      const url = new URL(value);
+      if (!['https://outlook.cloud.microsoft','https://outlook.office.com','https://outlook.office365.com'].includes(url.origin)
+        || url.username || url.password) return null;
+      const parts = url.pathname.match(/^\/mail\/([^/]+)\/([^/]+)\/?$/);
+      if (!parts || decodeURIComponent(parts[1]).toLowerCase() !== 'vikar@ajourcare.dk') return null;
+      const id = decodeURIComponent(parts[2]);
+      if (!/^[A-Za-z0-9+/_-]{12,}={0,2}$/.test(id)) return null;
+      return url.href;
+    }
+
+    async function readArchiveFolders() {
+      const title = 'OverleveringArkivV1';
+      const filter = encodeURIComponent("Title eq '" + title + "'");
+      const response = await gmRequest({url:spListBaseUrl() + '/items?$select=Title,SetupData&$filter=' + filter + '&$top=2',
+        headers:{Accept:'application/json;odata=nometadata','Cache-Control':'no-cache'}});
+      const data = JSON.parse(response.responseText);
+      const rows = data?.value ?? data?.d?.results;
+      if (data?.['@odata.nextLink'] || data?.['odata.nextLink'] || data?.d?.__next || !Array.isArray(rows)
+        || rows.length !== 1 || rows[0]?.Title !== title || typeof rows[0].SetupData !== 'string') return null;
+      const setting = JSON.parse(rows[0].SetupData);
+      if (setting?.schema !== 1) return null;
+      const weekly = checkedFolder(setting.weeklyFolder), daily = checkedFolder(setting.dailyFolder);
+      if (!weekly || !daily || decodeURIComponent(new URL(weekly).pathname.split('/')[3])
+        === decodeURIComponent(new URL(daily).pathname.split('/')[3])) return null;
+      return {weekly, daily};
+    }
+
+    function getArchiveFolders() {
+      if (archiveFolders) return Promise.resolve(archiveFolders);
+      if (!pendingFolders) {
+        pendingFolders = readArchiveFolders().then(value => (archiveFolders = value)).catch(() => null)
+          .finally(() => { pendingFolders = null; });
+      }
+      return pendingFolders;
+    }
+
+    async function getWeeklyReports() {
+      const folders = await getArchiveFolders();
+      if (folders) return [{ title:'UGERAPPORTER i Outlook', linkLabel:'Åbn UGERAPPORTER i Outlook', url:folders.weekly }];
+      return [{ title:'Ugerapporter i Outlook', linkLabel:'Åbn fælles indbakke', url:'https://outlook.office.com/mail/vikar@ajourcare.dk/inbox/',
+        lines:[{text:'Søg efter “Overdragelsesreferat” i den fælles indbakke.'}] }];
+    }
+    async function getDailyArchiveUrl() { return (await getArchiveFolders())?.daily || null; }
+    return { store, today, getMail, getWeeklyReports, getDailyArchiveUrl };
+  }
+
+  function initHandoverPanel(button, {store, today, getMail, getWeeklyReports, getDailyArchiveUrl}) {
+    if (!button || button.dataset.tpHandoverBound) return;
+    button.dataset.tpHandoverBound = '1';
+    button.setAttribute('aria-haspopup','dialog');
+    button.setAttribute('aria-controls','tpHandoverPanel');
+    button.setAttribute('aria-expanded','false');
+    const dock = button.closest('#tpPanel') || button;
+    const el = (tag, text, cls) => {
+      const node = document.createElement(tag);
+      if (text !== undefined) node.textContent = text;
+      if (cls) node.className = cls;
+      return node;
+    };
+    const action = (label, handler) => {
+      const node = el('button',label);
+      node.type = 'button';
+      node.addEventListener('click',handler);
+      return node;
+    };
+    const popup = el('section');
+    popup.id = 'tpHandoverPanel';
+    popup.setAttribute('role','dialog');
+    popup.setAttribute('aria-label','Overlevering');
+    popup.hidden = true;
+    const css = el('style');
+    css.textContent = [
+      '#tpHandoverPanel{box-sizing:border-box;position:fixed;z-index:2147483646;width:min(460px,calc(100vw - 16px));overflow:auto;overscroll-behavior:contain;color:#202b31;background:white;border:1px solid #bdc8ce;border-radius:8px;box-shadow:0 3px 16px #0003;padding:10px;font:14px/1.45 Arial,sans-serif;text-align:left;overflow-wrap:anywhere}',
+      '#tpHandoverPanel[hidden],#tpHandoverPanel [hidden]{display:none!important}',
+      '#tpHandoverPanel *{box-sizing:border-box}#tpHandoverPanel h3,#tpHandoverPanel p{margin:5px 0}',
+      '#tpHandoverPanel p{white-space:pre-wrap}#tpHandoverPanel .tpHoRow{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:6px 0}',
+      '#tpHandoverPanel .tpHoRow label{display:inline-flex;align-items:center;gap:4px}#tpHandoverPanel input[type=checkbox]{width:auto;margin:0}',
+      '#tpHandoverPanel button,#tpHandoverPanel input,#tpHandoverPanel textarea{font:inherit}#tpHandoverPanel button{color:#174c65;border:1px solid #bdc8ce;background:#fff;border-radius:4px;padding:4px 8px;cursor:pointer;min-height:30px}',
+      '#tpHandoverPanel button:disabled{opacity:.55;cursor:default}#tpHandoverPanel button[aria-pressed=true],#tpHandoverPanel .tpHoPrimary{background:#185378;color:#fff}',
+      '#tpHandoverPanel textarea{display:block;width:100%;margin:5px 0;min-height:84px;resize:vertical}#tpHandoverPanel .tpHoMail,#tpHandoverPanel form{background:#f4f6f7;border-radius:5px;padding:6px 9px;margin:6px 0}',
+      '#tpHandoverPanel .tpHoMail p{margin:8px 0}#tpHandoverPanel .tpHoImportant{color:#962b2b;font-weight:bold}#tpHandoverPanel article,#tpHandoverPanel details{border-top:1px solid #d5dce0;padding:7px 0}',
+      '#tpHandoverPanel article article{margin-left:10px;border-left:2px solid #d5dce0;padding-left:8px}#tpHandoverPanel small{color:#475762}#tpHandoverPanel summary{cursor:pointer;color:#174c65}#tpHandoverPanel :focus-visible{outline:2px solid #185378;outline-offset:1px}',
+      '@media(pointer:coarse){#tpHandoverPanel button,#tpHandoverPanel summary{min-height:44px}#tpHandoverPanel textarea,#tpHandoverPanel input{font-size:16px}}'
+    ].join('\n');
+    const nav = el('div',undefined,'tpHoRow'), content = el('div'), status = el('div');
+    status.setAttribute('role','status');
+    const dayTab = action('Dagens overlevering',()=>openDay(today()));
+    const archiveTab = action('Arkiv',()=>openArchive());
+    const close = action('Luk',hide);
+    nav.append(dayTab,archiveTab,close);
+    popup.append(css,nav,status,content);
+    document.body.append(popup);
+
+    let selectedDate, day, mail, view, editor, timer, observer, saving = false, log = false;
+    let generation = 0, sendAttempt = null, loading = false, manual = null;
+    let ownerId=null, composeId=null;
+    const states = {open:'Fælles kladde', outlook:'Klargjort til Outlook', sent:'Sendt'};
+    function position() {
+      const rect = dock.getBoundingClientRect();
+      popup.style.right = Math.max(8,window.innerWidth - rect.right)+'px';
+      popup.style.bottom = Math.max(8,window.innerHeight - rect.top + 6)+'px';
+      popup.style.maxHeight = Math.max(0,rect.top - 14)+'px';
+    }
+    function hide() {
+      if (saving) return;
+      popup.hidden = true;
+      generation++;
+      clearInterval(timer);
+      observer?.disconnect();
+      window.removeEventListener('resize',position);
+      button.setAttribute('aria-expanded','false');
+      // Keep an unsaved edit in this tab while the user visits another Temponizer panel.
+      if (!editor) {content.replaceChildren();day=null;mail=null;}
+      status.textContent = '';
+      button.focus();
+    }
+    function current(token) {return token === generation && !popup.hidden;}
+    function setView(next) {
+      view = next;
+      dayTab.setAttribute('aria-pressed',String(next === 'day'));
+      archiveTab.setAttribute('aria-pressed',String(next === 'archive'));
+      status.textContent = '';
+    }
+    function controls(disabled) {
+      saving = disabled;
+      for (const b of [dayTab,archiveTab,close]) b.disabled = disabled || (!!editor && b !== close);
+      if (editor) for (const node of editor.form.elements) node.disabled = disabled;
+    }
+    function dateOK(value) {
+      return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) && value <= today();
+    }
+    function formatDate(value) {
+      return new Intl.DateTimeFormat('da-DK',{weekday:'long',day:'numeric',month:'long',year:'numeric',timeZone:'UTC'}).format(new Date(value+'T12:00:00Z'));
+    }
+    const accessError='Adgang til overleveringen i SharePoint blev afvist. Kontrollér, at du er logget ind i Microsoft 365 med din arbejdskonto, og at kontoen har adgang til listen.';
+    function readError(error) {
+      return error?.code==='HANDOVER_ACCESS' || [401,403].includes(error?.status) ? accessError : 'Kunne ikke hente overleveringen. Prøv igen.';
+    }
+    function writingError(error) {
+      if (readError(error)===accessError) return accessError;
+      if (error?.code==='HANDOVER_FULL') return 'Notatet fylder mere end den plads, der er tilbage til dagens overlevering. Forkort teksten, og prøv igen.';
+      if (error?.code==='HANDOVER_SETUP') return 'SharePoint-listen er ikke klar til at gemme overleveringer.';
+      if (error?.code === 'HANDOVER_CONFLICT') return 'Kladde ændret. Gennemse den opdaterede overlevering.';
+      if (error?.code === 'HANDOVER_CLOSED') return 'Overleveringen er låst for ændringer.';
+      if (error?.code === 'HANDOVER_FORBIDDEN') return 'Kun medarbejderen, som klargjorde mailen, kan afslutte den.';
+      return 'Handlingen kunne ikke bekræftes. Kontrollér status, før du prøver igen.';
+    }
+    function appendMail(target, draft, frozen) {
+      const block = el('div',undefined,'tpHoMail');
+      block.append(el('h3',draft.subject));
+      if (!frozen && Array.isArray(draft.lines)) {
+        for (const line of draft.lines) block.append(el('p',line.text,line.important?'tpHoImportant':''));
+      } else {
+        const body=el('p');
+        for (const line of draft.body.split(/(?<=\n)/)) {
+          body.append(line.startsWith('Vigtigt · ')?el('strong',line,'tpHoImportant'):document.createTextNode(line));
+        }
+        block.append(body);
+      }
+      target.append(block);
+    }
+    function manualFields(send) {
+      const missing=['created','booked'].filter(key=>mail?.sourceCounts?.[key]===null);
+      if (!missing.length || !manual) return;
+      const form=el('form'), row=el('div',undefined,'tpHoRow'), fields={}, scope=manual;
+      form.append(el('small','Indtast de manglende vagttal for den valgte arbejdsdato.'));
+      const canSend=()=>mail?.complete && Number.isSafeInteger(mail.authorId) && mail.authorId>0 && mail.body?.trim() && mail.subject?.trim();
+      const dirty=()=>missing.some(key=>(scope.draft[key]??'')!==String(scope.values[key]??''));
+      for (const key of missing) {
+        const label=el('label',key==='created'?'Oprettede vagter':'Bookede vagter');
+        const input=el('input');input.type='number';input.min='0';input.step='1';input.style.width='6em';
+        input.value=scope.draft[key] ?? String(scope.values[key]??'');
+        input.addEventListener('input',()=>{
+          if (manual!==scope) return;
+          scope.draft[key]=input.value;
+          send.disabled=!canSend() || dirty();
+        });
+        fields[key]=input;label.append(input);row.append(label);
+      }
+      const use=el('button','Brug i mailudkast');use.type='submit';form.append(row,use);
+      form.addEventListener('submit',async e=>{
+        e.preventDefault();
+        if (saving || manual!==scope) return;
+        const values={};
+        for (const key of missing) {
+          const value=fields[key].value;
+          if (value==='') continue;
+          if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) {
+            status.textContent='Angiv et helt antal på mindst 0.';fields[key].focus();return;
+          }
+          values[key]=Number(value);
+        }
+        scope.values=values;scope.draft=Object.fromEntries(Object.entries(values).map(([k,v])=>[k,String(v)]));
+        send.disabled=true;use.disabled=true;await refresh(true);
+      });
+      if (dirty()) send.disabled=true;
+      content.append(form);
+    }
+    function appendNotes(target, record, editable) {
+      const nodes = new Map(), notes = record.notes || [];
+      if (!notes.length) target.append(el('p','Ingen notater endnu.'));
+      for (const note of notes) {
+        const node = el('article');
+        const timestamp = new Date(note.createdAt);
+        const time = Number.isFinite(timestamp.getTime()) ? timestamp.toLocaleTimeString('da-DK',{hour:'2-digit',minute:'2-digit',timeZone:'Europe/Copenhagen'}) : '';
+        node.append(el('small',[note.initials||note.author,time].filter(Boolean).join(' · ')));
+        if (note.important) node.append(el('strong',' · Vigtigt','tpHoImportant'));
+        node.append(el('p',note.text));
+        if (editable && !note.replyTo) node.append(action('Tilføj opfølgning',()=>startEdit(note.id)));
+        nodes.set(note.id,node);
+      }
+      for (const note of notes) (nodes.get(note.replyTo) || target).append(nodes.get(note.id));
+    }
+    function dateControl() {
+      const row = el('div',undefined,'tpHoRow'), label = el('label','Arbejdsdato');
+      const field = el('input'); field.type='date'; field.value=selectedDate; field.max=today();
+      field.addEventListener('change',()=>{
+        if (dateOK(field.value)) openDay(field.value);
+        else field.value = selectedDate;
+      });
+      label.append(field); row.append(label,el('small',states[day.state] || 'Ukendt status'));
+      return row;
+    }
+    function renderDay() {
+      if (popup.hidden || editor || view !== 'day' || !day) return;
+      content.replaceChildren(dateControl());
+      const open = day.state === 'open', actions = el('div',undefined,'tpHoRow');
+      if (open) actions.append(action('Tilføj hændelse',()=>startEdit(null)));
+      if (open || day.notes.length) actions.append(action(log?'Se mailudkast':'Vis interne notater',()=>{
+        log=!log;renderDay();
+      }));
+      content.append(actions);
+      if (log) appendNotes(content,day,open);
+      else if (!open && day.delivery) appendMail(content,day.delivery,true);
+      else if (mail) appendMail(content,mail,false);
+      else content.append(el('p','Mailudkastet er ikke tilgængeligt.'));
+      if (open && !log) {
+        const send = action('Klargør til Outlook',prepareMail);
+        send.disabled = !mail?.complete || !Number.isSafeInteger(mail.authorId) || mail.authorId<=0 ||
+          !mail.body?.trim() || !mail.subject?.trim();
+        manualFields(send);
+        content.append(send);
+        if (mail && !mail.complete) content.append(el('small',' Udfyld mailudkastet, før det klargøres.'));
+      }
+      if (day.state==='outlook' && !log) outlookActions();
+      if (day.state==='sent' && day.delivery?.source==='manual-outlook') content.append(el('small','Bekræftet af afsender'));
+      content.append(action('Læs seneste overlevering',latest));
+    }
+    async function refresh(force = false) {
+      if (popup.hidden || saving || view !== 'day' || (loading && !force)) return;
+      const token = ++generation, date = selectedDate;
+      loading = true;
+      try {
+        const next = await store.getDay(date);
+        if (!current(token)) return;
+        if (next.date !== date || !Object.hasOwn(states,next.state)) throw Error();
+        let nextMail = null, nextOwner=null, identityError=null;
+        if (!manual || manual.date!==date || manual.revision!==next.revision) {
+          manual={date,revision:next.revision,values:{},draft:{}};
+        }
+        if (next.state === 'open') {
+          try {nextMail = await getMail(next,{...manual.values});} catch { /* note editing stays available */ }
+        } else if (next.state==='outlook') {
+          try {nextOwner=(await store.getCurrentUser()).id;} catch(error) {identityError=error;}
+        }
+        if (!current(token)) return;
+        const changed = !day || next.revision !== day.revision || next.state !== day.state || nextOwner!==ownerId ||
+          nextMail?.body !== mail?.body || nextMail?.complete !== mail?.complete ||
+          nextMail?.subject !== mail?.subject || nextMail?.authorId !== mail?.authorId ||
+          nextMail?.sourceCounts?.created !== mail?.sourceCounts?.created || nextMail?.sourceCounts?.booked !== mail?.sourceCounts?.booked;
+        day=next; mail=nextMail; ownerId=nextOwner;
+        if (identityError) status.textContent=readError(identityError);
+        else if ([readError(),accessError].includes(status.textContent)) status.textContent='';
+        if (editor && day.state !== 'open') {
+          editor.save.disabled=true;
+          status.textContent='Overleveringen er låst. Du kan stadig kopiere din tekst.';
+        } else if (!editor && (changed || force)) renderDay();
+      } catch(error) {
+        if (current(token)) {
+          status.textContent=readError(error);
+          if (!editor) {
+            day=null; mail=null; content.replaceChildren(action('Prøv igen',()=>refresh(true)));
+          }
+        }
+      } finally {if (current(token)) loading=false;}
+    }
+    function openDay(date) {
+      if (saving || editor) return;
+      ++generation; loading=false; log=false; selectedDate=date || today(); day=null; mail=null; sendAttempt=null;
+      setView('day'); content.replaceChildren(el('p','Henter overlevering …'));
+      refresh(true);
+    }
+    function startEdit(replyTo) {
+      if (!day || day.state!=='open' || saving) return;
+      const form = el('form'), label=el('label',replyTo?'Hvad er opfølgningen?':'Hvad skal næste vagt vide?');
+      const text=el('textarea'); text.required=true; text.maxLength=2000; label.append(text);
+      const mark=el('input');mark.type='checkbox';
+      const important=el('label');important.append(mark,document.createTextNode('Vigtigt'));
+      const save=el('button','Gem','tpHoPrimary');save.type='submit';
+      const cancel=action('Annuller',()=>{
+        if (saving) return;
+        editor=null;controls(false);renderDay();
+        content.querySelector('button')?.focus();
+      });
+      const row=el('div',undefined,'tpHoRow');row.append(important,save,cancel);
+      form.append(label,row);content.replaceChildren(form);
+      editor={form,text,mark,save,replyTo,id:crypto.randomUUID()};
+      controls(false);status.textContent='';text.focus();
+      form.addEventListener('submit',async e=>{
+        e.preventDefault();
+        if (saving || day?.state!=='open' || !text.value.trim()) return;
+        // A failed request may already have reached the store. A retry sends the same event id.
+        const entry=editor, payload={id:entry.id,text:text.value.trim(),important:mark.checked,replyTo};
+        controls(true); ++generation;loading=false;
+        try {
+          const saved=await store.addNote(selectedDate,payload);
+          if (!saved || saved.date!==selectedDate || !saved.notes.some(n=>n.id===entry.id)) throw Error();
+          day=saved; mail=null; editor=null; log=false;
+          controls(false); status.textContent='Gemt i fælles kladde.';
+          renderDay(); await refresh(true);
+        } catch(error) {
+          status.textContent=writingError(error);controls(false);
+          if (error?.code==='HANDOVER_CLOSED') {entry.save.disabled=true;refresh(true);}
+        }
+      });
+    }
+    async function prepareMail() {
+      if (saving || day?.state!=='open' || !mail?.complete || !Number.isSafeInteger(mail.authorId) || mail.authorId<=0 || log || editor) return;
+      const shown=mail, revision=day.revision, date=selectedDate;
+      if (!sendAttempt || sendAttempt.revision!==revision || sendAttempt.body!==shown.body ||
+          sendAttempt.subject!==shown.subject || sendAttempt.authorId!==shown.authorId) {
+        sendAttempt={id:crypto.randomUUID(),revision,subject:shown.subject,body:shown.body,authorId:shown.authorId};
+      }
+      controls(true); ++generation; loading=false;
+      for (const b of content.querySelectorAll('button,input')) b.disabled=true;
+      try {
+        const accepted=await store.prepareOutlook(date,sendAttempt);
+        if (accepted?.date!==date || accepted.state!=='outlook' || accepted.delivery?.id!==sendAttempt.id) throw Error();
+        composeId=accepted.openDraft===true?sendAttempt.id:null;
+        day=accepted;ownerId=shown.authorId;mail=null;renderDay();
+        status.textContent='';
+      } catch(error) {
+        controls(false);
+        await refresh(true);
+        if (!popup.hidden && view==='day' && selectedDate===date) status.textContent=writingError(error);
+      } finally {controls(false);}
+    }
+    function link(label,url) {
+      const a=el('a',label);a.href=url;a.target='_blank';a.rel='noopener noreferrer';return a;
+    }
+    async function copyMail(body, container) {
+      const rich=el('div');
+      for (const line of body.split('\n')) {
+        const paragraph=el('p');
+        if (line.startsWith('Vigtigt · ')) {
+          const bold=el('strong',line);bold.style.color='#962b2b';paragraph.append(bold);
+        } else if (line) paragraph.textContent=line;
+        else paragraph.append(el('br'));
+        rich.append(paragraph);
+      }
+      try {
+        const data = new ClipboardItem({'text/plain':new Blob([body],{type:'text/plain'}),
+          'text/html':new Blob([rich.outerHTML],{type:'text/html'})});
+        await navigator.clipboard.write([data]);
+        if (container.isConnected && !popup.hidden) status.textContent='Mailtekst kopieret med formatering.';
+        return;
+      } catch { /* Some browsers allow only plain text. */ }
+      try {
+        await navigator.clipboard.writeText(body);
+        if (container.isConnected && !popup.hidden) status.textContent='Mailtekst kopieret som ren tekst.';
+      } catch {
+        if (!container.isConnected || popup.hidden) return;
+        const selection=window.getSelection(), range=document.createRange();
+        range.selectNodeContents(container);selection.removeAllRanges();selection.addRange(range);
+        status.textContent='Mailteksten er markeret. Kopiér den med Ctrl+C eller via browserens menu.';
+      }
+    }
+    function outlookActions() {
+      const delivery=day.delivery;
+      if (!delivery) return;
+      content.append(el('p','Klargjort af '+delivery.requestedBy+'.'));
+      if (!ownerId || ownerId!==delivery.requestedById) return;
+      const body=content.querySelector('.tpHoMail p');
+      const actions=el('div',undefined,'tpHoRow');
+      actions.append(action('Kopiér mailtekst',()=>copyMail(delivery.body,body)));
+      if (composeId===delivery.id) {
+        const url='https://outlook.office.com/mail/deeplink/compose?subject='+encodeURIComponent(delivery.subject)
+          +'&to='+encodeURIComponent('vikar@ajourcare.dk');
+        const compose=link('Åbn Outlook-kladden',url);
+        compose.addEventListener('click',()=>{composeId=null;compose.textContent='Åbn Kladder i Outlook';setTimeout(()=>{compose.href='https://outlook.office.com/mail/drafts/';},0);},{once:true});
+        actions.append(compose);
+      } else actions.append(link('Åbn Kladder i Outlook','https://outlook.office.com/mail/drafts/'));
+      content.append(el('p','En ny Outlook-kladde har vikar@ajourcare.dk som modtager. Kontrollér modtageren og afsenderen, indsæt mailteksten, og send mailen.'),actions);
+      content.append(link('Kontrollér Sendt post i Outlook','https://outlook.office.com/mail/sentitems/'));
+      const finish=el('div',undefined,'tpHoRow');
+      const cancel=action('Annuller klargøring',()=>{
+        finish.replaceChildren(el('p','Frigiv kun kladden, hvis mailen ikke er sendt.'),
+          action('Jeg har ikke sendt mailen',()=>finishMail(false)),action('Fortryd',renderDay));
+      });
+      finish.append(action('Jeg har sendt mailen',()=>finishMail(true)),cancel);content.append(finish);
+    }
+    async function finishMail(sent) {
+      if (saving || day?.state!=='outlook' || !ownerId || ownerId!==day.delivery?.requestedById) return;
+      const date=day.date, id=day.delivery.id;
+      controls(true);++generation;loading=false;
+      for (const el of content.querySelectorAll('button,input')) el.disabled=true;
+      try {
+        const result=sent?await store.confirmOutlook(date,{id}):await store.cancelOutlook(date,{id});
+        if (result?.date!==date || !Object.hasOwn(states,result.state) || (sent && result.state!=='sent')) throw Error();
+        composeId=null;sendAttempt=null;day=result;mail=null;controls(false);
+        status.textContent=sent?'Afsendelsen er bekræftet.':'Klargøringen er annulleret.';
+        renderDay();await refresh(true);
+      } catch(error) {
+        controls(false);await refresh(true);status.textContent=writingError(error);
+      } finally {controls(false);}
+    }
+    function safeReportLink(value) {
+      if (typeof value !== 'string') return null;
+      try {
+        const url=new URL(value), site=new URL(TP_MAIL_PUSH.spSite);
+        if (url.protocol!=='https:' || url.username || url.password || url.port) return null;
+        const base=site.pathname.replace(/\/$/,'').toLowerCase(), path=url.pathname.toLowerCase();
+        if ((url.origin===site.origin && (path===base || path.startsWith(base+'/'))) ||
+          ['outlook.office.com','outlook.cloud.microsoft','outlook.office365.com'].includes(url.hostname)) return url.href;
+      } catch { /* No link for unknown destinations. */ }
+      return null;
+    }
+    function details(parent,title) {
+      const item=el('details');item.append(el('summary',title));parent.append(item);return item;
+    }
+    function dailyArchiveLink(token) {
+      const a=link('Søg efter tidligere overleveringer i fælles indbakke','https://outlook.office.com/mail/vikar@ajourcare.dk/inbox/');
+      if (getDailyArchiveUrl) Promise.resolve().then(()=>getDailyArchiveUrl()).then(value=>{
+        const url=safeReportLink(value);
+        if (current(token) && url) {a.href=url;a.textContent='Åbn OVERLEVERINGSMAIL i Outlook';}
+      }).catch(()=>{ /* The shared inbox remains available. */ });
+      return a;
+    }
+    function archivedDay(parent,record) {
+      const item=details(parent,formatDate(record.date)+' · '+(states[record.state]||'Ukendt status'));
+      if (record.state==='sent' && record.closedAt) {
+        const stamp=new Date(record.closedAt).toLocaleString('da-DK',{timeZone:'Europe/Copenhagen',dateStyle:'short',timeStyle:'short'});
+        const evidence=record.delivery?.source==='manual-outlook'?'Bekræftet af afsender':'Sendt';
+        item.append(el('small',[evidence+' '+stamp,record.closedBy].filter(Boolean).join(' · ')));
+      }
+      if (record.delivery) appendMail(item,record.delivery,true);
+      if (record.notes?.length) appendNotes(details(item,'Interne notater'),record,false);
+      if (record.state==='open') item.append(action('Åbn kladde',()=>openDay(record.date)));
+      if (record.state==='outlook') item.append(action('Åbn klargøring',()=>openDay(record.date)));
+      return item;
+    }
+    async function latest() {
+      if (saving || editor) return;
+      const token=++generation;loading=false;setView('archive');
+      content.replaceChildren(el('p','Henter seneste overlevering …'));
+      try {
+        const record=await store.getLatestClosed();
+        if (!current(token)) return;
+        content.replaceChildren(action('Tilbage til arkiv',()=>openArchive()));
+        if (record?.state==='sent') archivedDay(content,record).open=true;
+        else content.append(el('p','Ingen overlevering sendt fra panelet endnu.'));
+        content.append(dailyArchiveLink(token));
+      } catch(error) {
+        if(current(token)){content.replaceChildren(action('Prøv igen',latest),dailyArchiveLink(token));status.textContent=readError(error);}
+      }
+    }
+    async function openArchive() {
+      if (saving || editor) return;
+      const token=++generation;loading=false;setView('archive');content.replaceChildren(action('Læs seneste overlevering',latest));
+      const daily=el('section'), weekly=el('section');
+      daily.append(el('h3','Daglige overleveringer'));weekly.append(el('h3','Ugerapporter'));content.append(daily,weekly);
+      daily.append(dailyArchiveLink(token));
+      async function list(before,more) {
+        if (more) more.disabled=true;
+        try {
+          const records=await store.listDays({before,limit:12});
+          if (!current(token)) return;
+          more?.remove();
+          if (!records.length && !before) daily.append(el('p','Ingen overleveringer i arkivet.'));
+          for (const record of records) archivedDay(daily,record);
+          if (records.length===12) {
+            const next=action('Vis ældre overleveringer',()=>list(records[records.length-1].date,next));
+            daily.append(next);
+          }
+        } catch(error) {if(current(token)){status.textContent=readError(error);if(more)more.disabled=false;}}
+      }
+      list();
+      try {
+        const reports=await getWeeklyReports();
+        if (!current(token)) return;
+        if (!reports.length) weekly.append(el('p','Ingen ugerapporter fundet.'));
+        for (const report of reports) {
+          const url=safeReportLink(report.url);
+          const item=reports.length===1 && url?weekly:details(weekly,report.title);
+          if (url) item.append(link(report.linkLabel || 'Åbn ugerapport',url));
+          for (const line of report.lines || []) item.append(el('p',line.text,line.important?'tpHoImportant':''));
+        }
+      } catch {if(current(token)) weekly.append(el('p','Ugerapporterne kunne ikke hentes.'));}
+    }
+    button.addEventListener('click',()=>{
+      if (!popup.hidden) {hide();return;}
+      popup.hidden=false;button.setAttribute('aria-expanded','true');
+      position();window.addEventListener('resize',position);
+      if (typeof ResizeObserver==='function') {observer=new ResizeObserver(position);observer.observe(dock);}
+      if (editor) {refresh(true);editor.text.focus();}
+      else {openDay(today());dayTab.focus();}
+      timer=setInterval(()=>refresh(),30000);
+    });
+    popup.addEventListener('keydown',e=>{if(e.key==='Escape'){e.preventDefault();hide();}});
+    button.addEventListener('keydown',e=>{if(e.key==='Escape' && !popup.hidden)hide();});
+  }
+
   function pinPanelBottomRight(panel) {
     if (!panel) return;
     panel.style.right = '8px';
@@ -5497,6 +6447,7 @@
         '<div style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">TP Notifikationer</div>' +
         '<span id="tpPollingHealth" role="status" style="width:10px;flex:0 0 10px;text-align:center;font-weight:bold">!</span>' +
         '<div style="margin-left:auto;display:flex;align-items:center;gap:6px">' +
+          '<button id="tpHandoverBtn" type="button" title="Overlevering" aria-label="Overlevering" aria-haspopup="dialog" aria-expanded="false" style="width:24px;height:22px;line-height:20px;text-align:center;background:#fff;border:1px solid #ccc;border-radius:4px;cursor:pointer;padding:0;font-size:15px">&#9993;</button>' +
           '<button id="tpGearBtn" type="button" title="Indstillinger" aria-label="Indstillinger" style="width:22px;height:22px;line-height:20px;text-align:center;background:#fff;border:1px solid #ccc;border-radius:50%;box-shadow:0 4px 12px rgba(0,0,0,.18);cursor:pointer;padding:0;user-select:none">⚙</button>' +
           '<button id="tpCollapseBtn" type="button" title="Minimer TP Notifikationer" aria-label="Minimer TP Notifikationer" aria-expanded="true" style="width:22px;height:22px;line-height:19px;text-align:center;background:#fff;border:1px solid #ccc;border-radius:3px;cursor:pointer;padding:0;user-select:none;font-size:16px">&#8722;</button>' +
         '</div>' +
@@ -5527,6 +6478,7 @@
       '</div>';
 
     document.body.appendChild(panel);
+    initHandoverPanel(panel.querySelector('#tpHandoverBtn'), createHandoverDependencies());
     initIPnordicSetupGuide(panel);
     const gearButton = panel.querySelector('#tpGearBtn');
     let menu = null;
