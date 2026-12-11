@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Temponizer -> Pushover + Toast + Mail + SMS + Quick "Intet Svar" (AjourCare)
 // @namespace    ajourcare.dk
-// @version      7.14.42
+// @version      7.14.43
 // @description  Notifikation ved nye indgaaende vikarbeskeder, interesse og IPnordic-opkald, Pushover/Toast, Mail-status, SMS, hurtig telefonregistrering, vikaroverblik og autorisationskontrol.
 // @match        https://ajourcare.temponizer.dk/*
 // @grant        GM_xmlhttpRequest
@@ -25,7 +25,7 @@
 
 (() => {
   'use strict';
-  const TP_VERSION = '7.14.42';
+  const TP_VERSION = '7.14.43';
   const IS_TEST = globalThis.__TP_TEST_MODE__ === true;
 
   const PUSHOVER_CONFIG_KEY = 'tpPushoverAppConfigV1';
@@ -3675,24 +3675,53 @@
     return state;
   }
 
-  async function getIncomingCallUserEmail(force = false) {
-    if (!force && incomingCallUserEmail && now() - incomingCallUserEmailCheckedAt < 60000) return incomingCallUserEmail;
-    const requestId = ++incomingCallIdentityRequest;
-    const response = await gmRequest({
-      url: TP_CALL_QUEUE.spSite.replace(/\/$/, '') + '/_api/web/currentuser?$select=Email',
-      headers: { 'Accept': 'application/json;odata=nometadata' }
-    }).catch(error => {
-      if (requestId < incomingCallIdentityApplied) throw new Error('TP_CALL_ACCOUNT_CHANGED');
-      throw error;
-    });
-    // Neither success nor failure from an older identity request may undo a newer one.
-    if (requestId < incomingCallIdentityApplied) throw new Error('TP_CALL_ACCOUNT_CHANGED');
+  function isIncomingCallLoginError(error) {
+    return error?.status === 401 || error?.status === 403 || error?.message === 'SP_LOGIN_REQUIRED';
+  }
+
+  function readPhoneSharePointJson(response) {
     if (/^https:\/\/(?:login\.(?:microsoftonline\.com|windows\.net)|[^/]*\.sharepoint\.com\/.*Authenticate)/i.test(response.finalUrl || '')) {
       throw new Error('SP_LOGIN_REQUIRED');
     }
-    const json = JSON.parse(response.responseText || '{}');
-    const email = normalizeText(json.Email || json?.d?.Email).toLocaleLowerCase('da');
-    if (!email || !email.includes('@')) throw new Error('SharePoint-brugerens e-mail mangler');
+    return JSON.parse(response.responseText || '{}');
+  }
+
+  function clearIncomingCallAccess(requestId) {
+    incomingCallIdentityApplied = requestId;
+    incomingCallAccountGeneration++;
+    incomingCallUserEmail = '';
+    incomingCallUserEmailCheckedAt = 0;
+    removeIncomingCallCard();
+    invalidateIPnordicGuideAccount();
+    paintIPnordicSetupStatus('login');
+  }
+
+  async function getIncomingCallUserEmail(force = false) {
+    if (!force && incomingCallUserEmail && now() - incomingCallUserEmailCheckedAt < 60000) return incomingCallUserEmail;
+    const started = getIncomingCallAccount();
+    const requestId = ++incomingCallIdentityRequest;
+    let email;
+    try {
+      const response = await gmRequest({
+        url: TP_CALL_QUEUE.spSite.replace(/\/$/, '') + '/_api/web/currentuser?$select=Email',
+        headers: { 'Accept': 'application/json;odata=nometadata', 'Cache-Control': 'no-cache' }
+      });
+      const json = readPhoneSharePointJson(response);
+      email = normalizeText(json.Email || json?.d?.Email).toLocaleLowerCase('da');
+      if (!email || !email.includes('@')) throw new Error('SharePoint-brugerens e-mail mangler');
+    } catch (error) {
+      if (requestId < incomingCallIdentityApplied) throw new Error('TP_CALL_IDENTITY_SUPERSEDED');
+      if (isIncomingCallLoginError(error)) clearIncomingCallAccess(requestId);
+      else incomingCallUserEmailCheckedAt = 0;
+      throw error;
+    }
+    if (requestId < incomingCallIdentityApplied) {
+      // Initial discovery advances the generation once. A switch or sign-out ends that session.
+      if (!incomingCallUserEmail) throw new Error('SP_LOGIN_REQUIRED');
+      const sameGeneration = started.generation + (started.email ? 0 : 1) === incomingCallAccountGeneration;
+      if (email === incomingCallUserEmail && sameGeneration) return email;
+      throw new Error('TP_CALL_ACCOUNT_CHANGED');
+    }
     incomingCallIdentityApplied = requestId;
     const changed = email !== incomingCallUserEmail;
     if (changed) incomingCallAccountGeneration++;
@@ -3749,7 +3778,7 @@
       url,
       headers: { 'Accept': 'application/json;odata=nometadata' }
     });
-    const json = JSON.parse(response.responseText || '{}');
+    const json = readPhoneSharePointJson(response);
     const rows = json.value || json?.d?.results || [];
     if (!rows.length) throw new Error('IPnordicSetup blev ikke fundet i SharePoint');
     ipnordicSetupConfigCache = validateIPnordicSetupConfig(rows[0][TP_IPNORDIC_SETUP.dataField]);
@@ -3815,7 +3844,7 @@
       url,
       headers: { 'Accept': 'application/json;odata=nometadata' }
     });
-    const json = JSON.parse(response.responseText || '{}');
+    const json = readPhoneSharePointJson(response);
     const rows = json.value || json?.d?.results;
     if (!Array.isArray(rows)) throw new Error('SharePoint-opkaldslisten kunne ikke laeses');
     return rows
@@ -3886,12 +3915,12 @@
         });
       });
     } catch (error) {
-      if ((account && !isIncomingCallAccountCurrent(account)) || error?.message === 'TP_CALL_ACCOUNT_CHANGED') return;
+      if ((account && !isIncomingCallAccountCurrent(account)) || error?.message === 'TP_CALL_ACCOUNT_CHANGED'
+        || error?.message === 'TP_CALL_IDENTITY_SUPERSEDED') return;
       pollError = error;
-      incomingCallUserEmail = '';
       incomingCallUserEmailCheckedAt = 0;
-      if (error?.status === 401 || error?.status === 403 || error?.message === 'SP_LOGIN_REQUIRED') {
-        paintIPnordicSetupStatus('login');
+      if (isIncomingCallLoginError(error)) {
+        if (account) clearIncomingCallAccess(++incomingCallIdentityRequest);
         notifyIncomingCallQueueError(error);
       } else {
         paintIPnordicSetupStatus('error');
@@ -5041,19 +5070,34 @@
   function invalidateIPnordicGuideAccount() {
     const backdrop = document.getElementById('tpIPnordicGuideBackdrop');
     if (!backdrop?._tpAccount || isIncomingCallAccountCurrent(backdrop._tpAccount)) return;
-    showIPnordicGuideAccountChanged(backdrop);
+    const reason = incomingCallUserEmail ? 'TP_CALL_ACCOUNT_CHANGED' : 'SP_LOGIN_REQUIRED';
+    showIPnordicGuideProblem(backdrop, new Error(reason));
   }
 
-  function showIPnordicGuideAccountChanged(backdrop) {
+  function showIPnordicGuideProblem(backdrop, error) {
     if (backdrop._tpTestTimer) diagnostics.record('phone','test',{outcome:'cancelled'},true);
     resetIPnordicGuideTest(backdrop);
+    backdrop._tpAccount = null;
     ipnordicGuideConfigs.delete(backdrop);
     backdrop.querySelectorAll('#tpIPnordicCopyUrl,#tpIPnordicCopyDescription,#tpIPnordicStartTest')
       .forEach(button => { button.disabled = true; });
     const state = backdrop.querySelector('#tpIPnordicConnectionState');
-    state.dataset.state = 'warning';
-    state.textContent = 'Konto ændret';
-    backdrop.querySelector('#tpIPnordicConnectionText').textContent = 'Åbn guiden igen for at kontrollere den aktuelle konto.';
+    const changed = error?.message === 'TP_CALL_ACCOUNT_CHANGED';
+    const login = isIncomingCallLoginError(error);
+    state.dataset.state = changed ? 'warning' : 'error';
+    const text = backdrop.querySelector('#tpIPnordicConnectionText');
+    if (changed) {
+      state.textContent = 'Konto ændret';
+      text.textContent = 'Kontrollér forbindelsen for den aktuelle Microsoft 365-konto.';
+    } else if (login) {
+      state.textContent = 'Adgang kræves';
+      text.textContent = 'Åbn SharePoint med din egen arbejdskonto, og kontrollér forbindelsen igen.';
+    } else {
+      state.textContent = 'Forbindelse ikke bekræftet';
+      text.textContent = 'Telefonopsætningen kunne ikke hentes fra SharePoint. Prøv igen.';
+    }
+    backdrop.querySelector('#tpIPnordicGuideLogin').hidden = !login;
+    backdrop.querySelector('#tpIPnordicGuideRetry').hidden = false;
   }
 
   function injectIPnordicGuideStyles() {
@@ -5158,7 +5202,7 @@
       .tp-ip-button:hover:not(:disabled),
       .tp-ip-button:focus-visible { border-color: #287ca5; background: #f0f6f8; }
       .tp-ip-button:disabled { color: #7b858a; background: #edf0f1; cursor: wait; }
-      #tpIPnordicStartTest { border-color: #559a25; background: #69ad2f; color: #fff; }
+      #tpIPnordicStartTest:not(:disabled) { border-color: #559a25; background: #69ad2f; color: #fff; }
       #tpIPnordicStartTest:hover:not(:disabled) { background: #589a27; }
       #tpIPnordicTestText { margin: 8px 0 0; color: #59656a; }
       #tpIPnordicGuideFooter {
@@ -5220,6 +5264,7 @@
           </div>
           <span id="tpIPnordicConnectionText">Kontrollerer SharePoint-adgangen.</span>
           <a id="tpIPnordicGuideLogin" href="${TP_MAIL_PUSH.loginUrl}" target="_blank" rel="noopener noreferrer" hidden>Log ind på SharePoint</a>
+          <button id="tpIPnordicGuideRetry" class="tp-ip-button" type="button" hidden>Kontrollér forbindelse igen</button>
         </div>
         <div class="tp-ip-step">
           <div class="tp-ip-step-title"><span class="tp-ip-step-number">2</span><span>IPnordic Communicator</span></div>
@@ -5260,6 +5305,7 @@
     };
     backdrop.querySelector('#tpIPnordicGuideClose').addEventListener('click', close);
     backdrop.querySelector('#tpIPnordicGuideDone').addEventListener('click', close);
+    backdrop.querySelector('#tpIPnordicGuideRetry').addEventListener('click', openIPnordicSetupGuide);
     backdrop.addEventListener('pointerdown', event => { if (event.target === backdrop) close(); });
     document.addEventListener('keydown', event => {
       if (event.key === 'Escape' && !backdrop.hidden) close();
@@ -5301,18 +5347,26 @@
       }
     });
 
-    backdrop.querySelector('#tpIPnordicStartTest').addEventListener('click', () => {
-      const account = getIncomingCallAccount();
-      if (!isIncomingCallAccountCurrent(account)) return;
+    backdrop.querySelector('#tpIPnordicStartTest').addEventListener('click', async () => {
+      const account = backdrop._tpAccount;
+      const opening = backdrop._tpOpening;
+      if (!isIncomingCallAccountCurrent(account) || !ipnordicGuideConfigs.has(backdrop)) return;
       const testButton = backdrop.querySelector('#tpIPnordicStartTest');
       const testState = backdrop.querySelector('#tpIPnordicTestState');
       const testText = backdrop.querySelector('#tpIPnordicTestText');
+      testButton.disabled = true;
+      testText.textContent = 'Kontrollerer din Microsoft 365-konto…';
+      try {
+        await getIncomingCallUserEmail(true);
+      } catch (error) {
+        if (backdrop._tpOpening === opening && backdrop._tpAccount === account) showIPnordicGuideProblem(backdrop, error);
+        return;
+      }
+      if (backdrop._tpOpening !== opening || !isIncomingCallAccountCurrent(account)) return;
       backdrop._tpTestStartedAt = now();
       backdrop._tpTestAccount = account;
-      backdrop._tpAccount = account;
       diagnostics.record('phone','test',{outcome:'pending'},true);
       const deadline = backdrop._tpTestStartedAt + TP_IPNORDIC_SETUP.testWaitMs;
-      testButton.disabled = true;
       testState.dataset.state = 'warning';
       testState.textContent = 'Venter';
       if (backdrop._tpTestTimer) clearInterval(backdrop._tpTestTimer);
@@ -5362,6 +5416,7 @@
     connectionState.textContent = 'Kontrollerer…';
     connectionText.textContent = 'Kontrollerer SharePoint-adgangen.';
     loginLink.hidden = true;
+    backdrop.querySelector('#tpIPnordicGuideRetry').hidden = true;
     copyButtons.forEach(button => { button.disabled = true; });
     testButton.disabled = true;
 
@@ -5370,7 +5425,10 @@
       const email = await getIncomingCallUserEmail(true);
       if (backdrop.hidden || backdrop._tpOpening !== opening) return;
       account = getIncomingCallAccount();
-      if (email !== account.email || !isIncomingCallAccountCurrent(account)) return;
+      if (email !== account.email || !isIncomingCallAccountCurrent(account)) {
+        showIPnordicGuideProblem(backdrop, new Error(account.email ? 'TP_CALL_ACCOUNT_CHANGED' : 'SP_LOGIN_REQUIRED'));
+        return;
+      }
       backdrop._tpAccount = account;
       const config = await getIPnordicSetupConfig(true);
       if (backdrop.hidden || backdrop._tpOpening !== opening || !isIncomingCallAccountCurrent(account)) return;
@@ -5392,16 +5450,8 @@
       paintIPnordicSetupStatus('ready');
     } catch (error) {
       if (backdrop.hidden || backdrop._tpOpening !== opening || (account && !isIncomingCallAccountCurrent(account))) return;
-      if (error?.message === 'TP_CALL_ACCOUNT_CHANGED') {
-        showIPnordicGuideAccountChanged(backdrop);
-        return;
-      }
-      console.warn('[TP][IPNORDIC][SETUP]', error);
-      connectionState.dataset.state = 'error';
-      connectionState.textContent = 'Login kræves';
-      connectionText.textContent = 'Log ind på SharePoint i denne browser, og åbn guiden igen.';
-      loginLink.hidden = false;
-      paintIPnordicSetupStatus('login');
+      showIPnordicGuideProblem(backdrop, error);
+      if (error?.message !== 'TP_CALL_ACCOUNT_CHANGED') paintIPnordicSetupStatus(isIncomingCallLoginError(error) ? 'login' : 'error');
     }
   }
 
