@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Temponizer -> Pushover + Toast + Mail + SMS + Quick "Intet Svar" (AjourCare)
 // @namespace    ajourcare.dk
-// @version      7.14.50
+// @version      7.14.51
 // @description  Notifikation ved nye indgaaende vikarbeskeder, interesse og IPnordic-opkald, Pushover/Toast, Mail-status, SMS, hurtig telefonregistrering, vikaroverblik og autorisationskontrol.
 // @match        https://ajourcare.temponizer.dk/*
 // @grant        GM_xmlhttpRequest
@@ -25,7 +25,7 @@
 
 (() => {
   'use strict';
-  const TP_VERSION = '7.14.50';
+  const TP_VERSION = '7.14.51';
   const IS_TEST = globalThis.__TP_TEST_MODE__ === true;
 
   const PUSHOVER_CONFIG_KEY = 'tpPushoverAppConfigV1';
@@ -5846,6 +5846,41 @@
       for (const note of active.values()) requireValid(typeof note.text==='string');
     }
 
+    function recordSeen(slots,ledger) {
+      for (const ack of ledger) {
+        if (!slots.has(ack.id)) slots.set(ack.id,new Map());
+        const series=slots.get(ack.id);
+        if (series.has(ack.reader)) requireValid(series.get(ack.reader).byId===ack.byId);
+        else {
+          requireValid(!Array.from(series.values()).some(existing=>existing.byId===ack.byId));
+          series.set(ack.reader,ack);
+        }
+      }
+    }
+
+    // The envelope only needs native roots. Never page through the archive or return text.
+    async function getNoteActivity(date,userId,previousToken=null) {
+      requireValid(validDate(date) && positiveId(userId));
+      const version=row=>JSON.stringify([date,userId,row?.id ?? null,row?.etag ?? null]);
+      let head;
+      if (previousToken!==null) {
+        const heads=await query("Title eq '"+date+"'",2,true);
+        requireValid(heads.length<=1 && (!heads.length || heads[0].date===date));
+        head=heads[0];
+        const token=version(head);
+        if (token===previousToken) return {token,unchanged:true};
+        if (!head) return {token,ids:[]};
+      }
+      const row=await rawDay(date);
+      if (head && (head.id!==row.id || head.etag!==row.etag)) throw failure('HANDOVER_CONFLICT');
+      const day=row.document,slots=new Map();
+      recordSeen(slots,receipts(day));
+      const ids=day.notes.filter(note=>!note.replyTo && note.authorId!==userId
+        && (!note.carryFrom || note.carryFrom===date)
+        && !(note.carryForward && complete(note,slots.get(note.id)))).map(note=>note.id);
+      return {token:version(row),ids};
+    }
+
     async function find(date,archive=false) {
       const target=await rawDay(date);
       if (target.document.state!=='open') return target;
@@ -5853,17 +5888,6 @@
       let before=date;
       while (before) before=await readCarryPage(before,history);
       const active=new Map(), slots=new Map(), stopped=new Set();
-      function recordSeen(ledger) {
-        for (const ack of ledger) {
-          if (!slots.has(ack.id)) slots.set(ack.id,new Map());
-          const series=slots.get(ack.id);
-          if (series.has(ack.reader)) requireValid(series.get(ack.reader).byId===ack.byId);
-          else {
-            requireValid(!Array.from(series.values()).some(existing=>existing.byId===ack.byId));
-            series.set(ack.reader,ack);
-          }
-        }
-      }
       function applyStops(removed,historyOnly) {
         for (const removal of removed) {
           if (historyOnly && !removal.carryStop && !active.has(removal.id)) continue;
@@ -5882,7 +5906,7 @@
           requireValid(!active.has(note.id));
           active.set(note.id,note);
         }
-        recordSeen(change.seen);applyStops(change.removed,true);
+        recordSeen(slots,change.seen);applyStops(change.removed,true);
       }
       const inherited=active.size>0;
       const day=target.document;
@@ -5893,7 +5917,7 @@
         requireValid(!active.has(note.id));
         active.set(note.id,note);
       }
-      recordSeen(receipts(day));
+      recordSeen(slots,receipts(day));
       applyStops(day.removedNotes || [],false);
       await readActiveText(active,history);
       const notes=Array.from(active.values(),note=>note.carryForward
@@ -6245,7 +6269,7 @@
     }
 
     return { async getDay(date,{archive=false}={}) { return view(await find(date,archive)); }, getLatestClosed, listDays, addNote, removeNote,
-      markCarryForward, acknowledgeCarry, saveMail, prepareOutlook,
+      getNoteActivity, markCarryForward, acknowledgeCarry, saveMail, prepareOutlook,
       confirmOutlook: (date, input) => finishOutlook(date, input, true),
       cancelOutlook: (date, input) => finishOutlook(date, input, false),
       async getCurrentUser({withCarryReader=false}={}) {
@@ -6994,7 +7018,142 @@
     }};
   }
 
-  function initHandoverPanel(button, {store, today, getMail, getDailyArchiveUrl, searchWorkers, sender}) {
+  // This personal indicator never writes to the shared handover or touches Set.
+  function initHandoverBadge(button,{store,today}) {
+    const key='tpHandoverBadgeV1', signal=key+'Changed', interval=60000;
+    const badge=document.createElement('span');
+    badge.id='tpHandoverBadge';
+    badge.setAttribute('aria-hidden','true');
+    badge.style.cssText='position:absolute;top:-8px;right:-5px;pointer-events:none;box-sizing:border-box;'+
+      'min-width:16px;height:16px;padding:0 3px;border-radius:10px;background:#c92132;color:#fff;'+
+      'box-shadow:0 0 0 1px #fff;font:700 11px/16px "Segoe UI",Arial,sans-serif;text-align:center';
+    button.style.position='relative';
+    button.style.overflow='visible';
+    button.append(badge);
+    let busy=false,version=0,backoff=0,retryAt=0,verified=null;
+
+    // One daily snapshot in the userscript's private storage. Only an opaque
+    // change signal crosses the site's storage event, never names or note text.
+    function read() {
+      const row=GM_getValue(key,null);
+      return row && row.date===today() && Number.isSafeInteger(row.userId) && row.userId>0 &&
+        Array.isArray(row.ids) && Array.isArray(row.pending) && Number.isFinite(row.at) ? row : null;
+    }
+    function paint(row,stale=false) {
+      const count=row?.pending.length || 0;
+      const title='Overlevering'+(count?' · '+count+(count===1?' ny hændelse':' nye hændelser'):'')+
+        (stale?' · Kunne ikke opdatere':'');
+      badge.hidden=!count;
+      badge.textContent=count>99?'99+':count?String(count):'';
+      button.title=title;
+      button.setAttribute('aria-label',title);
+    }
+    function publish(row) {
+      GM_setValue(key,row);
+      verified=row.blocked?null:row.userId;
+      paint(row.blocked?null:row,!!row.blocked);
+      try { localStorage.setItem(signal,row.stamp); } catch {}
+    }
+    function denied() {
+      verified=null;
+      paint(null,true);
+      try {
+        const row=read();
+        if (row && !row.blocked) publish({...row,blocked:true,stamp:crypto.randomUUID(),at:0});
+      } catch {}
+    }
+    async function sync() {
+      const ticket=version;
+      try {
+        const row=read();
+        if (row?.blocked) {verified=null;paint(null,true);return;}
+        if (!row?.pending.length) {paint(null);return;}
+        if (row.userId!==verified) {
+          paint(null);
+          if (document.hidden) return;
+          const user=await store.getCurrentUser();
+          if (ticket!==version || row.stamp!==read()?.stamp) return;
+          verified=user.id;
+        }
+        paint(verified===row.userId?row:null);
+      } catch(error) {
+        if (ticket!==version) return;
+        if (error?.code==='HANDOVER_ACCESS') denied();
+        else paint(null,true);
+      }
+    }
+
+    async function poll() {
+      if (busy || document.hidden || !button.isConnected || button.getAttribute('aria-expanded')==='true') return;
+      const start=Date.now(),date=today(),leader=getLeadershipGeneration();
+      if (!leader || start<retryAt) return;
+      const ticket=version;
+      const current=()=>ticket===version && date===today() && isCurrentLeadership(leader)
+        && !document.hidden && button.getAttribute('aria-expanded')==='false';
+      busy=true;
+      try {
+        const previous=read();
+        if (!previous) paint(null);
+        if (previous && start>=previous.at && start-previous.at<interval) return;
+        const {id:userId}=await store.getCurrentUser();
+        if (!current()) return;
+        verified=userId;
+        const prior=previous?.userId===userId?previous:null;
+        if (!prior) paint(null);
+        const snapshot=await store.getNoteActivity(date,userId,prior?.token??null);
+        if (!current() || read()?.stamp!==previous?.stamp) return;
+        const ids=snapshot.unchanged?prior.ids:snapshot.ids;
+        const known=new Set(prior?.ids),pending=new Set(prior?.pending);
+        publish({date,userId,at:start,stamp:crypto.randomUUID(),token:snapshot.token,ids,
+          pending:prior?ids.filter(id=>!known.has(id)||pending.has(id)):[]});
+        retryAt=backoff=0;
+      } catch(error) {
+        if (!current()) return;
+        backoff=Math.min(300000,backoff?backoff*2:interval);
+        retryAt=start+backoff;
+        if (error?.code==='HANDOVER_ACCESS') denied();
+        else {
+          try { const row=read();paint(row?.userId===verified&&!row.blocked?row:null,true); }
+          catch { paint(null,true); }
+        }
+      } finally {busy=false;}
+    }
+
+    async function displayed(day,account) {
+      if (day.date!==today() || document.hidden) return;
+      const ticket=++version;
+      const date=day.date;
+      const shown=day.notes.filter(n=>!n.replyTo && (!n.carryFrom || n.carryFrom===date)).map(n=>n.id);
+      try {
+        const previous=read();
+        const {id:userId}=account || await store.getCurrentUser();
+        if (ticket!==version || today()!==date || read()?.stamp!==previous?.stamp) return;
+        const prior=previous?.userId===userId?previous:null;
+        const visible=new Set(shown);
+        const pending=prior?prior.pending.filter(id=>!visible.has(id)):[];
+        // An older render cannot clear an event another tab has just discovered.
+        const ids=Array.from(new Set([...(prior?.ids||[]),...shown]));
+        publish({date,userId,ids,pending,token:prior?.token??null,at:Date.now(),stamp:crypto.randomUUID()});
+        retryAt=backoff=0;
+      } catch(error) {
+        if (ticket===version && error?.code==='HANDOVER_ACCESS') denied();
+      }
+    }
+
+    addEventListener('storage',event=>{
+      if (event.key===signal) {
+        ++version;
+        sync();
+        // Tampermonkey may refresh the private cache just after the storage event.
+        try { if (read()?.stamp!==event.newValue) setTimeout(sync,250); } catch {}
+      }
+    });
+    document.addEventListener('visibilitychange',()=>{if (!document.hidden) {sync();poll();}});
+    sync();
+    setTimeout(()=>{poll();setInterval(poll,10000);},2000);
+    return {displayed};
+  }
+  function initHandoverPanel(button, {store, today, getMail, getDailyArchiveUrl, searchWorkers, sender, badge}) {
     if (!button || button.dataset.tpHandoverBound) return;
     button.dataset.tpHandoverBound = '1';
     button.setAttribute('aria-haspopup','dialog');
@@ -7232,7 +7391,7 @@
       observer?.disconnect();
       window.removeEventListener('resize',position);
       window.removeEventListener('focus',rollToToday);
-      document.removeEventListener('visibilitychange',rollToToday);
+      document.removeEventListener('visibilitychange',onDayVisibility);
       button.setAttribute('aria-expanded','false');
       // Keep an unsaved edit in this tab while the user visits another Temponizer panel.
       if (!editor) {side.replaceChildren();content.replaceChildren();day=null;mail=null;}
@@ -7706,6 +7865,10 @@
       openDay(today());
       return true;
     }
+    function onDayVisibility() {
+      if (rollToToday() || document.hidden || !badge || !day || view!=='day' || previewOpen || editor || unseen || loading) return;
+      if (content.querySelector('.tpHoEvents')) badge.displayed(day,carryUser);
+    }
     function renderDay() {
       if (popup.hidden || editor || view === 'archive' || !day || rollToToday()) return;
       const scroll=content.querySelector('.tpHoEvents')?.scrollTop||0;
@@ -7798,6 +7961,7 @@
         }
         appendNotes(content,day,open);
         position();content.querySelector('.tpHoEvents').scrollTop=scroll;
+        if (view==='day' && !unseen && !loading) badge?.displayed(day,carryUser);
         return;
       }
       if (!open && day.delivery) appendMail(content,day.delivery,true,day.state==='outlook');
@@ -8383,7 +8547,7 @@
       popup.hidden=false;button.setAttribute('aria-expanded','true');
       position();window.addEventListener('resize',position);
       window.addEventListener('focus',rollToToday);
-      document.addEventListener('visibilitychange',rollToToday);
+      document.addEventListener('visibilitychange',onDayVisibility);
       if (typeof ResizeObserver==='function') {observer=new ResizeObserver(position);observer.observe(dock);}
       if (editor) {refresh(true);editor.formatting.focus();}
       else {openDay(today());dayTab.focus();}
@@ -8999,7 +9163,9 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
 
     document.body.appendChild(panel);
     const handover=createHandoverDependencies();
-    initHandoverPanel(panel.querySelector('#tpHandoverBtn'), {
+    const envelope=panel.querySelector('#tpHandoverBtn');
+    initHandoverPanel(envelope, {
+      badge:initHandoverBadge(envelope,handover),
       ...handover,searchWorkers:searchHandoverWorkers,sender:createHandoverSender(handover.store,{mode:'queue-only'})
     });
     initIPnordicSetupGuide(panel);
