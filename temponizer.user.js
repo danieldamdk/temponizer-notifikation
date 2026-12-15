@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Temponizer -> Pushover + Toast + Mail + SMS + Quick "Intet Svar" (AjourCare)
 // @namespace    ajourcare.dk
-// @version      7.14.49
+// @version      7.14.50
 // @description  Notifikation ved nye indgaaende vikarbeskeder, interesse og IPnordic-opkald, Pushover/Toast, Mail-status, SMS, hurtig telefonregistrering, vikaroverblik og autorisationskontrol.
 // @match        https://ajourcare.temponizer.dk/*
 // @grant        GM_xmlhttpRequest
@@ -25,7 +25,7 @@
 
 (() => {
   'use strict';
-  const TP_VERSION = '7.14.49';
+  const TP_VERSION = '7.14.50';
   const IS_TEST = globalThis.__TP_TEST_MODE__ === true;
 
   const PUSHOVER_CONFIG_KEY = 'tpPushoverAppConfigV1';
@@ -7954,6 +7954,7 @@
     function paused(author,date) {
       return !!sendPause && sendPause.author===author && sendPause.date===date && performance.now()<sendPause.until;
     }
+    const dispatchTitle=sender?.queueOnly?'Gem og send fra vikar@ajourcare.dk til samme adresse':'Gem og send fra din arbejdsmail til vikar@ajourcare.dk';
     function paintSendButton(direct,save,author,date) {
       if (!direct.isConnected || saving) return;
       const locked=paused(author,date);
@@ -7961,7 +7962,7 @@
       direct.disabled=save.disabled || locked;
       direct.textContent=show?'✓ Gemt til afsendelse':'Gem og send';
       direct.classList.toggle('tpHoQueued',show);
-      direct.title=show?'Mailen ligger i kø til Outlook.':'Gem og send fra din arbejdsmail til vikar@ajourcare.dk';
+      direct.title=show?'Mailen ligger i kø til Outlook.':dispatchTitle;
       if (locked) {
         const pause=sendPause;
         setTimeout(()=>{
@@ -7980,7 +7981,7 @@
         Processing:'Afsendelsen behandles. Vent med at ændre mailen.',
         Accepted:'Outlook har accepteret mailen. Modtagelsen er ikke bekræftet.',
         Rejected:'Afsendelsen blev afvist. Kontrollér den gemte mail.',
-        Unknown:'Uafklaret afsendelse. Tjek Sendt post, før du sender igen.'
+        Unknown:sender.queueOnly?'Uafklaret afsendelse. Tjek vikarindbakken, før du sender igen.':'Uafklaret afsendelse. Tjek Sendt post, før du sender igen.'
       };
       function paint(receipt) {
         const other=receipt.mailId!==day?.savedMail?.id || drafts.has(date);
@@ -8030,7 +8031,8 @@
         senderName.append(el('p','Venlig hilsen'),el('strong',mail.signatureName));
         const sendRow=el('div',undefined,'tpHoRow tpHoDirect');
         const recipient=el('div');
-        recipient.append(el('strong','Til vikar@ajourcare.dk'),el('p','Uden din normale Outlook-signatur'));
+        recipient.append(el('strong',sender.queueOnly?'Fra og til vikar@ajourcare.dk':'Til vikar@ajourcare.dk'),
+          el('p',sender.queueOnly?'Dit navn står i underskriften':'Uden din normale Outlook-signatur'));
         direct.disabled=save.disabled;
         sendRow.append(recipient);
         if (sender.queueOnly) {
@@ -8143,7 +8145,7 @@
             view==='day' && date===today() && date===selectedDate) saveDraft(draft,true);
       });
       direct.className='tpHoPrimary';
-      direct.title='Gem og send fra din arbejdsmail til vikar@ajourcare.dk';
+      direct.title=dispatchTitle;
       manualFields(save,blocked,direct);
       const subject=el('div',undefined,'tpHoSubject');subject.append(el('small','Emne'),saved?.subject || mail.subject);
       notice.classList.add('tpHoNotice');content.append(subject,bar,hint,rich,row);
