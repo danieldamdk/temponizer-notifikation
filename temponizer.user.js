@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Temponizer -> Pushover + Toast + Mail + SMS + Quick "Intet Svar" (AjourCare)
 // @namespace    ajourcare.dk
-// @version      7.14.48
+// @version      7.14.49
 // @description  Notifikation ved nye indgaaende vikarbeskeder, interesse og IPnordic-opkald, Pushover/Toast, Mail-status, SMS, hurtig telefonregistrering, vikaroverblik og autorisationskontrol.
 // @match        https://ajourcare.temponizer.dk/*
 // @grant        GM_xmlhttpRequest
@@ -25,7 +25,7 @@
 
 (() => {
   'use strict';
-  const TP_VERSION = '7.14.48';
+  const TP_VERSION = '7.14.49';
   const IS_TEST = globalThis.__TP_TEST_MODE__ === true;
 
   const PUSHOVER_CONFIG_KEY = 'tpPushoverAppConfigV1';
@@ -6551,8 +6551,11 @@
 
   // No mail credentials, recipient or message body cross the queue boundary.
   // SharePoint permissions and each personal flow enforce authorization independently.
-  function createHandoverSender(store,{site=TP_MAIL_PUSH.spSite,request=gmRequest,
+  function createHandoverSender(store,{mode='standard',site=TP_MAIL_PUSH.spSite,request=gmRequest,
     digest=getSharePointDigest,today=()=>handoverWorkDate(new Date())}={}) {
+    // Older clients must never activate on a queue-only deployment.
+    const queueOnly=mode==='queue-only';
+    const setting=queueOnly?'OverleveringSendV2':'OverleveringSendV1';
     const list=name=>site.replace(/\/$/,'')+"/_api/web/lists/getbytitle('"+name+"')";
     const queue=list('TemponizerOverleveringSend'), settings=list('TemponizerSettings');
     const status=list('TemponizerOverleveringSendStatus');
@@ -6582,12 +6585,17 @@
     }
     async function enabled(id) {
       try {
-        if(!Number.isSafeInteger(id)||id<1) return false;
-        const row=await single(settings,'Enabled,SetupData','OverleveringSendV1');
+        if((!queueOnly && mode!=='standard') || !Number.isSafeInteger(id)||id<1) return false;
+        const row=await single(settings,'Enabled,SetupData',setting);
         if(row.Enabled!==true) return false;
         const data=JSON.parse(row.SetupData);
-        return data.schema===1 && Array.isArray(data.senderIds) &&
-          data.senderIds.every(n=>Number.isSafeInteger(n)&&n>0) && data.senderIds.includes(id) && await sameOwner(id);
+        if(!Array.isArray(data.senderIds) || !data.senderIds.every(n=>Number.isSafeInteger(n)&&n>0) ||
+           !data.senderIds.includes(id)) return false;
+        if(queueOnly) {
+          if(data.schema!==2 || data.mode!==mode || Object.keys(data).length!==3 ||
+             new Set(data.senderIds).size!==data.senderIds.length) return false;
+        } else if(data.schema!==1 || data.mode!==undefined) return false;
+        return await sameOwner(id);
       } catch {return false;}
     }
     function matches(row,receipt) {
@@ -6599,10 +6607,11 @@
         if(!uuid(mail.id)||typeof revision!=='string'||!revision||mail.format?.length>1000||mail.mentions?.length>1000||
            today()!==date||!(await enabled(mail.authorId))) return receipt;
         const title="/fields/getbyinternalnameortitle('Title')?$select=EnforceUniqueValues,Indexed";
-        const [queueTitle,statusTitle,metadata]=await Promise.all([
-          read(queue+title),read(status+title),read(queue+'?$select=ListItemEntityTypeFullName')
+        const uniqueLists=queueOnly?[queue]:[queue,status];
+        const [metadata,...titles]=await Promise.all([
+          read(queue+'?$select=ListItemEntityTypeFullName'),...uniqueLists.map(base=>read(base+title))
         ]);
-        if(![queueTitle,statusTitle].every(field=>field?.EnforceUniqueValues===true && field.Indexed===true)) return receipt;
+        if(!titles.every(field=>field?.EnforceUniqueValues===true && field.Indexed===true)) return receipt;
         const type=metadata.ListItemEntityTypeFullName;
         if(typeof type!=='string'||!/^SP\.Data\.\w+ListItem$/.test(type)) return receipt;
         const token=await digest();
@@ -6623,7 +6632,8 @@
             'Content-Type':'application/json;odata=verbose','X-RequestDigest':token}});
         } catch { /* Response may be lost after creation. */ }
         const row=await single(queue,'Arbejdsdato,MailId,AuthorId',receipt.id);
-        if(matches(row,receipt) && row.AuthorId===receipt.authorId) Object.assign(receipt,{state:'Queued',queuedAt});
+        if(matches(row,receipt) && row.AuthorId===receipt.authorId &&
+           (!queueOnly || await sameOwner(receipt.authorId))) Object.assign(receipt,{state:'Queued',queuedAt});
       } catch { /* Keep pre-write failure distinct from an unknown outcome. */ }
       return receipt;
     }
@@ -6644,7 +6654,7 @@
       } catch { /* Missing status never means that Outlook accepted the mail. */ }
       return {...receipt,state:'Unknown'};
     }
-    return {enabled,enqueue,check};
+    return queueOnly?{queueOnly,enabled,enqueue}:{enabled,enqueue,check};
   }
   function bindHandoverMentions(textarea,rich,search,activate,remember,status) {
     const list=document.createElement('div');
@@ -7102,6 +7112,15 @@
         & .tpHoSide,& .tpHoExpand{display:none}
         & .tpHoHead small{display:block}
         & .tpHoFoot small{margin-right:auto}
+        & .tpHoFoot:has(.tpHoSendButtons){container-type:inline-size;flex-wrap:nowrap;justify-content:flex-end}
+        & .tpHoFoot .tpHoSendButtons{display:grid;grid-template-columns:1fr 1.1fr 1.35fr;width:min(100%,480px);align-items:stretch}
+        & .tpHoSendButtons button{min-width:0;padding:5px 6px;line-height:1.2;overflow-wrap:anywhere}
+        & .tpHoSendButtons .tpHoQueued:disabled{background:#e5f5ec;color:#125637;border-color:#94c9ae;opacity:1}
+        @container (max-width:660px){& .tpHoFoot:has(.tpHoSendButtons)>small{display:none}}
+        @container (max-width:455px){
+          & .tpHoFoot .tpHoSendButtons{gap:4px;grid-template-columns:1fr 1.15fr 1.25fr}
+          & .tpHoSendButtons button{padding:4px 2px;font-size:13px;min-height:44px}
+        }
         & .tpHoDispatch{background:#edf5fa;padding:6px 18px;margin:0}
         & .tpHoDispatch small{flex:1;min-width:120px}
         & .tpHoDispatch button{min-height:28px;padding:2px 8px}
@@ -7415,7 +7434,8 @@
         input.addEventListener('input',()=>{
           if (manual!==scope) return;
           scope.draft[key]=input.value;
-          direct.disabled=send.disabled=blocked || !canSend() || dirty();
+          send.disabled=blocked || !canSend() || dirty();
+            direct.disabled=send.disabled || (sender?.queueOnly && paused(mail.authorId,selectedDate));
         });
         fields[key]=input;label.append(input);row.append(label);
       }
@@ -7930,9 +7950,28 @@
       });
     }
     // A request belongs to a single explicit click, never to the work date.
-    let lastDispatch=null;
+    let lastDispatch=null, sendPause=null;
+    function paused(author,date) {
+      return !!sendPause && sendPause.author===author && sendPause.date===date && performance.now()<sendPause.until;
+    }
+    function paintSendButton(direct,save,author,date) {
+      if (!direct.isConnected || saving) return;
+      const locked=paused(author,date);
+      const show=locked && sendPause.confirmed && sendPause.id===day?.savedMail?.id && !drafts.has(date);
+      direct.disabled=save.disabled || locked;
+      direct.textContent=show?'✓ Gemt til afsendelse':'Gem og send';
+      direct.classList.toggle('tpHoQueued',show);
+      direct.title=show?'Mailen ligger i kø til Outlook.':'Gem og send fra din arbejdsmail til vikar@ajourcare.dk';
+      if (locked) {
+        const pause=sendPause;
+        setTimeout(()=>{
+          if (pause===sendPause && direct.isConnected && !saving) paintSendButton(direct,save,author,date);
+        },Math.max(1,Math.ceil(pause.until-performance.now())));
+      }
+    }
     function dispatchInfo(row,author,date) {
       if (!sender || lastDispatch?.authorId!==author || lastDispatch.date!==date) return;
+      if (sender.queueOnly && lastDispatch.state==='Queued') return;
       const area=el('div',undefined,'tpHoRow tpHoDispatch');
       area.setAttribute('aria-live','polite');
       const labels={
@@ -7948,7 +7987,7 @@
         area.hidden=other && ['Accepted','Rejected','NotQueued'].includes(receipt.state);
         if (area.hidden) {area.replaceChildren();return;}
         area.replaceChildren(el('small',(other?'Tidligere mail · ':'')+(labels[receipt.state] || labels.Unknown)));
-        if (receipt.id && !['Accepted','Rejected'].includes(receipt.state)) {
+        if (!sender.queueOnly && receipt.id && !['Accepted','Rejected'].includes(receipt.state)) {
           const check=action('Tjek status',async()=>{
             if (saving || check.disabled) return;
             check.disabled=true;
@@ -7965,6 +8004,23 @@
     function offerDispatch(direct,save,row,author,date) {
       if (!sender || !author || view!=='day' || date!==today() || !mail.signatureName) return;
       const refreshStatus=dispatchInfo(row,author,date);
+      const buttons=save.parentElement;
+      let confirmation;
+      // Reserve the rightmost slot before the asynchronous eligibility check.
+      // Never replace a visible Save or Copy target with the Send action.
+      if (sender.queueOnly) {
+        buttons.classList.add('tpHoSendButtons');
+        buttons.setAttribute('aria-live','polite');
+        // Report the confirmed write now. A slow eligibility check must neither
+        // hide the acknowledgement nor enable another send without approval.
+        if (paused(author,date) && sendPause.confirmed && sendPause.id===day?.savedMail?.id && !drafts.has(date)) {
+          confirmation=el('button','✓ Gemt til afsendelse','tpHoQueued');
+          confirmation.type='button';confirmation.disabled=true;
+          confirmation.title='Mailen ligger i kø til Outlook.';
+          buttons.append(confirmation);
+          setTimeout(()=>confirmation.remove(),Math.max(1,Math.ceil(sendPause.until-performance.now())));
+        }
+      }
       sender.enabled(author).then(ok=>{
         if (!ok || !row.isConnected || saving || !previewOpen || view!=='day' ||
             selectedDate!==date || date!==today() || mail?.authorId!==author) return;
@@ -7976,13 +8032,21 @@
         const recipient=el('div');
         recipient.append(el('strong','Til vikar@ajourcare.dk'),el('p','Uden din normale Outlook-signatur'));
         direct.disabled=save.disabled;
-        sendRow.append(recipient,direct);
-        // Keep the existing footer and all its hit targets in place when the
-        // account check resolves. Never put Send in an occupied button slot.
+        sendRow.append(recipient);
+        if (sender.queueOnly) {
+          save.classList.remove('tpHoPrimary');
+          confirmation?.remove();
+          buttons.append(direct);
+          paintSendButton(direct,save,author,date);
+        } else sendRow.append(direct);
         signature.replaceChildren(senderName,sendRow);
         position();
       }).catch(()=>{ /* Copy and save remain available without a personal flow. */ });
-      return refreshStatus;
+      return ()=>{
+        confirmation?.remove();
+        refreshStatus?.();
+        if (sender.queueOnly) paintSendButton(direct,save,author,date);
+      };
     }
     function renderComposer() {
       const date=selectedDate, saved=day.savedMail, author=mail.authorId;
@@ -8090,7 +8154,7 @@
       const value=draft.tools.value();
       if (!value?.text) {status.textContent='Skriv en mailtekst før du gemmer.';return;}
       const date=selectedDate;
-      if (dispatch && (!sender || view!=='day' || date!==today() || day.state!=='open')) return;
+      if (dispatch && (!sender || view!=='day' || date!==today() || day.state!=='open' || (sender.queueOnly && paused(draft.author,date)))) return;
       if (dispatch && (value.format?.length>1000 || value.mentions?.length>1000)) {
         status.textContent='For mange formateringer til direkte afsendelse. Kopiér mailteksten eller forenkl formateringen.';return;
       }
@@ -8107,6 +8171,10 @@
       controls(true);++generation;loading=false;draft.tools.setDisabled(true);
       for (const node of content.querySelectorAll('button,input')) node.disabled=true;
       status.textContent='Gemmer …';
+      if (dispatch && sender.queueOnly) {
+        const active=content.querySelector('.tpHoSendButtons button:last-child');
+        if (active) active.textContent='Gemmer …';
+      }
       let error, accepted;
       try {accepted=await store.saveMail(date,attempt);}
       catch(e) {error=e;}
@@ -8114,6 +8182,11 @@
         status.textContent='Gemt i arkivet. Opretter afsendelse …';
         try { lastDispatch=await sender.enqueue(date,accepted.savedMail,accepted.revision); }
         catch { lastDispatch={date,authorId:draft.author,state:'Unknown'}; }
+        if (sender.queueOnly && ['Queued','Unknown'].includes(lastDispatch.state)) {
+          // A write can succeed even when its readback fails. Pause both cases.
+          sendPause={author:draft.author,date,id:lastDispatch.mailId,confirmed:lastDispatch.state==='Queued',
+            until:performance.now()+3000};
+        }
       }
       controls(false);draft.tools.setDisabled(false);
       if (confirmed(accepted)) {
@@ -8925,7 +8998,7 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
     document.body.appendChild(panel);
     const handover=createHandoverDependencies();
     initHandoverPanel(panel.querySelector('#tpHandoverBtn'), {
-      ...handover,searchWorkers:searchHandoverWorkers,sender:createHandoverSender(handover.store)
+      ...handover,searchWorkers:searchHandoverWorkers,sender:createHandoverSender(handover.store,{mode:'queue-only'})
     });
     initIPnordicSetupGuide(panel);
     const gearButton = panel.querySelector('#tpGearBtn');
