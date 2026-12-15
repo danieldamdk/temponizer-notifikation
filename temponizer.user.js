@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Temponizer -> Pushover + Toast + Mail + SMS + Quick "Intet Svar" (AjourCare)
 // @namespace    ajourcare.dk
-// @version      7.14.47
+// @version      7.14.48
 // @description  Notifikation ved nye indgaaende vikarbeskeder, interesse og IPnordic-opkald, Pushover/Toast, Mail-status, SMS, hurtig telefonregistrering, vikaroverblik og autorisationskontrol.
 // @match        https://ajourcare.temponizer.dk/*
 // @grant        GM_xmlhttpRequest
@@ -25,7 +25,7 @@
 
 (() => {
   'use strict';
-  const TP_VERSION = '7.14.47';
+  const TP_VERSION = '7.14.48';
   const IS_TEST = globalThis.__TP_TEST_MODE__ === true;
 
   const PUSHOVER_CONFIG_KEY = 'tpPushoverAppConfigV1';
@@ -4592,7 +4592,7 @@
 
   function workflowAction(target) {
     const element = target?.closest?.('a,button,input,select,#log_link');
-    if (!element || element.closest('#tpWorkflowDialog')) return '';
+    if (!element || element.closest('#tpWorkflowDialog,#tpHandoverPanel')) return '';
     if (element.id === 'tpCollapseBtn') return 'panel-toggle';
     if (element.id === 'tpAuthorizationLookupButton') return 'authorization-check';
     if (element.id === 'log_link' && workflowView(location.href) === 'shift') return 'shift-log-open';
@@ -5498,6 +5498,20 @@
   }
 
   function handoverFormatRanges(text, format, maxMask=15) {
+    return handoverRanges(text, format, mask=>Number.isSafeInteger(mask) && mask>=1 && mask<=maxMask, true);
+  }
+
+  function handoverMentionRanges(text, mentions) {
+    return handoverRanges(text, mentions, (id,start,end)=>{
+      if (typeof id!=='string' || !/^[1-9]\d{0,11}$/.test(id) || end-start>150) return false;
+      const name=text.slice(start,end);
+      return name===name.trim() && /\p{L}/u.test(name) && !/[<>\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(name);
+    }, false);
+  }
+
+  // Adjacent runs of identical styling can be folded together. Profile references
+  // must retain their individual boundaries even when the profile id is the same.
+  function handoverRanges(text, entries, accepts, merge) {
     function invalid() {
       throw Object.assign(new Error('Ugyldig tekstformatering.'), { code: 'HANDOVER_INVALID' });
     }
@@ -5507,20 +5521,20 @@
       return property.value;
     }
     if (typeof text !== 'string') invalid();
-    if (format === undefined) return [];
-    if (!Array.isArray(format) || format.length > text.length || Reflect.ownKeys(format).length !== format.length + 1) invalid();
+    if (entries === undefined) return [];
+    if (!Array.isArray(entries) || entries.length > text.length || Reflect.ownKeys(entries).length !== entries.length + 1) invalid();
     const ranges = [];
-    for (let i = 0; i < format.length; i++) {
-      const tuple = element(format, i);
+    for (let i = 0; i < entries.length; i++) {
+      const tuple = element(entries, i);
       if (!Array.isArray(tuple) || tuple.length !== 3 || Reflect.ownKeys(tuple).length !== 4) invalid();
-      const start = element(tuple, 0), end = element(tuple, 1), mask = element(tuple, 2);
+      const start = element(tuple, 0), end = element(tuple, 1), value = element(tuple, 2);
       const previous = ranges[ranges.length - 1];
       if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start >= end || end > text.length
-        || !Number.isSafeInteger(mask) || mask < 1 || mask > maxMask || (previous && start < previous[1])) invalid();
+        || (previous && start < previous[1]) || !accepts(value,start,end)) invalid();
       // A boundary after the high surrogate would split one character between two HTML nodes.
       if (text.codePointAt(start - 1) > 0xffff || text.codePointAt(end - 1) > 0xffff) invalid();
-      if (previous && start === previous[1] && mask === previous[2]) previous[1] = end;
-      else ranges.push([start, end, mask]);
+      if (merge && previous && start === previous[1] && value === previous[2]) previous[1] = end;
+      else ranges.push([start, end, value]);
     }
     return ranges;
   }
@@ -5578,15 +5592,18 @@
 
     function positiveId(value) { return Number.isSafeInteger(value) && value > 0; }
 
-    function formatOf(record, text) {
-      const property = Object.getOwnPropertyDescriptor(record, 'format');
+    function ownRanges(record, key) {
+      const property = Object.getOwnPropertyDescriptor(record, key);
       if (!property) {
-        requireValid(!('format' in record));
-        return [];
+        requireValid(!(key in record));
+        return undefined;
       }
       requireValid(Object.hasOwn(property, 'value'));
-      return handoverFormatRanges(text, property.value);
+      return property.value;
     }
+
+    const formatOf=(record,text)=>handoverFormatRanges(text,ownRanges(record,'format'));
+    const mentionsOf=(record,text)=>handoverMentionRanges(text,ownRanges(record,'mentions'));
 
     function empty(date) { return { schema: 1, date, state: 'open', notes: [], delivery: null }; }
 
@@ -5634,6 +5651,7 @@
           && (note.carrySeen===undefined || (note.carryForward && Array.isArray(note.carrySeen)
             && note.carrySeen.every(name=>readers.includes(name)) && new Set(note.carrySeen).size===note.carrySeen.length)));
         formatOf(note, note.text);
+        mentionsOf(note, note.text);
         ids.add(note.id);
       }
       if (document.savedMail!==undefined) {
@@ -5643,6 +5661,7 @@
           && validTime(saved.savedAt) && Array.isArray(saved.noteIds) && saved.noteIds.every(validId)
           && new Set(saved.noteIds).size===saved.noteIds.length);
         handoverFormatRanges(saved.body,saved.format,63);
+        mentionsOf(saved,saved.body);
       }
       const cancellations = document.outlookCancellations;
       if (cancellations !== undefined) requireValid(Array.isArray(cancellations));
@@ -6002,6 +6021,8 @@
         const prefixLength = note.important ? lines * 'Vigtigt · '.length : 0;
         bodyLength += content.length + prefixLength + 2;
         storedLength += JSON.stringify(content).length - 2 + prefixLength + 4;
+        // A mention cannot cross a line break and therefore projects exactly once.
+        for (const [,,id] of note.mentions || []) storedLength += '[48000,48000,""],'.length + id.length;
         // A span can split at line breaks when mapped into a mail paragraph. Both
         // final offsets are at most five digits and the largest mask is 15.
         for (const [start, end] of note.format || []) {
@@ -6025,12 +6046,14 @@
       const { id, text } = input;
       const important = input.important === true, replyTo = input.replyTo ?? null;
       const format = formatOf(input, text);
+      const mentions = mentionsOf(input,text);
       return mutate(date, (document, user) => {
         const note = document.notes.find(entry => entry.id === id);
         if (!note) return false;
         if ((note.carryFrom && note.carryFrom!==date) || (input.carryForward && !note.carryForward)
           || note.authorId !== user.id || note.text !== text || note.important !== important || note.replyTo !== replyTo
-          || JSON.stringify(formatOf(note, note.text)) !== JSON.stringify(format)) throw failure('HANDOVER_CONFLICT');
+          || JSON.stringify(formatOf(note, note.text)) !== JSON.stringify(format)
+          || JSON.stringify(note.mentions||[]) !== JSON.stringify(mentions)) throw failure('HANDOVER_CONFLICT');
         return true;
       }, (row, user) => {
         const day = row.document;
@@ -6041,6 +6064,7 @@
         const note = { id, text, important, replyTo,
           authorId: user.id, author: user.name, initials: user.initials, createdAt: user.time };
         if (format.length) note.format = format;
+        if (mentions.length) note.mentions = mentions;
         if (input.carryForward) Object.assign(note,carryFields(date,important));
         const next = { ...day, notes: [...day.notes, note] };
         ensureMailFits(next);
@@ -6148,18 +6172,21 @@
         && validText(input.body,48000) && positiveId(input.authorId));
       const {id,subject,body,revision,authorId}=input;
       const format=handoverFormatRanges(body,input.format,63);
+      const mentions=mentionsOf(input,body);
       return mutate(date,(day,user)=>{
         if (user.id!==authorId) throw failure('HANDOVER_CONFLICT');
         const prior=day.savedMail;
         if (prior?.id!==id) return false;
         if (prior.authorId!==authorId || prior.subject!==subject || prior.body!==body ||
-            JSON.stringify(prior.format||[])!==JSON.stringify(format)) throw failure('HANDOVER_CONFLICT');
+            JSON.stringify(prior.format||[])!==JSON.stringify(format) ||
+            JSON.stringify(prior.mentions||[])!==JSON.stringify(mentions)) throw failure('HANDOVER_CONFLICT');
         return true;
       },(row,user)=>{
         if (row.document.state!=='open') throw failure('HANDOVER_CLOSED');
         if (revision!==(row.revision??row.etag)) throw failure('HANDOVER_CONFLICT');
         const savedMail={id,subject,body,authorId,author:user.name,savedAt:user.time,noteIds:row.document.notes.map(n=>n.id)};
         if (format.length) savedMail.format=format;
+        if (mentions.length) savedMail.mentions=mentions;
         const next={...row.storedDay,savedMail};
         if (JSON.stringify(next).length>55000) throw failure('HANDOVER_FULL');
         return next;
@@ -6317,22 +6344,27 @@
       }
       const verifiedSender = Number.isSafeInteger(user?.id) && user.id > 0 && typeof user.name === 'string'
         && !!user.name.trim() && !/[\r\n]/.test(user.name);
-      const lines = [], bodyFormat = [];
+      const lines = [], bodyFormat = [], bodyMentions = [];
       let nextLineStart = 0;
-      function add(text, important = false, format = []) {
+      function add(text, important = false, format = [], mentions = []) {
         const line = { text, important };
         if (format.length) {
           line.format = format;
           for (const [from,to,mask] of format) bodyFormat.push([nextLineStart+from,nextLineStart+to,mask]);
+        }
+        if (mentions.length) {
+          line.mentions=mentions;
+          for (const [from,to,id] of mentions) bodyMentions.push([nextLineStart+from,nextLineStart+to,id]);
         }
         lines.push(line);
         nextLineStart += text.length + 1;
       }
       function addNote(note, carryForward) {
         const ranges = note.format ? handoverFormatRanges(note.text, note.format) : [];
+        const links = handoverMentionRanges(note.text,note.mentions);
         // Keep the original delimiter widths for note offsets; the mail joins lines with one LF.
         const parts = note.text.split(/(\r\n|\r|\n)/);
-        let start = 0, firstRange = 0;
+        let start = 0, firstRange = 0, nextLink = 0;
         for (let i=0; i<parts.length; i+=2) {
           const text = parts[i], end = start + text.length;
           const important = !!note.important && !!text, prefix = important ? 'Vigtigt · ' : '';
@@ -6353,7 +6385,12 @@
             appendRun(begin,prefix.length+right-start,carryForward ? mask|8 : mask);
           }
           if (carryForward) appendRun(format.at(-1)?.[1] ?? 0,prefix.length+text.length,8);
-          add(prefix + text, important, format);
+          const mentions=[];
+          while (nextLink<links.length && links[nextLink][0]<end) {
+            const [from,to,id]=links[nextLink++];
+            mentions.push([prefix.length+from-start,prefix.length+to-start,id]);
+          }
+          add(prefix + text, important, format, mentions);
           start = end + (parts[i+1]?.length || 0);
         }
       }
@@ -6394,6 +6431,7 @@
       const body = lines.map(line => line.text).join('\n');
       return { subject: 'Overlevering (' + day.date.split('-').reverse().join('.') + ')', body, lines, blocks,
         ...(bodyFormat.length ? {format:bodyFormat} : {}),
+        ...(bodyMentions.length ? {mentions:bodyMentions} : {}),
         complete: verifiedSender && counts.created !== null && counts.booked !== null && body.length <= 48000,
         authorId: verifiedSender ? user.id : null, signatureName: verifiedSender ? user.name.trim() : null, counts, sourceCounts };
     }
@@ -6447,7 +6485,314 @@
     return { store, today, getMail, getWeeklyReports, getDailyArchiveUrl };
   }
 
-  function initHandoverFormatting(textarea,mailMode=false) {
+  function handoverProfileLink(id,name) {
+    handoverMentionRanges(name,[[0,name.length,id]]);
+    const a=document.createElement('a');
+    a.href='https://ajourcare.temponizer.dk/index.php?page=showvikaroplysninger&vikar_id='+id;
+    a.target='_blank';a.rel='noopener noreferrer';
+    a.dataset.workerId=id;a.dataset.workerName=name;
+    a.contentEditable='false';a.textContent=name;
+    a.style.cssText='color:#174c85;font-style:italic;text-decoration:none';
+    return a;
+  }
+
+  // This is the worker subsection of the normal search. Number and internal ID
+  // are different. Never derive a profile ID from the printed number or name.
+  async function searchHandoverWorkers(term) {
+    function invalid(){throw Error('Vikaropslaget kunne ikke kontrolleres.');}
+    if (typeof term!=='string' || !/^[\p{L}\p{M}’'-]{3,64}$/u.test(term) ||
+        (term.match(/\p{L}/gu)||[]).length<3) invalid();
+    const url=ORIGIN+'/index.php';
+    const html=await fetchText(url,{method:'POST',redirect:'error',
+      headers:{'Content-Type':'application/x-www-form-urlencoded; charset=UTF-8','X-Requested-With':'XMLHttpRequest'},
+      body:new URLSearchParams({page:'do_gen_search',ajax:'true',term}).toString()});
+    const doc=parseHtml(html);
+    if(doc.querySelector('#login-form,form[action*="login"]')) invalid();
+    const clean=n=>n.textContent.replace(/\s+/g,' ').trim();
+    const tables=Array.from(doc.querySelectorAll('table')).filter(t=>{
+      const headers=Array.from(t.rows[0]?.cells||[],clean);
+      return [5,6].includes(headers.length) && !headers[5] &&
+        headers.slice(0,5).join('|')==='Nr|Navn|Postnummer/by|Telefon|Uddannelse';
+    });
+    if(tables.length!==1) invalid();
+    const table=tables[0], rows=Array.from(table.rows).slice(1);
+    const heading=table.previousElementSibling;
+    const paging=heading && clean(heading).match(/\((\d+)\s*[-–]\s*(\d+)\s+af\s+(\d+)\s+resultater?\)/i);
+    if (!rows.length) invalid();
+    if (rows.length===1 && rows[0].cells.length===1 && [5,6].includes(rows[0].cells[0].colSpan) &&
+        clean(rows[0])==='Der blev ikke fundet nogen vikarer' && !(Number(paging?.[3])>0)) return [];
+    if (paging && (Number(paging[1])!==1 || Number(paging[2])!==rows.length || Number(paging[3])<rows.length)) invalid();
+    function profile(cell) {
+      const links=cell.querySelectorAll('a[href]');
+      if(links.length!==1) invalid();
+      const u=new URL(links[0].getAttribute('href'),url), id=u.searchParams.get('vikar_id');
+      if(u.origin!==ORIGIN || u.username || u.password || u.pathname!=='/index.php' ||
+         u.searchParams.size!==2 || u.searchParams.get('page')!=='showvikaroplysninger' ||
+         !/^[1-9]\d{0,11}$/.test(id||'')) invalid();
+      return {id,label:clean(links[0])};
+    }
+    const seen=new Map(), numbers=new Map(), result=[];
+    const fold=t=>t.normalize('NFC').toLocaleLowerCase('da-DK');
+    for (const row of rows) {
+      if (![5,6].includes(row.cells.length)) invalid();
+      const {id,label:number}=profile(row.cells[0]), person=profile(row.cells[1]), name=person.label;
+      if(person.id!==id || !/^\d{1,12}$/.test(number)) invalid();
+      handoverMentionRanges(name,[[0,name.length,id]]);
+      const prior=seen.get(id);
+      if (prior && (prior.name!==name || prior.number!==number)) invalid();
+      if (prior) continue;
+      if (numbers.has(number)) invalid();
+      const worker={id,name,number};seen.set(id,worker);numbers.set(number,id);
+      if (fold(name).includes(fold(term))) result.push(worker);
+    }
+    if (paging && Number(paging[3])>rows.length) result.more=true;
+    return result;
+  }
+
+  // No mail credentials, recipient or message body cross the queue boundary.
+  // SharePoint permissions and each personal flow enforce authorization independently.
+  function createHandoverSender(store,{site=TP_MAIL_PUSH.spSite,request=gmRequest,
+    digest=getSharePointDigest,today=()=>handoverWorkDate(new Date())}={}) {
+    const list=name=>site.replace(/\/$/,'')+"/_api/web/lists/getbytitle('"+name+"')";
+    const queue=list('TemponizerOverleveringSend'), settings=list('TemponizerSettings');
+    const status=list('TemponizerOverleveringSendStatus');
+    const uuid=id=>typeof id==='string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(id);
+    async function read(url) {
+      const r=await request({method:'GET',url,headers:{'Accept':'application/json;odata=nometadata','Cache-Control':'no-cache'}});
+      if(r.status!==200) throw Error();
+      const json=JSON.parse(r.responseText);
+      return Object.hasOwn(json,'d')?json.d:json;
+    }
+    async function single(base,fields,title,allowEmpty=false) {
+      const json=await read(base+'/items?$select=Title,'+fields+'&$top=2&$filter='+encodeURIComponent("Title eq '"+title+"'"));
+      if(Object.hasOwn(json,'value')===Object.hasOwn(json,'results') ||
+         json['odata.nextLink']||json['@odata.nextLink']||json.__next||json.error||json['odata.error']) throw Error();
+      const rows=json.value??json.results;
+      if(!Array.isArray(rows)) throw Error();
+      for(const field of ['odata.count','@odata.count','__count']){
+        if(Object.hasOwn(json,field) && json[field]!==rows.length && json[field]!==String(rows.length)) throw Error();
+      }
+      if(allowEmpty && !rows.length) return null;
+      if(rows.length!==1||rows[0].Title!==title) throw Error();
+      return rows[0];
+    }
+    async function sameOwner(id) {
+      const user=await store.getCurrentUser({withCarryReader:true});
+      return !!user.carryReader && user.id===id;
+    }
+    async function enabled(id) {
+      try {
+        if(!Number.isSafeInteger(id)||id<1) return false;
+        const row=await single(settings,'Enabled,SetupData','OverleveringSendV1');
+        if(row.Enabled!==true) return false;
+        const data=JSON.parse(row.SetupData);
+        return data.schema===1 && Array.isArray(data.senderIds) &&
+          data.senderIds.every(n=>Number.isSafeInteger(n)&&n>0) && data.senderIds.includes(id) && await sameOwner(id);
+      } catch {return false;}
+    }
+    function matches(row,receipt) {
+      return row.Arbejdsdato===receipt.date && row.MailId===receipt.mailId;
+    }
+    async function enqueue(date,mail,revision) {
+      const receipt={date,authorId:mail.authorId,mailId:mail.id,state:'NotQueued'};
+      try {
+        if(!uuid(mail.id)||typeof revision!=='string'||!revision||mail.format?.length>1000||mail.mentions?.length>1000||
+           today()!==date||!(await enabled(mail.authorId))) return receipt;
+        const title="/fields/getbyinternalnameortitle('Title')?$select=EnforceUniqueValues,Indexed";
+        const [queueTitle,statusTitle,metadata]=await Promise.all([
+          read(queue+title),read(status+title),read(queue+'?$select=ListItemEntityTypeFullName')
+        ]);
+        if(![queueTitle,statusTitle].every(field=>field?.EnforceUniqueValues===true && field.Indexed===true)) return receipt;
+        const type=metadata.ListItemEntityTypeFullName;
+        if(typeof type!=='string'||!/^SP\.Data\.\w+ListItem$/.test(type)) return receipt;
+        const token=await digest();
+        if(!token) return receipt;
+        const current=await store.getDay(date);
+        const copy=current.savedMail;
+        if(current.revision!==revision || current.date!==date || current.state!=='open' || copy?.id!==mail.id || copy.authorId!==mail.authorId ||
+            copy.subject!==mail.subject || copy.body!==mail.body ||
+            ['format','mentions'].some(k=>JSON.stringify(copy[k]||[])!==JSON.stringify(mail[k]||[])) ||
+            !(await sameOwner(mail.authorId)) || date!==today()) return receipt;
+        receipt.id=crypto.randomUUID();
+        const data=JSON.stringify({__metadata:{type},Title:receipt.id,Arbejdsdato:date,MailId:mail.id});
+        receipt.state='Unknown';
+        const queuedAt=Date.now();
+        // Never retry on a timeout. Only a readback may establish that the request exists.
+        try {
+          await request({method:'POST',url:queue+'/items',data,headers:{'Accept':'application/json;odata=verbose',
+            'Content-Type':'application/json;odata=verbose','X-RequestDigest':token}});
+        } catch { /* Response may be lost after creation. */ }
+        const row=await single(queue,'Arbejdsdato,MailId,AuthorId',receipt.id);
+        if(matches(row,receipt) && row.AuthorId===receipt.authorId) Object.assign(receipt,{state:'Queued',queuedAt});
+      } catch { /* Keep pre-write failure distinct from an unknown outcome. */ }
+      return receipt;
+    }
+    async function check(receipt) {
+      try {
+        if(!uuid(receipt.id)||!(await sameOwner(receipt.authorId))) return {...receipt,state:'Unknown'};
+        const row=await single(status,'Arbejdsdato,MailId,Status',receipt.id,true);
+        if(!(await sameOwner(receipt.authorId))) return {...receipt,state:'Unknown'};
+        if(!row){
+          // A verified queue post can precede the flow's first status row.
+          const age=Date.now()-receipt.queuedAt;
+          if(receipt.state==='Queued' && Number.isSafeInteger(receipt.queuedAt) && age>=0 && age<180000) return {...receipt};
+          return {...receipt,state:'Unknown'};
+        }
+        if(matches(row,receipt) && ['Processing','Accepted','Rejected','Unknown'].includes(row.Status)) {
+          return {...receipt,state:row.Status};
+        }
+      } catch { /* Missing status never means that Outlook accepted the mail. */ }
+      return {...receipt,state:'Unknown'};
+    }
+    return {enabled,enqueue,check};
+  }
+  function bindHandoverMentions(textarea,rich,search,activate,remember,status) {
+    const list=document.createElement('div');
+    list.id='tpHoWorkers-'+crypto.randomUUID();
+    list.setAttribute('role','listbox');list.setAttribute('aria-label','Vikarer');
+    list.style.cssText='position:fixed;z-index:5;box-sizing:border-box;width:min(320px,100vw - 20px);padding:5px;border:1px solid #c9d6de;background:white;border-radius:8px;box-shadow:0 6px 20px #163c5930;overflow:auto;overscroll-behavior:contain;color:#19384e;font:14px/1.4 "Segoe UI",sans-serif';
+    let timer,sequence=0,hit=null,items=[],selected=0;
+    function close(){
+      ++sequence;clearTimeout(timer);
+      if (hit) {
+        hit.field.setAttribute('aria-expanded','false');
+        hit.field.removeAttribute('aria-activedescendant');
+        hit.field.removeAttribute('aria-controls');
+      }
+      list.remove();list.replaceChildren();items=[];hit=null;
+    }
+    function fragment(field) {
+      if (document.activeElement!==field || textarea.disabled || !field.getClientRects().length || document.hidden) return;
+      let node=field, offset;
+      if (field===rich) {
+        const s=getSelection();
+        if (!rich.isContentEditable || !s.isCollapsed || !rich.contains(s.anchorNode) || s.anchorNode.nodeType!==3 ||
+            s.anchorNode.parentElement.closest('a')) return;
+        node=s.anchorNode;offset=s.anchorOffset;
+      } else {
+        if(field.selectionStart!==field.selectionEnd)return;
+        offset=field.selectionStart;
+      }
+      const text=node===field?field.value:node.data;
+      const match=text.slice(0,offset).match(/(?:^|[\s([{])@([\p{L}\p{M}’'-]{0,64})$/u);
+      if (!match || /^[\p{L}\p{M}\d_@]/u.test(text.slice(offset))) return;
+      const term=match[1],start=offset-term.length-1;
+      if (node!==field && start===0) {
+        // A formatting boundary in a mail address must not turn it into a name lookup.
+        const block=node.parentElement.closest('div,p');
+        const prefix=document.createRange();prefix.selectNodeContents(block && rich.contains(block)?block:rich);prefix.setEnd(node,0);
+        if (node.previousSibling?.nodeName!=='BR' && /[^\s([{]$/u.test(prefix.toString())) return;
+      }
+      return {field,node,offset,start,term};
+    }
+    function current(token) {
+      if (!hit || sequence!==token) return false;
+      const now=fragment(hit.field);
+      if (now && now.node===hit.node && now.offset===hit.offset && now.term===hit.term) return true;
+      close();return false;
+    }
+    function select(index){
+      selected=index;
+      const options=list.querySelectorAll('[role=option]');
+      for (const [i,row] of options.entries()) {
+        row.setAttribute('aria-selected',String(index===i));
+        row.style.background=index===i?'#dfedf6':'white';
+      }
+      const row=options[index];
+      hit.field.setAttribute('aria-activedescendant',row.id);
+      if (row.offsetTop < list.scrollTop) list.scrollTop=row.offsetTop;
+      if (row.offsetTop+row.offsetHeight > list.scrollTop+list.clientHeight) list.scrollTop=row.offsetTop+row.offsetHeight-list.clientHeight;
+    }
+    function choose(index) {
+      if(!current(sequence) || !items[index]) return;
+      const {field,node,start,offset}=hit,{id,name}=items[index];
+      const plain=field===textarea;
+      const suffix=(plain?textarea.value:node.data).slice(offset);
+      const space=suffix?'':'\u00a0';
+      if ((plain?textarea.value:rich.innerText).length-offset+start+name.length+space.length>textarea.maxLength) {
+        close();status.textContent='Notatet må højst være '+textarea.maxLength+' tegn.';return;
+      }
+      const link=handoverProfileLink(id,name);
+      link.contentEditable='false';
+      close();
+      if (plain) activate();
+      const source=plain?rich.firstChild:node;
+      const at=document.createRange();at.setStart(source,start);at.setEnd(source,offset);
+      at.deleteContents();at.insertNode(link);at.setStartAfter(link);
+      if (space) {
+        const gap=document.createTextNode(space);link.after(gap);at.setStart(gap,1);
+      }
+      at.collapse(true);rich.focus();getSelection().removeAllRanges();getSelection().addRange(at);
+      remember();rich.dispatchEvent(new Event('input',{bubbles:true}));
+    }
+    function display(message,rows=[]) {
+      const field=hit.field;
+      const caret=field===rich?getSelection().getRangeAt(0).getBoundingClientRect():null;
+      const rect=caret?.height?caret:field.getBoundingClientRect();
+      list.replaceChildren();items=rows;
+      const title=document.createElement('div');title.setAttribute('aria-live','polite');
+      title.style.cssText='padding:5px 8px;color:#51697b;font-size:13px';
+      title.textContent=message;list.append(title);
+      for (const [index,worker] of rows.entries()){
+        const row=document.createElement('div');row.setAttribute('role','option');row.id=list.id+'-'+index;
+        row.style.cssText='display:flex;align-items:center;justify-content:space-between;gap:8px;font-weight:600;cursor:pointer;padding:9px;border-radius:5px;overflow-wrap:anywhere';
+        const number=document.createElement('small');number.textContent='Nr. '+worker.number;
+        number.style.cssText='font-size:13px;color:#526c7c;white-space:nowrap;font-weight:400';
+        row.append(worker.name,number);
+        row.addEventListener('mouseenter',()=>select(index));
+        row.addEventListener('mousedown',e=>e.preventDefault());
+        row.addEventListener('click',()=>choose(index));list.append(row);
+      }
+      if(!list.isConnected)rich.after(list);
+      field.setAttribute('aria-expanded','true');field.setAttribute('aria-controls',list.id);
+      const below=innerHeight-rect.bottom,above=rect.top;
+      const up=below<Math.min(210,list.scrollHeight+14) && above>below;
+      list.style.maxHeight=Math.min(252,Math.max(60,(up?above:below)-14))+'px';
+      list.style.left=Math.max(8,Math.min(innerWidth-list.offsetWidth-8,rect.left))+'px';
+      list.style.top=Math.max(4,Math.min(innerHeight-list.offsetHeight-4,up?above-list.offsetHeight-4:rect.bottom+4))+'px';
+      if (rows.length) select(0);
+    }
+    function update(field){
+      close();
+      hit=fragment(field);
+      if(!hit) return;
+      if((hit.term.match(/\p{L}/gu)||[]).length<3) {display('Skriv mindst tre bogstaver i navnet');return;}
+      const token=sequence;
+      display('Søger efter vikarer …');
+      timer=setTimeout(async()=>{
+        if (!current(token)) return;
+        try {
+          const rows=await search(hit.term);
+          if (!current(token)) return;
+          if (!Array.isArray(rows)) throw Error();
+          for(const row of rows)handoverMentionRanges(row.name,[[0,row.name.length,row.id]]);
+          const prompt=rows.more?'Skriv mere for at afgrænse søgningen':
+            rows.length?'Vikarer · vælg et navn':'Ingen vikarer fundet';
+          display(prompt,rows);
+        } catch {
+          if (current(token)) display('Kunne ikke hente vikarer. Du kan skrive videre.');
+        }
+      },280);
+    }
+    for (const field of [textarea,rich]) {
+      field.setAttribute('aria-autocomplete','list');field.setAttribute('aria-expanded','false');
+      field.addEventListener('input',event=>event.isComposing?close():update(field));
+      field.addEventListener('compositionend',()=>update(field));
+      field.addEventListener('blur',close);field.addEventListener('mousedown',close);
+      field.addEventListener('keydown',e=>{
+        if(!hit || e.isComposing) return;
+        if(e.key==='Escape'){e.preventDefault();e.stopPropagation();close();return;}
+        if (items.length && ['ArrowDown','ArrowUp','Enter'].includes(e.key)) {
+          e.preventDefault();e.stopPropagation();
+          if (e.key==='Enter') choose(selected);
+          else select((selected+(e.key==='ArrowDown'?1:-1)+items.length)%items.length);
+        } else if (['Tab','End','Home','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.key)) close();
+      });
+    }
+    return close;
+  }
+
+  function initHandoverFormatting(textarea,mailMode=false,searchWorkers=null) {
     const label=textarea.closest('label');
     const name=label.textContent.trim();
     const rich=document.createElement('div'), bar=document.createElement('div'), toolbar=document.createElement('span'), status=document.createElement('small');
@@ -6509,13 +6854,16 @@
       c.button.addEventListener('click',()=>apply(c));toolbar.append(c.button);
     }
     function focus() {if (active) rich.focus();else textarea.focus();}
-    toggle.addEventListener('click',()=>{
+    function activate(){
       if (!active) {
         const from=textarea.selectionStart,to=textarea.selectionEnd;
         const initial=document.createTextNode(textarea.value);rich.replaceChildren(initial);
         range=document.createRange();range.setStart(initial,from);range.setEnd(initial,to);
         active=true;textarea.required=false;textarea.hidden=true;rich.hidden=false;
       }
+    }
+    toggle.addEventListener('click',()=>{
+      activate();
       toolbar.hidden=!toolbar.hidden;toggle.setAttribute('aria-expanded',String(!toolbar.hidden));restore();
     });
     label.addEventListener('click',event=>{if(active){event.preventDefault();focus();}});
@@ -6545,9 +6893,10 @@
     rich.addEventListener('drop',e=>insertPlain(e,e.dataTransfer));
     rich.addEventListener('input',()=>{status.textContent='';});
 
+    const closeSearch=searchWorkers?bindHandoverMentions(textarea,rich,searchWorkers,activate,remember,status):null;
     function value() {
       if (!active) return {text:textarea.value.trim()};
-      let raw='';const ranges=[];
+      let raw='';const ranges=[],profiles=[];
       function emit(value,mask) {
         if (!value) return;
         const start=raw.length;raw+=value;
@@ -6577,7 +6926,14 @@
           if (color) m=(m&~36)|(isBlue(color)?4:mailMode&&isRed(color)?32:0);
           if (mailMode && (n.matches('u') || style.textDecorationLine==='underline')) m|=16;
           if (style.backgroundColor) m=isYellow(style.backgroundColor)?m|8:m&~8;
+          const start=raw.length;
           visit(n,m);
+          if (n.nodeName==='A' && n.dataset.workerId && n.dataset.workerName===raw.slice(start)) {
+            const id=n.dataset.workerId;
+            try {
+              if (n.href===handoverProfileLink(id,n.dataset.workerName).href) profiles.push([start,raw.length,id]);
+            } catch { /* An altered marker becomes plain text. */ }
+          }
         }
       }
       visit(rich,0);
@@ -6588,7 +6944,13 @@
       const from=raw.length-raw.trimStart().length,to=from+text.length;
       const format=ranges.filter(([a,b])=>a<to && b>from)
         .map(([a,b,mask])=>[Math.max(a,from)-from,Math.min(b,to)-from,mask]);
-      return format.length?{text,format}:{text};
+      const value=format.length?{text,format}:{text};
+      if (profiles.length) {
+        const mentions=profiles.map(([a,b,id])=>[a-from,b-from,id]);
+        try {value.mentions=handoverMentionRanges(text,mentions);}
+        catch {status.textContent='Kontrollér vikarnavnene, og prøv igen.';return null;}
+      }
+      return value;
     }
     if (mailMode) {
       for (const [name,command] of [['Fortryd','undo'],['Gentag','redo'],['• Punkt','insertText'],['Fjern formatering','removeFormat']]) {
@@ -6616,12 +6978,13 @@
       bar.before(status);rich.before(bar);
     }
     return {rich,bar,status,value,focus,setDisabled(disabled){
+      if (disabled) closeSearch?.();
       rich.contentEditable=String(!disabled);
       if (mailMode) textarea.disabled=disabled;
     }};
   }
 
-  function initHandoverPanel(button, {store, today, getMail, getDailyArchiveUrl}) {
+  function initHandoverPanel(button, {store, today, getMail, getDailyArchiveUrl, searchWorkers, sender}) {
     if (!button || button.dataset.tpHandoverBound) return;
     button.dataset.tpHandoverBound = '1';
     button.setAttribute('aria-haspopup','dialog');
@@ -6667,6 +7030,7 @@
         & .tpHoPrimary:hover{background:#0b4060}
         & :focus-visible{outline:2px solid #2886bd;outline-offset:1px}
         & .tpHoRow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:7px 0}
+        & form>small:first-child{display:block;margin-bottom:5px}
         & .tpHoRow label{display:inline-flex;align-items:center;gap:5px}
         & input[type=checkbox]{width:auto;margin:0}
         & .tpHoNav{padding:0 19px;display:flex;align-items:center;gap:20px;border-bottom:1px solid var(--stroke)}
@@ -6738,6 +7102,9 @@
         & .tpHoSide,& .tpHoExpand{display:none}
         & .tpHoHead small{display:block}
         & .tpHoFoot small{margin-right:auto}
+        & .tpHoDispatch{background:#edf5fa;padding:6px 18px;margin:0}
+        & .tpHoDispatch small{flex:1;min-width:120px}
+        & .tpHoDispatch button{min-height:28px;padding:2px 8px}
         &.tpHoWide{width:min(940px,100vw - 16px)}
         &.tpHoWide .tpHoContent{padding:0}
         &.tpHoWide .tpHoContent>form,&.tpHoWide .tpHoContent>p,&.tpHoWide .tpHoNotice{margin:6px 18px}
@@ -6764,6 +7131,14 @@
         & .tpHoBy.tpHoReply,& .tpHoLine.tpHoReply{margin-left:14px;width:calc(100% - 14px)}
         & .tpHoSignature{padding:4px 26px 16px;color:var(--muted);font-size:14px}
         & .tpHoSignature strong{color:var(--ink)}
+        & .tpHoSignature:has(.tpHoDirect){padding-bottom:8px}
+        & .tpHoDirect{border-radius:7px;background:#f0f6fa;padding:7px 10px;margin:9px 0 0;justify-content:space-between;font-size:13px}
+        & .tpHoDirect>div{flex:1;min-width:110px}
+        & .tpHoDirect button{margin-left:auto}
+        @media(max-width:500px){
+          & .tpHoSignature:has(.tpHoDirect){padding:4px 12px}
+          & .tpHoDirect{margin-top:4px;padding:5px}
+        }
         & .tpHoFoot{border-top:1px solid var(--stroke);padding:13px 18px;margin:0}
         & .tpHoContent.tpHoCompact{overflow:auto;display:block}
         & .tpHoCompact .tpHoRich{min-height:170px!important}
@@ -6885,7 +7260,21 @@
       const suffix='\n\nVenlig hilsen\n'+draft.requestedBy+'\nVikarkonsulent · AjourCare';
       return draft.body.endsWith(suffix)?suffix:'';
     }
-    function appendFormattedText(target,text,format=[],offset=0,rangeIndex=0,important=false) {
+    function appendFormattedText(target,text,format=[],offset=0,rangeIndex=0,important=false,mentions=[]) {
+      let cursor=0;
+      for (const [from,to,id] of mentions) {
+        const start=from-offset,end=to-offset;
+        const name=text.slice(start,end);
+        rangeIndex=appendStyledText(target,text.slice(cursor,start),format,offset+cursor,rangeIndex,important);
+        const link=handoverProfileLink(id,name);
+        link.replaceChildren();
+        rangeIndex=appendStyledText(link,name,format,from,rangeIndex,false,true);
+        target.append(link);
+        cursor=end;
+      }
+      return appendStyledText(target,text.slice(cursor),format,offset+cursor,rangeIndex,important);
+    }
+    function appendStyledText(target,text,format,offset,rangeIndex,important,profile=false) {
       let written=0;
       while (rangeIndex<format.length) {
         const [from,to,mask]=format[rangeIndex];
@@ -6898,7 +7287,7 @@
           if (mask&2) run.style.fontStyle='italic';
           if ((mask&4) && !important) run.style.color='#174c85';
           if (mask&16) run.style.textDecoration='underline';
-          if (mask&32) run.style.color='#962b2b';
+          if ((mask&32) && !profile) run.style.color='#962b2b';
           if (mask&8) run.style.backgroundColor='#fff2a8';
           target.append(run);written=end;
           if (to>offset+text.length) break;
@@ -6908,13 +7297,15 @@
       target.append(text.slice(written));
       return rangeIndex;
     }
-    function appendMailBody(target,text,format,forClipboard=false) {
-      let offset=0, rangeIndex=0;
+    function appendMailBody(target,text,format,forClipboard=false,mentions=[]) {
+      let offset=0, rangeIndex=0, next=0;
       for (const line of text.split('\n')) {
         const important=line.startsWith('Vigtigt · ');
         const part=important?el('strong',undefined,'tpHoImportant'):target.matches('.tpHoRich,.tpHoSaved')?el('span'):document.createDocumentFragment();
         if (important) part.style.color='#962b2b';
-        rangeIndex=appendFormattedText(part,line,format,offset,rangeIndex,important);
+        const start=next;
+        while (next<mentions.length && mentions[next][0]<offset+line.length) next++;
+        rangeIndex=appendFormattedText(part,line,format,offset,rangeIndex,important,mentions.slice(start,next));
         if (forClipboard) {
           const paragraph=el('p');
           paragraph.append(line?part:el('br'));
@@ -6973,7 +7364,7 @@
       if (!frozen && Array.isArray(draft.lines)) {
         for (const line of draft.lines) {
           const paragraph=el('p',undefined,line.important?'tpHoImportant':'');
-          appendFormattedText(paragraph,line.text,line.format,0,0,line.important);
+          appendFormattedText(paragraph,line.text,line.format,0,0,line.important,line.mentions);
           block.append(paragraph);
         }
       } else {
@@ -6984,7 +7375,7 @@
         const suffix=forOutlook && legacySignature(draft);
         if (suffix) text=text.slice(0,-suffix.length);
         if (draft.savedAt) copyable.classList.add('tpHoSaved');
-        appendMailBody(copyable,text,draft.format);
+        appendMailBody(copyable,text,draft.format,false,draft.mentions);
         if (draft.savedAt) styleMail(copyable);
         body.append(copyable,document.createTextNode(draft.body.slice(text.length)));
         block.append(body);
@@ -7010,7 +7401,7 @@
       signature.append(el('p',hint));
       content.append(signature);
     }
-    function manualFields(send,blocked) {
+    function manualFields(send,blocked,direct) {
       const missing=['created','booked'].filter(key=>mail?.sourceCounts?.[key]===null);
       if (!missing.length || !manual) return;
       const form=el('form'), row=el('div',undefined,'tpHoRow'), fields={}, scope=manual;
@@ -7024,7 +7415,7 @@
         input.addEventListener('input',()=>{
           if (manual!==scope) return;
           scope.draft[key]=input.value;
-          send.disabled=blocked || !canSend() || dirty();
+          direct.disabled=send.disabled=blocked || !canSend() || dirty();
         });
         fields[key]=input;label.append(input);row.append(label);
       }
@@ -7042,9 +7433,9 @@
           values[key]=Number(value);
         }
         scope.applyCounts=true;scope.values=values;scope.draft=Object.fromEntries(Object.entries(values).map(([k,v])=>[k,String(v)]));
-        send.disabled=true;use.disabled=true;await refresh(true);
+        direct.disabled=send.disabled=true;use.disabled=true;await refresh(true);
       });
-      if (dirty()) send.disabled=true;
+      if (dirty()) direct.disabled=send.disabled=true;
       content.append(form);
     }
     function appendDeleteNote(node, note, record) {
@@ -7201,7 +7592,7 @@
         if (note.important) {node.classList.add('tpHoUrgent');meta.append(el('strong','! Vigtigt','tpHoImportant'));}
         meta.append(line);node.append(meta);
         const paragraph=el('p');
-        appendFormattedText(paragraph,note.text,note.format);
+        appendFormattedText(paragraph,note.text,note.format,0,0,false,note.mentions);
         node.append(paragraph);
         if (editable && !previewOpen) appendDeleteNote(node,note,record);
         if (!note.replyTo) {
@@ -7425,6 +7816,7 @@
         const changed = !day || next.revision !== day.revision || next.state !== day.state || nextOwner!==ownerId ||
           nextCarryUser?.id!==carryUser?.id || nextCarryUser?.carryReader!==carryUser?.carryReader ||
           nextMail?.body !== mail?.body || nextMail?.complete !== mail?.complete ||
+          JSON.stringify(nextMail?.mentions)!==JSON.stringify(mail?.mentions) ||
           JSON.stringify(nextMail?.format)!==JSON.stringify(mail?.format) ||
           nextMail?.subject !== mail?.subject || nextMail?.authorId !== mail?.authorId || nextMail?.signatureName !== mail?.signatureName ||
           nextMail?.sourceCounts?.created !== mail?.sourceCounts?.created || nextMail?.sourceCounts?.booked !== mail?.sourceCounts?.booked;
@@ -7507,7 +7899,7 @@
         parent.querySelector('.tpHoFollow').hidden=true;
         parent.append(form);
       } else content.replaceChildren(form);
-      const formatting=initHandoverFormatting(text);
+      const formatting=initHandoverFormatting(text,false,searchWorkers);
       editor={form,formatting,save,replyTo,id:crypto.randomUUID()};
       controls(false);status.textContent='';position();formatting.focus();
       if (parent) form.scrollIntoView({block:'nearest'});
@@ -7537,6 +7929,61 @@
         }
       });
     }
+    // A request belongs to a single explicit click, never to the work date.
+    let lastDispatch=null;
+    function dispatchInfo(row,author,date) {
+      if (!sender || lastDispatch?.authorId!==author || lastDispatch.date!==date) return;
+      const area=el('div',undefined,'tpHoRow tpHoDispatch');
+      area.setAttribute('aria-live','polite');
+      const labels={
+        NotQueued:'Mailen blev gemt, men kom ikke i kø. Kontrollér konto og opsætning.',
+        Queued:'Mailen er i kø. Vent med at ændre den, til Outlook har svaret.',
+        Processing:'Afsendelsen behandles. Vent med at ændre mailen.',
+        Accepted:'Outlook har accepteret mailen. Modtagelsen er ikke bekræftet.',
+        Rejected:'Afsendelsen blev afvist. Kontrollér den gemte mail.',
+        Unknown:'Uafklaret afsendelse. Tjek Sendt post, før du sender igen.'
+      };
+      function paint(receipt) {
+        const other=receipt.mailId!==day?.savedMail?.id || drafts.has(date);
+        area.hidden=other && ['Accepted','Rejected','NotQueued'].includes(receipt.state);
+        if (area.hidden) {area.replaceChildren();return;}
+        area.replaceChildren(el('small',(other?'Tidligere mail · ':'')+(labels[receipt.state] || labels.Unknown)));
+        if (receipt.id && !['Accepted','Rejected'].includes(receipt.state)) {
+          const check=action('Tjek status',async()=>{
+            if (saving || check.disabled) return;
+            check.disabled=true;
+            const result=await sender.check(receipt).catch(()=>({...receipt,state:'Unknown'}));
+            if (receipt!==lastDispatch || !area.isConnected || saving || mail?.authorId!==author) return;
+            lastDispatch=result;paint(result);position();
+          });
+          area.append(check);
+        }
+      }
+      paint(lastDispatch);row.before(area);
+      return ()=>paint(lastDispatch);
+    }
+    function offerDispatch(direct,save,row,author,date) {
+      if (!sender || !author || view!=='day' || date!==today() || !mail.signatureName) return;
+      const refreshStatus=dispatchInfo(row,author,date);
+      sender.enabled(author).then(ok=>{
+        if (!ok || !row.isConnected || saving || !previewOpen || view!=='day' ||
+            selectedDate!==date || date!==today() || mail?.authorId!==author) return;
+        const signature=content.querySelector('.tpHoSignature');
+        if (!signature) return;
+        const senderName=el('div');
+        senderName.append(el('p','Venlig hilsen'),el('strong',mail.signatureName));
+        const sendRow=el('div',undefined,'tpHoRow tpHoDirect');
+        const recipient=el('div');
+        recipient.append(el('strong','Til vikar@ajourcare.dk'),el('p','Uden din normale Outlook-signatur'));
+        direct.disabled=save.disabled;
+        sendRow.append(recipient,direct);
+        // Keep the existing footer and all its hit targets in place when the
+        // account check resolves. Never put Send in an occupied button slot.
+        signature.replaceChildren(senderName,sendRow);
+        position();
+      }).catch(()=>{ /* Copy and save remain available without a personal flow. */ });
+      return refreshStatus;
+    }
     function renderComposer() {
       const date=selectedDate, saved=day.savedMail, author=mail.authorId;
       const verified=Number.isSafeInteger(author) && author>0;
@@ -7547,7 +7994,7 @@
         text.maxLength=48000;label.append(text);holder.append(label);
         const tools=initHandoverFormatting(text,true);
         const base=saved || mail;
-        appendMailBody(tools.rich,base.body,base.format);styleMail(tools.rich,mail.blocks);
+        appendMailBody(tools.rich,base.body,base.format,false,base.mentions);styleMail(tools.rich,mail.blocks);
         draft={tools,author,baseId:saved?.id,ids:new Set(saved?.noteIds || day.notes.map(n=>n.id)),
           counts:mail.lines?.find(l=>/^(Der er oprettet |Oprettede )/.test(l.text))?.text};
       }
@@ -7560,8 +8007,11 @@
       const stats=mail.lines?.find(l=>/^(Der er oprettet |Oprettede )/.test(l.text))?.text;
       const blocked=changed || !!added.length || removed || !verified;
       const row=el('div',undefined,'tpHoRow'), notice=el('div',undefined,'tpHoRow');
+      let updateReceipt;
       const dirty=()=>{
+        const first=!drafts.has(date);
         if (verified) drafts.set(date,draft);
+        if (first) updateReceipt?.();
         status.textContent='Ugemte rettelser i denne fane.';
       };
       rich.oninput=dirty;
@@ -7569,7 +8019,7 @@
       save.className='tpHoPrimary';
       const copy=action('Kopiér mailtekst',()=>{
         const value=draft.tools.value();
-        if (value?.text) copyMail(value.text,rich,value.format);
+        if (value?.text) copyMail(value.text,rich,value.format,value.mentions);
       });
       save.disabled=blocked || !mail.complete || !mail.body?.trim() || !mail.subject?.trim();
       copy.disabled=!!added.length && !changed;
@@ -7595,7 +8045,7 @@
               frag.append('Opfølgning på '+(root?.author || 'hændelse')+' · '+(root?.text||'').slice(0,90),'\n');
             }
             for (const line of block.lines) {
-              const span=el('span');appendMailBody(span,line.text,line.format);
+              const span=el('span');appendMailBody(span,line.text,line.format,false,line.mentions);
               span.className=line===block.lines[0]?'tpHoBy':'tpHoLine';
               if (reply) span.classList.add('tpHoReply');
               if (block.carried) span.classList.add('tpHoOld');
@@ -7624,22 +8074,35 @@
       }
       if (stats && !rich.textContent.includes(stats)) notice.append(el('small','Kontrollér vagttal. '+stats));
       if (notice.childNodes.length) content.append(notice);
-      manualFields(save,blocked);
+      const direct=action('Gem og send',event=>{
+        if (event.isTrusted && !direct.disabled && !save.disabled && direct.isConnected &&
+            view==='day' && date===today() && date===selectedDate) saveDraft(draft,true);
+      });
+      direct.className='tpHoPrimary';
+      direct.title='Gem og send fra din arbejdsmail til vikar@ajourcare.dk';
+      manualFields(save,blocked,direct);
       const subject=el('div',undefined,'tpHoSubject');subject.append(el('small','Emne'),saved?.subject || mail.subject);
       notice.classList.add('tpHoNotice');content.append(subject,bar,hint,rich,row);
+      updateReceipt=offerDispatch(direct,save,row,author,date);
     }
-    async function saveDraft(draft) {
+    async function saveDraft(draft,dispatch=false) {
       if (saving || !previewOpen || !mail?.complete || !draft.tools.rich.isConnected || draft.author!==mail.authorId) return;
       const value=draft.tools.value();
       if (!value?.text) {status.textContent='Skriv en mailtekst før du gemmer.';return;}
       const date=selectedDate;
+      if (dispatch && (!sender || view!=='day' || date!==today() || day.state!=='open')) return;
+      if (dispatch && (value.format?.length>1000 || value.mentions?.length>1000)) {
+        status.textContent='For mange formateringer til direkte afsendelse. Kopiér mailteksten eller forenkl formateringen.';return;
+      }
       const attempt={id:crypto.randomUUID(),revision:day.revision,authorId:draft.author,
         subject:day.savedMail?.subject || mail.subject,body:value.text};
       if (value.format) attempt.format=value.format;
+      if (value.mentions) attempt.mentions=value.mentions;
       const confirmed=record=>{
         const m=record?.savedMail;
         return record?.date===date && m?.id===attempt.id && m.authorId===attempt.authorId &&
-          m.body===attempt.body && m.subject===attempt.subject && JSON.stringify(m.format||[])===JSON.stringify(attempt.format||[]);
+          m.body===attempt.body && m.subject===attempt.subject &&
+          JSON.stringify(m.mentions||[])===JSON.stringify(attempt.mentions||[]) && JSON.stringify(m.format||[])===JSON.stringify(attempt.format||[]);
       };
       controls(true);++generation;loading=false;draft.tools.setDisabled(true);
       for (const node of content.querySelectorAll('button,input')) node.disabled=true;
@@ -7647,9 +8110,15 @@
       let error, accepted;
       try {accepted=await store.saveMail(date,attempt);}
       catch(e) {error=e;}
+      if (dispatch && confirmed(accepted) && accepted.state==='open') {
+        status.textContent='Gemt i arkivet. Opretter afsendelse …';
+        try { lastDispatch=await sender.enqueue(date,accepted.savedMail,accepted.revision); }
+        catch { lastDispatch={date,authorId:draft.author,state:'Unknown'}; }
+      }
       controls(false);draft.tools.setDisabled(false);
       if (confirmed(accepted)) {
-        drafts.delete(date);day=accepted;if(manual)manual.revision=accepted.revision;renderDay();status.textContent='Gemt i arkivet. Mailen er ikke sendt.';
+        drafts.delete(date);day=accepted;if(manual)manual.revision=accepted.revision;
+        renderDay();status.textContent=dispatch && accepted.state==='open'?'':'Gemt i arkivet. Mailen er ikke sendt.';
         return;
       }
       const read=refresh(true),token=generation;
@@ -7680,9 +8149,12 @@
     function link(label,url) {
       const a=el('a',label);a.href=url;a.target='_blank';a.rel='noopener noreferrer';return a;
     }
-    async function copyMail(body, container, format) {
+    async function copyMail(body, container, format, mentions) {
       const rich=el('div');
-      appendMailBody(rich,body,format,true);
+      appendMailBody(rich,body,format,true,mentions);
+      for (const link of rich.querySelectorAll('a')) {
+        link.removeAttribute('contenteditable');delete link.dataset.workerId;delete link.dataset.workerName;
+      }
       try {
         const data = new ClipboardItem({'text/plain':new Blob([body],{type:'text/plain'}),
           'text/html':new Blob([rich.outerHTML],{type:'text/html'})});
@@ -7707,7 +8179,7 @@
       if (!ownerId || ownerId!==delivery.requestedById) return;
       const body=content.querySelector('.tpHoMail .tpHoCopy');
       const actions=el('div',undefined,'tpHoRow');
-      actions.append(action('Kopiér mailtekst',()=>copyMail(body.textContent,body,delivery.format)));
+      actions.append(action('Kopiér mailtekst',()=>copyMail(body.textContent,body,delivery.format,delivery.mentions)));
       actions.append(link('Åbn Kladder i Outlook','https://outlook.office.com/mail/drafts/'));
       content.append(el('p','En ny Outlook-kladde har vikar@ajourcare.dk som modtager. Kontrollér modtageren og afsenderen. Indsæt mailteksten over din egen signatur. Hvis signaturen mangler, vælg din signatur i Outlook, før du sender.'),actions);
       content.append(link('Kontrollér Sendt post i Outlook','https://outlook.office.com/mail/sentitems/'));
@@ -8451,7 +8923,10 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
       '</div>';
 
     document.body.appendChild(panel);
-    initHandoverPanel(panel.querySelector('#tpHandoverBtn'), createHandoverDependencies());
+    const handover=createHandoverDependencies();
+    initHandoverPanel(panel.querySelector('#tpHandoverBtn'), {
+      ...handover,searchWorkers:searchHandoverWorkers,sender:createHandoverSender(handover.store)
+    });
     initIPnordicSetupGuide(panel);
     const gearButton = panel.querySelector('#tpGearBtn');
     let menu = null;
