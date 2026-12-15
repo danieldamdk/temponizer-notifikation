@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Temponizer -> Pushover + Toast + Mail + SMS + Quick "Intet Svar" (AjourCare)
 // @namespace    ajourcare.dk
-// @version      7.14.43
+// @version      7.14.44
 // @description  Notifikation ved nye indgaaende vikarbeskeder, interesse og IPnordic-opkald, Pushover/Toast, Mail-status, SMS, hurtig telefonregistrering, vikaroverblik og autorisationskontrol.
 // @match        https://ajourcare.temponizer.dk/*
 // @grant        GM_xmlhttpRequest
@@ -25,7 +25,7 @@
 
 (() => {
   'use strict';
-  const TP_VERSION = '7.14.43';
+  const TP_VERSION = '7.14.44';
   const IS_TEST = globalThis.__TP_TEST_MODE__ === true;
 
   const PUSHOVER_CONFIG_KEY = 'tpPushoverAppConfigV1';
@@ -741,6 +741,7 @@
   /** @typedef {{label: string, blocked: boolean}} RuntimeFailure */
   /** @typedef {{record: function(string): void, changed: function(): void}} RuntimeHooks */
   const runtimeFeatures = Object.freeze({
+    weeklyReport:'Ugerapport',
     diagnostics:'Diagnose', receiver:'Opkaldsmodtagelse', migration:'Personlige indstillinger',
     broadcast:'Notifikationsvisning', outgoing:'Udgaaende opkald', panel:'Notifikationspanel',
     links:'Profilgenveje', authorization:'Autorisation', annualAuthorization:'Autorisation, aarskontrol', cpr:'CPR-kontrol', hover:'Vikaroverblik',
@@ -7291,6 +7292,499 @@
     button.addEventListener('keydown',e=>{if(e.key==='Escape' && !popup.hidden)hide();});
   }
 
+// All HTML comes from read-only source adapters. Never execute scripts or click
+// links from parsed documents. A login page or unknown shape is a failed read.
+function requirePilotSource(ok) {
+  if (!ok) throw new Error('Unconfirmed Temponizer source');
+}
+
+async function readPilotBookingDocument(date, request=fetch) {
+  requirePilotSource(typeof date==='string' && /^\d{4}-\d{2}-\d{2}$/.test(date));
+  const stamp=new Date(date+'T00:00:00Z');
+  requirePilotSource(Number.isFinite(stamp.getTime()) && stamp.toISOString().slice(0,10)===date);
+  const url='https://ajourcare.temponizer.dk/index.php?page=vis_vagter_booket_idag&dato='+date;
+  const response=await request(url,{mode:'same-origin',credentials:'same-origin',redirect:'error',
+    cache:'no-store',signal:AbortSignal.timeout(30000)});
+  requirePilotSource(response.ok && !response.redirected && response.url===url &&
+    /^text\/html(?:\s*;|$)/i.test(response.headers.get('Content-Type')||''));
+  const document=new DOMParser().parseFromString(await response.text(),'text/html');
+  return {date,document};
+}
+
+function parsePilotBookings(doc) {
+  const panels=doc.querySelectorAll('#themaincontent');
+  requirePilotSource(panels.length===1 && !doc.querySelector('#password'));
+  const tables=panels[0].querySelectorAll('table.vagtlist');
+  requirePilotSource(tables.length===1);
+  for (const control of panels[0].querySelectorAll('a,button,input,select,[role="button"],[rel="next"]'))
+    requirePilotSource(control.closest('tr[id^="vagtrow_booket_"]'));
+  const [header,...rows]=tables[0].rows;
+  requirePilotSource(header);
+  const labels=Array.from(header.cells,c=>c.textContent.trim());
+  if (labels.join('|')==='Dato|Tidsrum|Timer|Uddannelse|Vikar|Kunde' && rows.length===1 &&
+      rows[0].cells.length===1 && rows[0].cells[0].textContent.trim()==='Ingen vagter fundet') return [];
+  const col=labels.indexOf('Vagt ID');
+  requirePilotSource(col>=0 && labels.lastIndexOf('Vagt ID')===col && labels.includes('Vikar') && labels.includes('Kunde'));
+  const ids=new Set();
+  for (const row of rows) {
+    if (row.cells.length===1 && row.cells[0].classList.contains('rapport_grupper_header')
+        && (row.hidden || row.style.display==='none')) continue;
+    const id=row.cells[col]?.textContent.trim();
+    requirePilotSource(row.cells.length===labels.length && /^[1-9]\d*$/.test(id) &&
+      row.id==='vagtrow_booket_'+id && !ids.has(id));
+    ids.add(id);
+  }
+  requirePilotSource(ids.size>0);
+  return [...ids];
+}
+
+// The transport distinguishes a proven end from a page that is still loading.
+// It supplies allowlisted navigation and detail readers from the native list.
+async function readPilotRange({tab,from,through,firstPage,readComment,checkLease,excludedColors}) {
+  requirePilotSource(['afholdtgodkendt','afholdtikkegodkendt','anulbesat'].includes(tab));
+  const categories=new Map([['179,39,39','syg'],['199,37,37','syg'],['23,54,230','sprang fra'],
+    ['240,12,210','barn syg'],['233,240,26','udeblev']]);
+  const ids=new Set(),rows=[];
+  let previous=null,next=firstPage;
+  const completed=()=>({tab,from,through,complete:true,rows});
+  while (next) {
+    requirePilotSource(await checkLease());
+    const page=await next();
+    requirePilotSource(page?.panel?.id==='tabcontent_'+tab && page.panel.ownerDocument.querySelector('#password')===null);
+    const items=page.panel.querySelectorAll('tr[id^="vagtrow_"]');
+    requirePilotSource(items.length || (page.verifiedEmpty===true && page.end===true && !ids.size));
+    for (const tr of items) {
+      const cell=n=>tr.cells[n]?.textContent.trim();
+      const id=cell(4), match=/(?:^|\s)(\d{2})\.(\d{2})\.(\d{4})$/.exec(cell(5)||'');
+      requirePilotSource(typeof id==='string' && /^[1-9]\d*$/.test(id) && tr.id.endsWith('_'+id) && match);
+      const date=match[3]+'-'+match[2]+'-'+match[1];
+      requirePilotSource(new Date(date+'T00:00:00Z').toISOString().slice(0,10)===date && (!previous||date<=previous));
+      requirePilotSource(!ids.has(id));
+      ids.add(id);
+      previous=date;
+      if(date<from || date>through) continue;
+      if(tab!=='anulbesat'){rows.push({id,date});continue;}
+      if (excludedColors && !tr.cells[3].children.length && !cell(3)) continue;
+      const rgb=tr.cells[3].querySelector('span[style*="background-color"]')?.style.backgroundColor;
+      const color=/^rgb\((\d+),\s*(\d+),\s*(\d+)\)$/.exec(rgb||'')?.slice(1).join(',');
+      if(color && excludedColors?.has(color)) continue;
+      const kategori=categories.get(color);
+      requirePilotSource(kategori && cell(6) && cell(10) && cell(12) && await checkLease());
+      const detail=await readComment(id,tr);
+      requirePilotSource(detail?.id===id && typeof detail.grund==='string' && detail.grund.trim() &&
+        typeof detail.kommentar==='string');
+      rows.push({id,date,tid:cell(6),vikar:cell(10),kunde:cell(12),kategori,grund:detail.grund,aarsag:detail.aarsag,
+        kommentar:detail.kommentar.trim().toLowerCase()==='ingen annulleringskommentar'?'':detail.kommentar});
+    }
+    if(previous<from || (page.end===true && !page.next)) return completed();
+    requirePilotSource(page.end===false && typeof page.next==='function' && items.length);
+    next=page.next;
+  }
+  throw new Error('Unconfirmed page boundary');
+}
+
+// Scope the cache to one reserved week/revision. The transport must attest
+// that it reached the end of each sorted date range (including all pages).
+function createPilotWeekReader({monday,readRange,readBookingDocument}) {
+  const {days}=weeklyReportPeriod(monday);
+  let ranges;
+  async function loadRanges(checkLease) {
+    const byDate=new Map(days.map(date=>[date,{date,heldApproved:[],heldPending:[],lost:[]}]));
+    // A normal approval between scans can now only duplicate a shift. The union removes it.
+    for (const [tab,key] of [['afholdtikkegodkendt','heldPending'],['afholdtgodkendt','heldApproved'],['anulbesat','lost']]) {
+      requirePilotSource(await checkLease());
+      const result=await readRange(tab,days[0],days[6],checkLease);
+      requirePilotSource(result?.complete===true && result.tab===tab && result.from===monday &&
+        result.through===days[6] && Array.isArray(result.rows));
+      for (const row of result.rows) {
+        requirePilotSource(byDate.has(row?.date));
+        byDate.get(row.date)[key].push(key==='lost'?row:row.id);
+      }
+    }
+    return byDate;
+  }
+  return async function readDay(date,checkLease) {
+    requirePilotSource(days.includes(date));
+    ranges ??= loadRanges(checkLease);
+    const day=(await ranges).get(date);
+    requirePilotSource(await checkLease());
+    const response=await readBookingDocument(date);
+    requirePilotSource(response.date===date);
+    return {...day,booked:parsePilotBookings(response.document),
+      coverage:{heldApproved:true,heldPending:true,lost:true,booked:true}};
+  };
+}
+  // Only the two read operations behind the shift list and its cancellation notes.
+  async function weeklyListDocument(parameters) {
+    const url = ORIGIN + '/index.php';
+    const options = {mode:'same-origin', redirect:'error'};
+    const html = parameters
+      ? await fetchText(url, {...options, method:'POST', body:new URLSearchParams(parameters)})
+      : await fetchText(url + '?page=vagtlist&tab=afholdtgodkendt', options);
+    const doc = parseHtml(html);
+    requirePilotSource(!doc.querySelector('#password, #login-form, input[type="password"]'));
+    return doc;
+  }
+
+  async function weeklyCancellationNote(id, row) {
+    const toggle = "ToggleVagtComments(" + id + ",'anul');return false;";
+    const matches = root => Array.from(root.querySelectorAll('a[onclick]'))
+      .filter(link=>link.getAttribute('onclick').replace(/\s+/g,'')===toggle.replace(/\s+/g,''));
+    requirePilotSource(matches(row).length===1);
+    const doc = await weeklyListDocument({page:'show_vagt_notes', ajax:'true', vagt_id:id, vagttype:'anul'});
+    requirePilotSource(matches(doc).length===1);
+    function field(label) {
+      const headings = [...doc.querySelectorAll('h1')].filter(h=>h.textContent.trim()===label);
+      const paragraph = headings[0]?.nextElementSibling;
+      requirePilotSource(headings.length===1 && paragraph?.tagName==='P' && !paragraph.hidden &&
+        paragraph.style.display!=='none' && !paragraph.querySelector('script,style,form'));
+      for (const br of paragraph.querySelectorAll('br')) br.replaceWith('\n');
+      return paragraph.textContent.replace(/[ \t]+/g,' ').replace(/\s*\n\s*/g,'\n').trim();
+    }
+    const aarsag = field('Årsag til annullering');
+    return {id, grund:field('Grund til annullering'), kommentar:field('Kommentar til annullering'),
+      aarsag:/^ingen annulleringsårsag$/i.test(aarsag) ? '' : aarsag};
+  }
+
+  function weeklyListPage(doc, tab, offset, total) {
+    const tables = doc.querySelectorAll('table.vagtlist');
+    requirePilotSource(tables.length===1);
+    const [header,...rows] = tables[0].rows;
+    const labels = Array.from(header?.cells || [], cell=>cell.textContent.trim());
+    requirePilotSource(labels.length===14 && labels[4]==='Vagt ID' && labels[5]==='Dato' &&
+      labels[6]==='Tidsrum' && labels[10]==='Vikar' && labels[12]==='Kunde');
+    requirePilotSource(rows.length===Math.min(100,total-offset) && rows.every(row=>
+      row.cells.length===14 && row.id==='vagtrow_booket_'+row.cells[4].textContent.trim()));
+    const pages = Array.from(doc.querySelectorAll('a[onclick^="switchpage"]'));
+    const active = pages.filter(a=>/^\d+$/.test(a.textContent.trim()) && a.style.fontWeight==='bold');
+    const next = pages.filter(a=>a.textContent.trim()==='Næste side');
+    const action = n=>"switchpage('"+tab+"',"+n+"); return false;";
+    const end = offset+rows.length===total;
+    requirePilotSource(active.length===1 && active[0].getAttribute('onclick')===action(offset) &&
+      (end ? !next.length : next.length===1 && next[0].getAttribute('onclick')===action(offset+100)));
+    const panel = doc.createElement('div');
+    panel.id = 'tabcontent_'+tab;
+    panel.append(tables[0]);
+    return {panel,end};
+  }
+
+  function weeklyRangeSource() {
+    // Non-reporting categories observed in the cancellation list. Unknown colours
+    // require review before a week can be used. Uncoloured cells have no category.
+    const excludedColors = new Set(['174,235,146','13,2,2','45,181,86','205,60,207','34,181,68']);
+    let overview;
+    return async function readRange(tab, from, through, checkLease) {
+      overview ??= await weeklyListDocument();
+      const matching = overview.querySelectorAll('#'+tab+'_link');
+      requirePilotSource(matching.length===1);
+      const total = parseLabelCount(matching[0].textContent);
+      requirePilotSource(Number.isSafeInteger(total) && total>=0);
+      if (total===0) return {tab,from,through,complete:true,rows:[]};
+      async function load(offset) {
+        requirePilotSource(offset<3000);
+        const doc = await weeklyListDocument({page:'vagtlist_get',ajax:'true',switchpage:'true',
+          type:tab,offset:String(offset),field:'dato',sort:'desc',query:''});
+        const page = weeklyListPage(doc,tab,offset,total);
+        if (!page.end) page.next = ()=>load(offset+100);
+        return page;
+      }
+      return readPilotRange({tab,from,through,firstPage:()=>load(0),readComment:weeklyCancellationNote,
+        checkLease,excludedColors});
+    };
+  }
+
+// Pilot entry point with injected source and conditional list transport.
+// No credentials, persistent browser storage or delivery actions.
+function weeklyReportPeriod(monday) {
+  const start = new Date(monday + 'T00:00:00Z');
+  if (!Number.isFinite(+start) || start.toISOString().slice(0,10) !== monday || start.getUTCDay() !== 1)
+    throw new Error('Invalid report Monday');
+  // These are civil dates, represented in UTC strictly for calendar arithmetic.
+  const days = Array.from({length:7}, (_,i) => new Date(+start+i*86400000).toISOString().slice(0,10));
+  const year = Number(days[3].slice(0,4));
+  const week = 1 + Math.floor((Date.parse(days[3]) - Date.UTC(year,0,1)) / (7*86400000));
+  return {days,year,week};
+}
+
+function weeklyReportDocument(monday, readings) {
+  const {days,year,week} = weeklyReportPeriod(monday);
+  const heldDates=new Map(), lostIds=new Set();
+  function requireData(condition) {
+    if (!condition) throw new Error('Incomplete report source');
+  }
+  function ids(list) {
+    requireData(Array.isArray(list) && Array.from(list).every(id=>typeof id==='string' && /^[1-9]\d*$/.test(id)));
+    requireData(new Set(list).size===list.length);
+    return list;
+  }
+  requireData(readings.length===7);
+  const dage=days.map((dato,i)=>{
+    const day=readings[i];
+    requireData(day?.date===dato);
+    requireData(['heldApproved','heldPending','booked','lost'].every(key=>day.coverage?.[key]===true));
+    const held=new Set([...ids(day.heldApproved),...ids(day.heldPending)]);
+    for (const id of held) {
+      requireData(!heldDates.has(id));
+      heldDates.set(id,dato);
+    }
+    const bookede=ids(day.booked).length;
+    requireData(Array.isArray(day.lost));
+    const mistede=Array.from(day.lost,row=>{
+      const {id,date,vikar,kunde,tid,kategori,grund,kommentar}=row;
+      ids([id]);
+      requireData(!lostIds.has(id) && date===dato && ['syg','sprang fra','barn syg','udeblev'].includes(kategori));
+      requireData([vikar,kunde,tid,grund].every(v=>typeof v==='string' && v.trim()) && typeof kommentar==='string');
+      lostIds.add(id);
+      const result={id,date,vikar,kunde,tid,kategori,grund,kommentar};
+      if (typeof row.aarsag==='string' && row.aarsag) result.aarsag=row.aarsag;
+      return result;
+    }).sort((a,b)=>a.tid.localeCompare(b.tid)||a.id.localeCompare(b.id));
+    return {dato,afholdte:held.size,bookede,mistede};
+  });
+  requireData([...lostIds].every(id=>!heldDates.has(id)));
+  return {kilde:'Temponizer',bookede_kilde:'Temponizer – datolisten bag Aktivitet idag → Booket',
+    komplet:true,iso_aar:year,iso_uge:week,mandag:monday,soendag:days[6],afholdte:heldDates.size,dage};
+}
+
+async function runWeeklyReportJob({read,compareAndSet,readDay}, eligible=()=>true) {
+  if (!eligible()) return 'idle';
+  const job=await read();
+  if (!job) return 'idle';
+  const {days}=weeklyReportPeriod(job.monday);
+  if (!Number.isFinite(job.serverTime) || !Number.isSafeInteger(job.revision) || job.revision<1)
+    throw new Error('Invalid report job');
+  const today=new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Copenhagen'}).format(job.serverTime);
+  if (days[6]>=today) return 'idle';
+  if (job.completedRevision===job.revision) return 'current';
+  if (job.lease && job.lease.until>job.serverTime) return 'busy';
+  const token=crypto.randomUUID();
+  function concreteTag(tag) {
+    if (typeof tag!=='string' || !/^(?:W\/)?"[^"\r\n]+"$/.test(tag)) throw new Error('Missing list revision');
+    return tag;
+  }
+  const leaseMs=10*60*1000;
+  const lease={token,until:job.serverTime+leaseMs};
+  if (!eligible()) return 'idle';
+  try {
+    if (!await compareAndSet(concreteTag(job.etag),{lease})) return 'busy';
+  } catch (error) {
+    if (!await owned()) throw error;
+  }
+  async function owned() {
+    if (!eligible()) return null;
+    const live=await read();
+    return eligible() && live?.monday===job.monday && live.revision===job.revision && live.lease?.token===token &&
+      Number.isFinite(live.serverTime) && live.serverTime<live.lease.until ? live : null;
+  }
+  async function checkLease() {
+    const live=await owned();
+    if (!live) return false;
+    if (live.lease.until-live.serverTime>leaseMs/2) return true;
+    return compareAndSet(concreteTag(live.etag),{lease:{token,until:live.serverTime+leaseMs}});
+  }
+  const readings=[];
+  for (const day of days) {
+    if (!await checkLease()) return 'superseded';
+    readings.push(await readDay(day,checkLease));
+  }
+  const payload=weeklyReportDocument(job.monday,readings);
+  const live=await owned();
+  if (!live) return 'superseded';
+  try {
+    if (!await compareAndSet(concreteTag(live.etag),{lease:null,completedRevision:job.revision,publication:token,payload}))
+      return 'superseded';
+  } catch (error) {
+    // A disconnected writer can receive no response to a successful commit.
+    const saved=await read();
+    if (saved?.monday!==job.monday || saved.publication!==token || saved.completedRevision!==job.revision) throw error;
+  }
+  return 'published';
+}
+
+// Start on page load. A previous run settles before its successor is scheduled.
+function startWeeklyReportPilot({createDependencies, eligible, intervalMs=300000, onState=()=>{}}) {
+  let stopped=false, timer;
+  const active=()=>!stopped && eligible();
+  async function tick() {
+    try {
+      const dependencies = active() && await createDependencies();
+      if (dependencies) onState(await runWeeklyReportJob(dependencies,active));
+    } catch { onState('unavailable'); }
+    if (!stopped) timer=setTimeout(tick,intervalMs);
+  }
+  void tick();
+  return () => { stopped=true; clearTimeout(timer); };
+}
+// Bind to the reviewed list, including if its display name changes.
+function weeklyListUrl(site) {
+  return site + "/_api/web/lists(guid'1f400069-fceb-4368-880f-90a228421990')";
+}
+
+function lastReportMonday(serverTime) {
+  if (!Number.isFinite(serverTime)) throw new Error('Missing SharePoint time');
+  const date = new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Copenhagen'}).format(serverTime);
+  const monday = new Date(date+'T00:00:00Z');
+  monday.setUTCDate(monday.getUTCDate() - (monday.getUTCDay()+6)%7 - 7);
+  return monday.toISOString().slice(0,10);
+}
+
+async function findWeeklyReportJob({site, request, digest}) {
+  const list = weeklyListUrl(site);
+  const accept = 'application/json;odata=verbose';
+  const headers = {Accept:accept,'Cache-Control':'no-cache'};
+  const metadata = await request({url:list+'?$select=ListItemEntityTypeFullName,HasUniqueRoleAssignments',headers});
+  const stamp = /^date:[ \t]*([^\r\n]+)/im.exec(metadata.responseHeaders||'');
+  const monday = lastReportMonday(Date.parse(stamp?.[1]));
+  const properties = JSON.parse(metadata.responseText).d;
+  if (properties?.HasUniqueRoleAssignments!==false) throw new Error('Review changed list permissions');
+  const type = properties.ListItemEntityTypeFullName;
+  if (typeof type!=='string' || !/^SP\.Data\.[A-Za-z0-9_]+$/.test(type)) throw new Error('Invalid list type');
+  const key = await request({url:list+"/fields/getbyinternalnameortitle('Title')?$select=EnforceUniqueValues,Indexed",headers});
+  const field = JSON.parse(key.responseText).d;
+  if (field?.EnforceUniqueValues!==true || field.Indexed!==true) throw new Error('Missing unique week key');
+  async function lookup() {
+    const filter = encodeURIComponent("Title eq '"+monday+"'");
+    const response = await request({url:list+'/items?$select=Id,Title&$top=2&$filter='+filter,headers});
+    const data = JSON.parse(response.responseText).d;
+    if (!Array.isArray(data?.results) || data.__next || data.results.length>1) throw new Error('Incomplete week lookup');
+    if (!data.results.length) return null;
+    const row = data.results[0];
+    if (row?.Title!==monday || !Number.isSafeInteger(row.Id) || row.Id<1) throw new Error('Invalid week lookup');
+    return {monday,itemId:row.Id};
+  }
+  const existing = await lookup();
+  if (existing) return existing;
+  const token = await digest();
+  // SharePoint applies the configured PilotEnabled default only on creation.
+  try {
+    await request({method:'POST',url:list+'/items',headers:{Accept:accept,'Content-Type':accept,'X-RequestDigest':token},
+      data:JSON.stringify({__metadata:{type},Title:monday,SourceRevision:1,CompletedRevision:0})});
+  } catch (error) {
+    if ([401,403].includes(error?.status)) throw error;
+    // Another client can win creation, or the successful response can be lost.
+  }
+  const confirmed = await lookup();
+  if (!confirmed) throw new Error('Week creation unconfirmed');
+  return confirmed;
+}
+
+// One private pilot row per week. Use the existing gmRequest
+// and getSharePointDigest in TP; the integration test supplies isolated HTTP.
+function weeklyReportList({site, itemId, monday, request, digest}) {
+  if (!Number.isSafeInteger(itemId) || itemId<1) throw new Error('Invalid pilot item');
+  const url=weeklyListUrl(site)+"/items("+itemId+")";
+  const accept='application/json;odata=verbose';
+  let entityType;
+  async function read() {
+    const fields='Title,PilotEnabled,SourceRevision,CompletedRevision,LeaseToken,LeaseUntil,Publication,HasUniqueRoleAssignments';
+    const response=await request({url:url+'?$select='+fields,headers:{Accept:accept,'Cache-Control':'no-cache'}});
+    const row=JSON.parse(response.responseText).d;
+    if (row?.Title!==monday || row.HasUniqueRoleAssignments!==false) throw new Error('Week key or access changed');
+    if (row?.PilotEnabled===false) return null;
+    if (row?.PilotEnabled!==true || !Number.isSafeInteger(row.SourceRevision) ||
+      !Number.isSafeInteger(row.CompletedRevision) || row.CompletedRevision<0 ||
+      row.CompletedRevision>row.SourceRevision) throw new Error('Invalid list configuration');
+    const serverTime=Date.parse(/^date:\s*(.+)$/im.exec(response.responseHeaders||'')?.[1]);
+    entityType=row.__metadata?.type;
+    if (!Number.isFinite(serverTime) || !entityType) throw new Error('Missing list metadata');
+    const lease=row.LeaseToken ? {token:row.LeaseToken,until:Date.parse(row.LeaseUntil)} : null;
+    if (lease && !Number.isFinite(lease.until)) throw new Error('Invalid list lease');
+    return {monday:row.Title,revision:row.SourceRevision,completedRevision:row.CompletedRevision,
+      publication:row.Publication,lease,serverTime,etag:row.__metadata.etag};
+  }
+  async function compareAndSet(etag,patch) {
+    if (!entityType || !/^(?:W\/)?"[^"\r\n]+"$/.test(etag)) throw new Error('Missing list revision');
+    const body={__metadata:{type:entityType},LeaseToken:patch.lease?.token||null,
+      LeaseUntil:patch.lease ? new Date(patch.lease.until).toISOString() : null};
+    if (patch.payload) {
+      body.WeekJson=JSON.stringify(patch.payload);
+      if (body.WeekJson.length>60000) throw new Error('Report exceeds pilot field limit');
+      body.Publication=patch.publication;
+      body.CompletedRevision=patch.completedRevision;
+    }
+    try {
+      const response=await request({method:'POST',url,headers:{Accept:accept,'Content-Type':accept,
+        'X-RequestDigest':await digest(),'X-HTTP-Method':'MERGE','IF-MATCH':etag},data:JSON.stringify(body)});
+      if (response.status!==204) throw new Error('Unconfirmed list update');
+      return true;
+    } catch (error) {
+      if (error?.status===412) return false;
+      throw error;
+    }
+  }
+  return {read,compareAndSet};
+}
+
+// Called once per polling attempt. A later source revision gets fresh range data.
+async function weeklyReportDependencies({site,request,digest,readRange,readBookingDocument=readPilotBookingDocument}) {
+  const job = await findWeeklyReportJob({site,request,digest});
+  const list = weeklyReportList({site,request,digest,...job});
+  const readDay = createPilotWeekReader({monday:job.monday,readRange,readBookingDocument});
+  return {...list,readDay};
+}
+  const weeklyStatusLabels = Object.freeze({
+    waiting:'Afventer kontrol', busy:'En anden browser henter vagter', idle:'Uge sat på pause',
+    superseded:'Afventer næste kontrol', unavailable:'Kontrol afventer nyt forsøg',
+    published:'Ugens vagter er gemt', current:'Ugens vagter er gemt'
+  });
+  let weeklyStatus = 'waiting';
+
+  function showWeeklyStatus(state) {
+    weeklyStatus = state;
+    const label = document.getElementById('tpWeeklyStatus');
+    if (label) {
+      label.textContent = weeklyStatusLabels[state];
+      if (state!=='waiting') label.dataset.state = state;
+    }
+  }
+
+  async function checkWeeklyAccess(site, request) {
+    const web = site+'/_api/web';
+    const list = weeklyListUrl(site);
+    const read = async url => {
+      const response = await request({url,headers:{Accept:'application/json;odata=verbose','Cache-Control':'no-cache'}});
+      return JSON.parse(response.responseText).d;
+    };
+    const visitors = await read(web+"/sitegroups/getbyname('Bes%C3%B8gende%20p%C3%A5%20Vikarkonsulenter')/users?$select=Id&$top=1");
+    requirePilotSource(Array.isArray(visitors?.results) && visitors.results.length===0 && !visitors.__next);
+    const field = await read(list+"/fields/getbyinternalnameortitle('WeekJson')?$select=TypeAsString,RichText,AppendOnly");
+    requirePilotSource(field?.TypeAsString==='Note' && field.RichText===false && field.AppendOnly===false);
+    const permissions = await read(list+'?$select=HasUniqueRoleAssignments');
+    requirePilotSource(permissions?.HasUniqueRoleAssignments===false);
+  }
+
+  function initWeeklyReport() {
+    if (ORIGIN!=='https://ajourcare.temponizer.dk' || window.top!==window) return;
+    const site = TP_MAIL_PUSH.spSite;
+    const throttle = 'tpWeeklyPilotNextCheckV1';
+    const eligible = () => isLeader() && navigator.onLine && !document.querySelector('#login-form,#password') &&
+      !!document.querySelector('a[href="index.php?page=logout"]');
+    async function createDependencies() {
+      const until = Number(localStorage.getItem(throttle));
+      if (until>now() && until<=now()+3600000) return null;
+      // Only a deadline is shared locally. A fresh leadership check precedes each source read.
+      localStorage.setItem(throttle,String(now()+300000));
+      await checkWeeklyAccess(site,gmRequest);
+      if (!eligible()) return null;
+      const request = async options => {
+        if (!eligible()) throw new Error('Report client unavailable');
+        if (options.method==='POST' && Object.hasOwn(JSON.parse(options.data),'WeekJson')) {
+          await checkWeeklyAccess(site,gmRequest);
+          if (!eligible()) throw new Error('Report client unavailable');
+        }
+        return gmRequest(options);
+      };
+      return weeklyReportDependencies({site,request,digest:getSharePointDigest,readRange:weeklyRangeSource()});
+    }
+    function onState(state) {
+      showWeeklyStatus(state);
+      if (state==='published' || state==='current' || state==='idle') {
+        localStorage.setItem(throttle,String(now()+3600000));
+      }
+    }
+    startWeeklyReportPilot({createDependencies,eligible,onState,intervalMs:60000});
+  }
+
   function pinPanelBottomRight(panel) {
     if (!panel) return;
     panel.style.right = '8px';
@@ -7455,9 +7949,12 @@
           '<button id="tpDiagSharing" type="button" class="tp-diagnostic-button">Privat deling</button>' +
         '</div>' +
         '<div id="tpDiagSharingStatus" style="margin-top:6px;font-size:11px;color:#666"></div>' +
+        '<div style="font-size:11px;margin-top:8px">Ugerapport · <span id="tpWeeklyStatus"></span></div>' +
+        '<div style="font-size:11px;color:#555">Vagter og annulleringsnotater gemmes automatisk i Vikarkonsulenternes SharePoint.</div>' +
         '<div style="margin-top:8px;font-size:11px;color:#666">Version: ' + TP_VERSION + '</div>';
 
       document.body.appendChild(menu);
+      showWeeklyStatus(weeklyStatus);
       initContactSyncMenu(menu);
       workflowTracker.menu(menu);
       menu.querySelector('#tpDiagDetail').addEventListener('change', event => diagnostics.detail(event.target.checked));
@@ -11172,6 +11669,7 @@
     const checkAll = () => { for (const name of Object.keys(actions)) check(name); };
     runtimeGuard.run('leadership', heartbeatLeadership);
     checkAll();
+    runtimeGuard.run('weeklyReport', initWeeklyReport);
 
     setInterval(() => {
       const wasLeader = runtimeGuard.run('leadership', isLeader);
