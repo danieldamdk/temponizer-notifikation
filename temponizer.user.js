@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Temponizer -> Pushover + Toast + Mail + SMS + Quick "Intet Svar" (AjourCare)
 // @namespace    ajourcare.dk
-// @version      7.14.54
+// @version      7.14.55
 // @description  Notifikation ved nye indgaaende vikarbeskeder, interesse og IPnordic-opkald, Pushover/Toast, Mail-status, SMS, hurtig telefonregistrering, vikaroverblik og autorisationskontrol.
 // @match        https://ajourcare.temponizer.dk/*
 // @grant        GM_xmlhttpRequest
@@ -16,7 +16,6 @@
 // @connect      vipvikaraps.sharepoint.com
 // @connect      autregwebservice.stps.dk
 // @connect      autregweb.stps.dk
-// @connect      default5ba2afb43ff949bbbbec063d521acc.76.environment.api.powerplatform.com
 // @run-at       document-idle
 // @noframes
 // @updateURL    https://raw.githubusercontent.com/danieldamdk/temponizer-notifikation/main/temponizer.user.js
@@ -25,7 +24,7 @@
 
 (() => {
   'use strict';
-  const TP_VERSION = '7.14.54';
+  const TP_VERSION = '7.14.55';
   const IS_TEST = globalThis.__TP_TEST_MODE__ === true;
 
   const PUSHOVER_CONFIG_KEY = 'tpPushoverAppConfigV1';
@@ -138,11 +137,6 @@
   let tpSpDigestCache = { value: '', expires: 0 };
   let tpSpEntityTypeCache = '';
   const workerHoverRequests = new Map();
-  const CONTACT_SYNC = Object.freeze({
-    owner: 'ddh@ajourcare.dk', title: 'WorkerContacts-ddh-v1',
-    key: 'tpContactSyncEnabledV1', stateKey: 'tpContactSyncStateV1', interval: 60 * 60 * 1000
-  });
-  let contactSyncInFlight = false;
   const eventJournal = createEventJournal();
 
   function createEventJournal() {
@@ -535,12 +529,12 @@
     const maxEntries = 300;
     const maxBytes = 65536;
     const maxLogs = 8;
-    const scopes = new Set(['runtime', 'messages', 'interest', 'phone', 'mail', 'sms', 'worker', 'authorization', 'update', 'network', 'html', 'lock', 'push', 'workflow']);
+    const scopes = new Set(['runtime', 'messages', 'interest', 'phone', 'mail', 'sms', 'worker', 'authorization', 'update', 'network', 'html', 'lock', 'push']);
     const events = new Set(['start', 'finish', 'error', 'slow', 'leader', 'visibility', 'skip', 'snapshot', 'queue', 'call', 'test', 'detail', 'lag', 'storage']);
     const outcomes = new Set(['ok', 'failed', 'timeout', 'login', 'network', 'http', 'unknown', 'leader', 'follower', 'visible', 'hidden', 'inflight', 'duplicate', 'ignored', 'handled', 'baseline', 'pending', 'queued', 'sending', 'sent', 'retry', 'waiting', 'blocked', 'cancelled', 'expired', 'enabled', 'disabled', 'missing', 'partial', 'fallback']);
     const numbers = ['durationMs', 'count', 'pending', 'attempt', 'httpStatus', 'operation'];
     const measurementLabels = {request:'Netværkskald', operation:'Samlet kontrol', processing:'Lokal behandling', wait:'Ventetid på lås'};
-    const labels = { runtime:'Script', messages:'Beskeder', interest:'Interesser', phone:'Telefon', mail:'Mail', sms:'SMS', worker:'Vikaroverblik', authorization:'Autorisation', update:'Opdatering', network:'Netværk', html:'HTML', lock:'Flerfanelås', push:'Pushover', workflow:'Hjælp til udvikling' };
+    const labels = { runtime:'Script', messages:'Beskeder', interest:'Interesser', phone:'Telefon', mail:'Mail', sms:'SMS', worker:'Vikaroverblik', authorization:'Autorisation', update:'Opdatering', network:'Netværk', html:'HTML', lock:'Flerfanelås', push:'Pushover' };
     const eventLabels = {start:'Start',finish:'Afsluttet',error:'Fejl',slow:'Langsomt',leader:'Faneansvar',visibility:'Synlighed',skip:'Sprunget over',snapshot:'Kontrol',queue:'Afsendelse',call:'Opkald',test:'Telefontest',detail:'Detaljelog',lag:'Forsinkelse',storage:'Lagring'};
     const outcomeLabels = {ok:'OK',failed:'mislykket',timeout:'tidsgrænse nået',login:'login/adgang',network:'netværk',http:'serversvar',unknown:'uafklaret',leader:'ansvarlig fane',follower:'anden fane har ansvaret',visible:'synlig',hidden:'i baggrunden',inflight:'allerede i gang',duplicate:'dublet',ignored:'ignoreret',handled:'vist',baseline:'startniveau',pending:'afventer',queued:'i kø',sending:'sender',sent:'sendt',retry:'nyt forsøg',waiting:'venter',blocked:'stoppet',cancelled:'annulleret',expired:'udløbet',enabled:'slået til',disabled:'slået fra',missing:'mangler',partial:'ufuldstændig',fallback:'reserveløsning'};
     let ready = false, entries = [], detailedUntil = 0, flushTimer = null, expiryTimer = null, lagTimer = null;
@@ -679,7 +673,6 @@
         if (parsed.hostname === 'raw.githubusercontent.com') return 'update';
         if (parsed.hostname === 'vipvikaraps.sharepoint.com') {
           if (parsed.pathname.includes('TemponizerCalls')) return 'phone';
-          if (parsed.searchParams.get('$filter') === "Title eq 'WorkflowCollector'") return 'workflow';
           return 'mail';
         }
         const page = parsed.searchParams.get('page') || '';
@@ -745,9 +738,9 @@
     diagnostics:'Diagnose', receiver:'Opkaldsmodtagelse', migration:'Personlige indstillinger',
     broadcast:'Notifikationsvisning', outgoing:'Udgaaende opkald', panel:'Notifikationspanel',
     links:'Profilgenveje', authorization:'Autorisation', annualAuthorization:'Autorisation, aarskontrol', cpr:'CPR-kontrol', hover:'Vikaroverblik',
-    quick:'Telefonregistrering', contacts:'Kontaktsynkronisering', sharing:'Diagnosedeling',
+    quick:'Telefonregistrering', sharing:'Diagnosedeling',
     storage:'Browserlager', leadership:'Faneansvar', messages:'Beskedkontrol',
-    interest:'Interessekontrol', phone:'Opkaldskontrol', mail:'Mailkontrol', push:'Pushover', workflow:'Hjælp til udvikling'
+    interest:'Interessekontrol', phone:'Opkaldskontrol', mail:'Mailkontrol', push:'Pushover'
   });
 
   // Bounded feature names and callbacks only; no DOM or personal payloads in this supervisor.
@@ -2624,6 +2617,145 @@
     }
   }
 
+  // A read-only release indicator. Only Tampermonkey handles installation.
+  function createUpdateNotice(paint) {
+    const cacheKey='tpUpdateCheckV1', activeKey='tpUpdateRuntimeV1', signal='tpUpdateChangedV1';
+    const hour=3600000, day=24*hour, retry=300000;
+    const valid=v=>typeof v==='string' && /^(?:0|[1-9]\d{0,7})(?:\.(?:0|[1-9]\d{0,7})){2}$/.test(v);
+    const fresh=(at,ttl)=>Number.isSafeInteger(at) && at<=Date.now() && Date.now()-at<ttl;
+    let started=false, checking=false, local=null, previous='';
+
+    // Only the leading metadata block at the fixed update address is trusted.
+    // The host may ignore Range and send the entire script. Never evaluate it.
+    function publishedVersion(response) {
+      if (![200,206].includes(response?.status) || response.finalUrl!==SCRIPT_RAW_URL ||
+          typeof response.responseText!=='string') return '';
+      const lines=response.responseText.slice(0,4096).replace(/^\uFEFF/,'').split(/\r?\n/);
+      if (lines.shift()!=='// ==UserScript==') return '';
+      const fields=new Map();
+      for (const line of lines) {
+        if (line==='// ==/UserScript==') {
+          return fields.get('name')==='Temponizer -> Pushover + Toast + Mail + SMS + Quick "Intet Svar" (AjourCare)' &&
+            fields.get('namespace')==='ajourcare.dk' && fields.get('downloadURL')===SCRIPT_RAW_URL &&
+            fields.get('updateURL')===SCRIPT_RAW_URL && valid(fields.get('version')) ? fields.get('version') : '';
+        }
+        if (!line.startsWith('//')) return '';
+        const match=line.match(/^\/\/\s+@(name|namespace|version|downloadURL|updateURL)\s+(.+)$/);
+        if (!match) continue;
+        if (fields.has(match[1])) return '';
+        fields.set(match[1],match[2].trim());
+      }
+      return '';
+    }
+
+    function read(key) {
+      try { return GM_getValue(key,null); } catch { return null; }
+    }
+    function write(key,row) {
+      try {
+        GM_setValue(key,row);
+        // Only a wake-up signal is public. Re-read the userscript's private value.
+        localStorage.setItem(signal,row.at+':'+(row.order||0));
+      } catch { /* Keep the result in this tab when storage is disabled. */ }
+    }
+    function snapshot() {
+      const row=read(cacheKey);
+      if (!fresh(local?.at,day)) local=null;
+      if (!fresh(row?.at,day) || !Number.isSafeInteger(row.order) || row.order<1 || local?.at>row.at ||
+          (local?.at===row.at && local.order>row.order)) return local;
+      const evidence=valid(row.latest) && Number.isSafeInteger(row.verified) && row.verified<=row.at;
+      if (row.ok===true && evidence && row.verified===row.at ||
+          row.ok===false && (evidence || row.latest==='' && row.verified===null)) local=row;
+      return local;
+    }
+    // Two tabs may start manual checks in the same clock tick. A simultaneous
+    // failure or older version must not mask a successful reply. A subsequent
+    // explicit check that already saw that reply is still allowed to refresh it.
+    function remember(at,before,latest) {
+      const prior=snapshot();
+      if (prior?.at>at) return;
+      const order=prior?.at===at ? prior.order : 0;
+      const concurrent=order>(before?.at===at ? before.order : 0);
+      if (concurrent && prior.ok && (!latest || compareVersions(prior.latest,latest)>=0)) return;
+      local={at,order:order+1,ok:!!latest,latest:latest||prior?.latest||'',verified:latest?at:prior?.verified??null};
+      write(cacheKey,local);
+    }
+    function sync() {
+      const row=snapshot(), active=read(activeKey);
+      const known=valid(row?.latest) && fresh(row.verified,day) ? row.latest : '';
+      const newer=known && compareVersions(known,TP_VERSION)>0;
+      const installed=typeof GM_info==='object' && GM_info?.script?.version;
+      const running=valid(installed) && compareVersions(installed,TP_VERSION)>0 ? installed :
+        fresh(active?.at,day) && valid(active.version) && compareVersions(active.version,TP_VERSION)>0 ? active.version : '';
+      let latest=newer?known:'', state='idle';
+      if (running && (!newer || compareVersions(running,known)>=0)) {state='reload';latest=running;}
+      else if (checking) state='checking';
+      else if (row && !row.ok) state='error';
+      else if (newer) state='available';
+      else if (known && fresh(row.at,hour)) {
+        latest=known;state=compareVersions(known,TP_VERSION)===0?'current':'ahead';
+      }
+      const signature=state+'|'+latest;
+      if (signature!==previous) {previous=signature;paint({state,version:TP_VERSION,latest});}
+      return state;
+    }
+
+    // Do not use gmGET for this external check. It includes credentials, and
+    // Tampermonkey's anonymous fetch needs its own timeout in Chromium.
+    async function check() {
+      if (checking) return;
+      const at=Date.now(), before=snapshot();
+      checking=true;sync();
+      const finish=diagnostics.begin('update',3000,'request');
+      let request,timer;
+      try {
+        const response=await new Promise((resolve,reject)=>{
+          const fail=()=>reject(new Error('Update unavailable'));
+          timer=setTimeout(()=>{fail();try { request?.abort(); } catch {}},FETCH_TIMEOUT_MS);
+          request=GM_xmlhttpRequest({
+            method:'GET',url:SCRIPT_RAW_URL,anonymous:true,redirect:'error',timeout:FETCH_TIMEOUT_MS,
+            headers:{Range:'bytes=0-4095','Cache-Control':'no-cache'},
+            onload:resolve,onerror:fail,onabort:fail,ontimeout:fail
+          });
+        });
+        const latest=publishedVersion(response);
+        if (!latest) throw new Error('Invalid update metadata');
+        finish(null,{httpStatus:response.status});
+        remember(at,before,latest);
+      } catch {
+        finish(new Error('Update unavailable'));
+        remember(at,before,'');
+      } finally {
+        clearTimeout(timer);
+        checking=false;sync();
+      }
+    }
+
+    function due() {
+      const row=snapshot();
+      return !fresh(row?.at,row?.ok?hour:retry);
+    }
+    function tick() {
+      if (document.hidden || checking || sync()==='reload' || !due() || !isLeader()) return;
+      // Recheck after acquiring the lock for simultaneous leadership changes.
+      withCrossTabProcessLock('update-notice',()=>{
+        if (!checking && !document.hidden && isLeader() && due()) return check();
+      }).catch(()=>{ /* The manual check remains available. */ });
+    }
+    function start() {
+      if (started) return;
+      started=true;
+      const active=read(activeKey);
+      if (!fresh(active?.at,day) || !valid(active.version) || compareVersions(TP_VERSION,active.version)>0)
+        write(activeKey,{version:TP_VERSION,at:Date.now()});
+      sync();
+      window.addEventListener('storage',e=>{if(e.key===signal)sync();});
+      document.addEventListener('visibilitychange',()=>{if(!document.hidden)sync();});
+      setTimeout(tick,15000);
+      setInterval(tick,60000);
+    }
+    return {start,check,sync};
+  }
   function setBadge(element, count) {
     if (!element) return;
     const value = clampInteger(count, 0);
@@ -4022,176 +4154,6 @@
       + "/_api/web/lists/getbytitle('" + odataQuote(TP_MAIL_PUSH.listTitle) + "')";
   }
 
-  function contactSyncEnabled() {
-    try { return localStorage.getItem(CONTACT_SYNC.key) === 'true'; } catch (_) { return false; }
-  }
-
-  function normalizeContactPhone(value) {
-    const text = String(value || '').trim();
-    if (!/^(?:\+|00)?[\d\s().-]+$/.test(text)) return '';
-    let phone = text.replace(/[\s().-]/g, '');
-    if (phone.startsWith('00')) phone = '+' + phone.slice(2);
-    if (/^\d{8}$/.test(phone)) phone = '+45' + phone;
-    if (phone.startsWith('+45') && !/^\+45[2-9]\d{7}$/.test(phone)) return '';
-    return /^\+[1-9]\d{7,14}$/.test(phone) ? phone : '';
-  }
-
-  function validateContactSnapshot(snapshot) {
-    if (!snapshot || snapshot.schema !== 1 || snapshot.owner !== CONTACT_SYNC.owner
-        || snapshot.complete !== true || !Number.isFinite(Date.parse(snapshot.capturedAt))
-        || !Number.isInteger(snapshot.sourceCount) || snapshot.sourceCount < 1 || snapshot.sourceCount > 2000
-        || !Array.isArray(snapshot.workers) || snapshot.workers.length !== snapshot.sourceCount) {
-      throw new Error('TP_CONTACT_INCOMPLETE');
-    }
-    const ids = new Set(), phones = new Set();
-    for (const worker of snapshot.workers) {
-      if (!worker || typeof worker.id !== 'string' || !/^[1-9]\d{0,11}$/.test(worker.id) || ids.has(worker.id)
-          || Object.keys(worker).some(key => !['id', 'name', 'phone'].includes(key))
-          || typeof worker.name !== 'string' || !worker.name.trim() || worker.name.length > 160
-          || typeof worker.phone !== 'string' || (worker.phone && normalizeContactPhone(worker.phone) !== worker.phone)
-          || (worker.phone && phones.has(worker.phone))) throw new Error('TP_CONTACT_INVALID');
-      ids.add(worker.id);
-      if (worker.phone) phones.add(worker.phone);
-    }
-    if (!phones.size || JSON.stringify(snapshot).length > 55000) throw new Error('TP_CONTACT_SIZE');
-    return { sourceCount: ids.size, phoneCount: phones.size, missingPhone: ids.size - phones.size };
-  }
-
-  function parseActiveContactListHTML(html, capturedAt = new Date().toISOString()) {
-    const doc = parseHtml(html);
-    const scriptText = Array.from(doc.scripts).map(script => script.textContent).join('\n');
-    const counts = Array.from(scriptText.matchAll(/['"]#resultatcnt['"]\s*\)\s*\.html\(\s*(\d+)\s*\)/g));
-    if (counts.length !== 1 || !/\bremaining\s*=\s*0\s*;/.test(scriptText)) throw new Error('TP_CONTACT_INCOMPLETE');
-    const boxes = Array.from(doc.querySelectorAll('input[id^="vikar_ckb_"]'));
-    const workers = boxes.map(box => {
-      const row = box.closest('tr'), cells = row?.cells;
-      const headers = Array.from(row?.closest('table')?.querySelector('tr')?.cells || []).map(c => normalizeText(c.textContent));
-      const id = box.id.slice('vikar_ckb_'.length);
-      if (!cells || cells.length !== 11 || !headers.includes('Navn') || !headers.includes('Telefon')
-          || !headers.includes('Aktiv') || normalizeText(cells[9].textContent) !== 'Ja') throw new Error('TP_CONTACT_STRUCTURE');
-      const link = cells[2].querySelector('a[href*="page=showvikaroplysninger"]');
-      if (!link || new URL(link.getAttribute('href'), ORIGIN).searchParams.get('vikar_id') !== id) throw new Error('TP_CONTACT_STRUCTURE');
-      const phones = Array.from(cells[6].querySelectorAll('a[href^="tel:"]'));
-      if (phones.length > 1) throw new Error('TP_CONTACT_STRUCTURE');
-      return { id, name: normalizeText(cells[3].textContent),
-        phone: normalizeContactPhone(phones[0]?.getAttribute('href').slice(4) || cells[6].textContent) };
-    });
-    const snapshot = { schema: 1, owner: CONTACT_SYNC.owner, complete: true, capturedAt,
-      sourceCount: Number(counts[0][1]), workers: workers.sort((a, b) => Number(a.id) - Number(b.id)) };
-    validateContactSnapshot(snapshot);
-    return snapshot;
-  }
-
-  function assertContactSnapshotChange(previous, next) {
-    const before = validateContactSnapshot(previous), after = validateContactSnapshot(next);
-    if (after.sourceCount * 10 < before.sourceCount * 8 || after.phoneCount * 10 < before.phoneCount * 8) {
-      throw new Error('TP_CONTACT_UNEXPECTED_DROP');
-    }
-  }
-
-  function paintContactSyncUI() {
-    const section = document.getElementById('tpContactSyncSection');
-    if (!section) return;
-    section.hidden = incomingCallUserEmail !== CONTACT_SYNC.owner && !contactSyncEnabled();
-    const checkbox = section.querySelector('input');
-    checkbox.checked = contactSyncEnabled();
-    const state = loadJson(CONTACT_SYNC.stateKey, {});
-    const status = section.querySelector('[role="status"]');
-    status.textContent = !checkbox.checked ? 'Datakilde slået fra'
-      : state.status === 'sending' ? 'Henter kontaktliste...'
-      : state.status === 'wrong-user' ? 'Forkert SharePoint-konto'
-      : state.status === 'error' ? 'Synkronisering stoppet ved fejl'
-      : state.uploadedAt ? (state.phoneCount || 0) + ' numre sendt kl. ' + new Date(state.uploadedAt).toLocaleTimeString('da-DK', { hour: '2-digit', minute: '2-digit' })
-      : 'Afventer første synkronisering';
-    section.querySelector('button').disabled = contactSyncInFlight || !checkbox.checked;
-  }
-
-  async function syncWorkerContacts(force = false) {
-    if (!contactSyncEnabled() || contactSyncInFlight || (!force && !isLeader())) return;
-    const due = () => {
-      const state = loadJson(CONTACT_SYNC.stateKey, {});
-      return force ? now() - (state.attemptAt || 0) >= 60000 : now() >= (state.nextAttempt || 0);
-    };
-    if (!due()) return;
-    contactSyncInFlight = true;
-    try {
-      await withCrossTabProcessLock('worker-contact-sync', async () => {
-        if (!contactSyncEnabled() || (!force && !isLeader()) || !due()) return;
-        const previous = loadJson(CONTACT_SYNC.stateKey, {});
-        const attemptAt = now();
-        localStorage.setItem(CONTACT_SYNC.stateKey, JSON.stringify({ ...previous, attemptAt, nextAttempt: attemptAt + 5 * 60000, status: 'sending' }));
-        paintContactSyncUI();
-        let email = '';
-        try {
-          email = await getIncomingCallUserEmail(true);
-          if (email !== CONTACT_SYNC.owner) throw new Error('TP_CONTACT_WRONG_USER');
-          const filter = encodeURIComponent("Title eq '" + odataQuote(CONTACT_SYNC.title) + "'");
-          const response = await gmRequest({ url: spListBaseUrl() + '/items?$select=Id,Enabled,SetupData&$filter=' + filter + '&$top=2',
-            headers: { Accept: 'application/json;odata=verbose' } });
-          const json = JSON.parse(response.responseText || '{}');
-          const rows = json?.d?.results || json.value || [];
-          if (rows.length !== 1 || rows[0].Enabled !== true || !Number.isInteger(rows[0].Id)) throw new Error('TP_CONTACT_NOT_READY');
-          const row = rows[0], baseline = JSON.parse(row.SetupData);
-          validateContactSnapshot(baseline);
-          const csrf = document.querySelector('meta[name="csrf-token"]')?.content;
-          if (!csrf) throw new Error('TP_LOGIN_REQUIRED');
-          // No form filters or session search selections are submitted.
-          const html = await fetchText(ORIGIN + '/index.php', { method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8', 'X-CSRF-Token': csrf },
-            body: 'page=vikarlist_get&ajax=true&showheader=true&all=1' });
-          const snapshot = parseActiveContactListHTML(html);
-          assertContactSnapshotChange(baseline, snapshot);
-          const counts = validateContactSnapshot(snapshot);
-          const digest = await getSharePointDigest();
-          const entityType = await getSharePointListEntityType();
-          const etag = row.__metadata?.etag || row['@odata.etag'];
-          if (!etag) throw new Error('TP_CONTACT_ETAG');
-          if (await getIncomingCallUserEmail(true) !== CONTACT_SYNC.owner) throw new Error('TP_CONTACT_WRONG_USER');
-          if (!contactSyncEnabled() || (!force && !isLeader())) return;
-          await gmRequest({ method: 'POST', url: spListBaseUrl() + '/items(' + row.Id + ')',
-            headers: { Accept: 'application/json;odata=verbose', 'Content-Type': 'application/json;odata=verbose',
-              'X-RequestDigest': digest, 'X-HTTP-Method': 'MERGE', 'IF-MATCH': etag },
-            data: JSON.stringify({ __metadata: { type: entityType }, SetupData: JSON.stringify(snapshot) }) });
-          saveJson(CONTACT_SYNC.stateKey, { attemptAt, nextAttempt: now() + CONTACT_SYNC.interval,
-            uploadedAt: now(), status: 'uploaded', ...counts });
-          diagnostics.record('worker', 'snapshot', { outcome: 'ok', count: counts.phoneCount }, true);
-        } catch (error) {
-          saveJson(CONTACT_SYNC.stateKey, { ...previous, attemptAt, nextAttempt: now() + 15 * 60000,
-            status: email && email !== CONTACT_SYNC.owner ? 'wrong-user' : 'error' });
-          diagnostics.record('worker', 'error', { outcome: diagnostics.errorKind(error) }, true);
-          console.warn('[TP][CONTACTS] Kontaktlisten blev ikke opdateret', error?.message?.startsWith('TP_') ? error.message : 'NETWORK_OR_SHAREPOINT');
-        }
-      });
-    } catch (_) {
-      // A competing tab owns the job; its status is shared through localStorage.
-    } finally { contactSyncInFlight = false; paintContactSyncUI(); }
-  }
-
-  function initContactSyncMenu(menu) {
-    const section = document.createElement('div');
-    section.id = 'tpContactSyncSection';
-    section.style.cssText = 'border-top:1px solid #eee;margin-top:10px;padding-top:8px;font-size:12px';
-    section.innerHTML = '<label style="display:flex;align-items:center;gap:6px"><input type="checkbox">Outlook-kontakter (pilot)</label>'
-      + '<div role="status" style="font-size:11px;color:#666;margin:6px 0"></div>'
-      + '<button type="button" class="tp-diagnostic-button">Synkroniser nu</button>';
-    menu.insertBefore(section, menu.lastElementChild);
-    section.querySelector('input').addEventListener('change', event => {
-      localStorage.setItem(CONTACT_SYNC.key, event.target.checked ? 'true' : 'false');
-      paintContactSyncUI();
-      if (event.target.checked) void syncWorkerContacts(true);
-    });
-    section.querySelector('button').addEventListener('click', () => void syncWorkerContacts(true));
-    paintContactSyncUI();
-  }
-
-  function initWorkerContactSync() {
-    setInterval(() => { paintContactSyncUI(); void syncWorkerContacts(); }, 60000);
-    window.addEventListener('storage', event => {
-      if (event.key === CONTACT_SYNC.key || event.key === CONTACT_SYNC.stateKey) paintContactSyncUI();
-    });
-    void syncWorkerContacts();
-  }
-
   function setLocalMailPushEnabled(enabled) {
     try { GM_setValue(TP_MAIL_PUSH.key, !!enabled); } catch (_) {}
     try { localStorage.setItem(TP_MAIL_PUSH.key, enabled ? 'true' : 'false'); } catch (_) {}
@@ -4389,671 +4351,6 @@
     if (!tpMailPushTimer) tpMailPushTimer = setInterval(refreshMailPushSetting, TP_MAIL_PUSH.pollMs);
   }
 
-  // This parser returns selected categorical facts, never raw log content or identities.
-  // Raw tables and UI wrappers share the same verified read-only log format.
-  const WORKFLOW_LOG_EDUCATIONS = Object.freeze({
-    'SSA':'ssa', 'SSH':'ssh', 'Sygeplejerske':'spl', 'Plejer':'plejer',
-    'Socialp\u00e6dagog':'socialpaedagog', 'Medicinstuderende':'medicinstuderende',
-    'Sygeplejestuderende':'sygeplejestuderende', 'Afdelingschef':'afdelingschef',
-    'Direkt\u00f8r':'direktoer', 'Koordinator':'koordinator', 'Laborant':'laborant',
-    'Piccolo /piccoline':'piccolo', 'Port\u00f8r':'portoer',
-    'P\u00e6dagogisk assistent':'paedagogisk-assistent',
-    'Social- og sundhedsassistentelev':'ssa-elev', 'Sundhedshj\u00e6lper':'sundhedshjaelper'
-  });
-  const WORKFLOW_LOG_SKILLS = Object.freeze({
-    'K\u00f8rekort/Bilrute':'koerekort-bilrute', 'Ansvarshavende':'ansvarshavende',
-    'ASAP AKUT Modul':'asap-akut', 'Cura':'cura', 'KMD':'kmd', 'Nexus':'nexus',
-    'Sundhedsplatform Psyk':'sundhedsplatform-psyk', 'Blander':'blander',
-    'C-PAP':'c-pap', 'Runner':'runner', 'Vaccinat\u00f8r':'vaccinator',
-    'Fast vagt hjemmepleje':'fast-vagt-hjemmepleje', 'Nasal Sondeern\u00e6ring':'nasal-sonde',
-    'PEG sondeern\u00e6ring':'peg-sonde', 'Psyk. Erfaring':'psykiatri',
-    'Psykiatrisk akutmodtagelse':'psykiatrisk-akut', 'Sygehus Akutafsnit':'sygehus-akut',
-    'Sygehus sengeafsnit':'sygehus-sengeafsnit', 'Syghus Ambulatorium':'sygehus-ambulatorium',
-    'S\u00e5rpleje':'saarpleje', 'Anl\u00e6ggelse af Nasalsonde':'anlaeg-nasalsonde',
-    'Anl\u00e6ggelse af venflon':'anlaeg-venflon', 'Blodsukker m\u00e5ling':'blodsukker',
-    'Injektioner intramuskul\u00e6rt':'intramuskulaer', 'Insulin injektioner':'insulin',
-    'Kardiologisk erfaring':'kardiologi', 'Kathederpleje':'kathederpleje',
-    'Medicindosering':'medicindosering', 'Stomi Pleje':'stomipleje',
-    'Subkutan injektion':'subkutan', 'Subkutan Venflon':'subkutan-venflon',
-    'Tegn til tale':'tegn-til-tale', 'Tegnsprog':'tegnsprog',
-    'Ekstra till\u00e6g':'ekstra-tillaeg', 'KUN Fast vagt':'kun-fast-vagt'
-  });
-  const WORKFLOW_LOG_FIELDS = Object.freeze({
-    'Uddannelse (flere)':['education-requested', 'education'],
-    'Uddannelse (enkelt/vikar)':['education-booked', 'education'],
-    'Faktura uddannelse':['education-invoiced', 'education'],
-    'Synlige uddannelser p\u00e5 vikarlogin':['education-visible', 'education'],
-    'Kompetencer':['competencies', 'skills'],
-    'Auto booking indstillinger':['autobooking', 'autobooking'],
-    'Intern kommentar (f\u00f8r booking)':['comment-internal-before', 'presence'],
-    'Kommentar til vikar (f\u00f8r booking)':['comment-worker-before', 'presence'],
-    'Kommentar til vikar i SMS (f\u00f8r booking)':['message-worker-before', 'presence'],
-    'Kommentar til \u00f8konomi':['comment-finance', 'presence'],
-    'Tilbagemeld kommentar':['comment-feedback', 'presence'],
-    'Tilbagemeld via':['feedback-channel', 'channel']
-  });
-
-  function parseWorkflowShiftLog(root) {
-    const unknown = reason => ({status:'unavailable', reason, coverage:'selected-fields', groups:[]});
-    if (!root?.querySelectorAll) return unknown('missing-container');
-    const containers = ['popup_vagtlog', 'log_container'];
-    const wrappers = containers.includes(root.id) ? [root] : Array.from(root.querySelectorAll('#popup_vagtlog, #log_container'));
-    const candidates = [...wrappers, ...(root.matches?.('table.vagt_log_table') ? [root] : Array.from(root.querySelectorAll('table.vagt_log_table')))
-      .filter(table => !wrappers.some(wrapper => wrapper.contains(table)))];
-    const populated = candidates.filter(element => element.querySelector('.vagtlogrow'));
-    if (populated.length !== 1) return unknown(populated.length ? 'ambiguous-container' : 'missing-rows');
-    const container = populated[0], rows = Array.from(container.querySelectorAll('tr'));
-    if (rows.length > 2000 || container.textContent.length > 500000) return unknown('size-limit');
-    const text = value => String(value || '').replace(/\s+/g, ' ').trim();
-    const first = rows[0];
-    if (!first || first.cells.length !== 3 || text(first.cells[0].textContent) !== '\u00c6ndringstype'
-        || text(first.cells[1].textContent) !== 'F\u00d8R \u00e6ndring' || text(first.cells[2].textContent) !== 'EFTER \u00e6ndring') return unknown('unknown-header');
-    const own = (map, key) => Object.prototype.hasOwnProperty.call(map, key);
-    function value(code, raw) {
-      if (raw === 'Ny vagt') return ['new'];
-      if (code === 'presence') return [!raw || raw === 'Ingen kommentar angivet' ? 'empty' : 'filled'];
-      if (code === 'education' || code === 'skills') {
-        const empty = code === 'education' ? ['Ingen synlige uddannelser p\u00e5 vikarlogin'] : ['Ingen kompetencer valgt', 'Ingen kompetencer'];
-        if (empty.includes(raw)) return [];
-        const map = code === 'education' ? WORKFLOW_LOG_EDUCATIONS : WORKFLOW_LOG_SKILLS;
-        const items = raw.split(',').map(text);
-        if (!raw || items.length > 50 || items.some(item => !own(map, item))) return ['unknown'];
-        return [...new Set(items.map(item => map[item]))].sort();
-      }
-      const map = code === 'autobooking' ? {'Skjult':'hidden','Vis interesse':'interest'}
-        : {'Email':'email', 'Telefon':'phone'};
-      return own(map, raw) ? [map[raw]] : ['unknown'];
-    }
-    function validDate(raw) {
-      const match = raw.match(/^(\d{2})\.(\d{2})\.(\d{4}) kl\. (\d{2}):(\d{2}):(\d{2})$/);
-      if (!match) return false;
-      const [, d, m, y, hh, mm, ss] = match.map(Number), date = new Date(Date.UTC(y, m - 1, d, hh, mm, ss));
-      return y >= 2000 && date.getUTCFullYear() === y && date.getUTCMonth() === m - 1 && date.getUTCDate() === d
-        && hh < 24 && mm < 60 && ss < 60;
-    }
-    const groups = [];
-    let group = null, skipped = 0, uncertain = 0, selected = 0;
-    for (const row of rows.slice(1)) {
-      if (row.querySelector('table')) return unknown('nested-table');
-      if (!row.classList.contains('vagtlogrow')) {
-        if (row.cells.length !== 2 || row.cells[0].colSpan !== 2 || !validDate(text(row.cells[1].textContent))) return unknown('unknown-group');
-        const label = text(row.cells[0].textContent), match = /^(Oprettet|\u00c6ndret|Booket) af\s/.exec(label);
-        const operation = match ? {Oprettet:'created', '\u00c6ndret':'changed', Booket:'booked'}[match[1]] : 'unknown';
-        group = {operation, stage:label.endsWith('(Bestilling)') ? 'order' : 'unknown', changes:[]};
-        if (operation === 'unknown') uncertain++;
-        groups.push(group);
-        if (groups.length > 200) return unknown('size-limit');
-        continue;
-      }
-      if (!group || row.cells.length !== 3) return unknown('unknown-row');
-      const label = text(row.cells[0].textContent);
-      if (!own(WORKFLOW_LOG_FIELDS, label)) { skipped++; continue; }
-      const [field, type] = WORKFLOW_LOG_FIELDS[label];
-      // Compare content transiently to distinguish text edits, but never retain it.
-      const beforeText = text(row.cells[1].textContent), afterText = text(row.cells[2].textContent);
-      const before = value(type, beforeText), after = value(type, afterText);
-      const changed = beforeText !== afterText;
-      if (before.includes('unknown') || after.includes('unknown')) uncertain++;
-      group.changes.push({field, before, after, changed});
-      selected++;
-    }
-    if (!groups.length || !selected) return unknown('no-selected-fields');
-    // A group is a source log block, not a unique operation or click count.
-    return {status:uncertain ? 'partial' : 'recognized', coverage:'selected-fields', unit:'log-block',
-      order:'source', skipped, uncertain, groups};
-  }
-
-  function workflowShiftSource(root, href) {
-    try {
-      const url = new URL(href, ORIGIN), page = url.searchParams.get('page');
-      if (url.origin !== ORIGIN) return null;
-      let order = '';
-      if (page === 'findvikar') order = url.searchParams.get('vagt_avail_id') || '';
-      else if (page === 'vagt') {
-        const booked = url.searchParams.get('vagter_id');
-        if (!/^[1-9]\d{0,8}$/.test(booked || '')) return null;
-        const found = new Set();
-        // Read only numeric literals from the page's native log call; never execute scripts.
-        for (const script of root.querySelectorAll('script:not([src])')) {
-          for (const match of script.textContent.matchAll(/\bload_vagt_log_layer\(\s*(\d+)\s*,\s*([1-9]\d{0,8})\s*\)\s*;/g)) {
-            if (match[1] === booked) found.add(match[2]);
-          }
-        }
-        if (found.size !== 1) return null;
-        order = [...found][0];
-      }
-      if (!/^[1-9]\d{0,8}$/.test(order)) return null;
-      return {order, url:ORIGIN + '/?page=vagtlog&vagter_id=0&vagt_avail_id=' + order + '&ajax=true'};
-    } catch (_) { return null; }
-  }
-
-  function validateWorkflowSnapshot(packet) {
-    const exact = (value, keys) => value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).sort().join(',') === keys;
-    const integer = value => Number.isInteger(value) && value >= 0 && value <= 2000;
-    if (!exact(packet, 'id,schema,snapshot,source,version') || packet.schema !== 2
-        || typeof packet.id !== 'string' || !/^[a-f0-9]{64}$/.test(packet.id)
-        || typeof packet.source !== 'string' || !/^[a-f0-9]{64}$/.test(packet.source)
-        || typeof packet.version !== 'string' || !/^\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(packet.version)) return false;
-    const snapshot = packet.snapshot;
-    if (!exact(snapshot, 'coverage,groups,order,skipped,status,uncertain,unit')
-        || !['recognized','partial'].includes(snapshot.status) || snapshot.coverage !== 'selected-fields'
-        || snapshot.unit !== 'log-block' || snapshot.order !== 'source' || !integer(snapshot.skipped) || !integer(snapshot.uncertain)
-        || !Array.isArray(snapshot.groups) || !snapshot.groups.length || snapshot.groups.length > 200) return false;
-    const fields = Object.fromEntries(Object.values(WORKFLOW_LOG_FIELDS));
-    const codes = {education:Object.values(WORKFLOW_LOG_EDUCATIONS), skills:Object.values(WORKFLOW_LOG_SKILLS),
-      presence:['empty','filled'], autobooking:['hidden','interest'], channel:['email','phone']};
-    let total = 0;
-    for (const group of snapshot.groups) {
-      if (!exact(group, 'changes,operation,stage') || !['created','changed','booked','unknown'].includes(group.operation)
-          || !['order','unknown'].includes(group.stage) || !Array.isArray(group.changes) || group.changes.length > 2000) return false;
-      for (const change of group.changes) {
-        if (!exact(change, 'after,before,changed,field') || !Object.hasOwn(fields, change.field) || typeof change.changed !== 'boolean') return false;
-        const allowed = [...codes[fields[change.field]], 'new', 'unknown'];
-        if (![change.before,change.after].every(values => Array.isArray(values) && values.length <= 50 && values.every(value => typeof value === 'string' && allowed.includes(value)))) return false;
-        total++;
-      }
-    }
-    return total > 0 && total <= 2000 && JSON.stringify({type:'message',workflow:packet}).length <= 60000;
-  }
-
-  async function workflowSourceKey(source, salt) {
-    if (!/^[1-9]\d{0,8}$/.test(source) || !/^[a-f0-9]{64}$/.test(salt || '')) return null;
-    const bytes = new TextEncoder(), hex = data => Array.from(new Uint8Array(data), n => n.toString(16).padStart(2,'0')).join('');
-    const key = await crypto.subtle.importKey('raw', bytes.encode(salt), {name:'HMAC',hash:'SHA-256'}, false, ['sign']);
-    return hex(await crypto.subtle.sign('HMAC', key, bytes.encode('order:' + source)));
-  }
-
-  async function makeWorkflowSnapshot(source, snapshot, salt, version) {
-    const pseudonym = await workflowSourceKey(source, salt);
-    if (!pseudonym) return null;
-    const bytes = new TextEncoder(), hex = data => Array.from(new Uint8Array(data), n => n.toString(16).padStart(2,'0')).join('');
-    // Repeated observations across coworkers have the same id. Revisions are snapshots, not extra actions.
-    const packet = {schema:2, id:'0'.repeat(64), version, source:pseudonym, snapshot};
-    packet.id = hex(await crypto.subtle.digest('SHA-256', bytes.encode(JSON.stringify(packet))));
-    return validateWorkflowSnapshot(packet) ? packet : null;
-  }
-  const WORKFLOW_ACTIONS = Object.freeze([
-    'view', 'profile-open', 'booking-open', 'overview-open', 'phone-click',
-    'registration-open', 'registration-saved', 'authorization-check',
-    'filter-change', 'profile-tab', 'panel-toggle', 'shift-create-open', 'shift-open', 'shift-log-open'
-  ]);
-  const WORKFLOW_VIEWS = Object.freeze(['overview', 'booking', 'profile', 'shift-create', 'shift', 'other']);
-  const WORKFLOW_PREF = 'tpWorkflowEnabledV1';
-  const WORKFLOW_CONFIG = 'tpWorkflowCollectorV1';
-  const WORKFLOW_SEND_MS = 3600000;
-
-  function workflowView(href) {
-    try {
-      const url = new URL(href, ORIGIN);
-      if (url.origin !== ORIGIN) return 'other';
-      return {freevagter:'overview', findvikar:'booking', showvikaroplysninger:'profile', opretvagt:'shift-create', vagt:'shift'}[url.searchParams.get('page')] || 'other';
-    } catch (_) { return 'other'; }
-  }
-
-  function workflowAction(target) {
-    const element = target?.closest?.('a,button,input,select,#log_link');
-    if (!element || element.closest('#tpWorkflowDialog,#tpHandoverPanel')) return '';
-    if (element.id === 'tpCollapseBtn') return 'panel-toggle';
-    if (element.id === 'tpAuthorizationLookupButton') return 'authorization-check';
-    if (element.id === 'log_link' && workflowView(location.href) === 'shift') return 'shift-log-open';
-    // Classify only known function names; arguments never enter the collected data.
-    const handler = element.getAttribute('onclick') || '';
-    if (/^\s*(?:return\s+)?RingVikarOp\s*\(/.test(handler)) return 'registration-open';
-    if (/^\s*(?:return\s+)?ShowVagtLog\s*\(/.test(handler)) return 'shift-log-open';
-    const href = element.getAttribute('href');
-    if (href?.startsWith('tel:')) return 'phone-click';
-    if (href) {
-      if (href.startsWith('#') && workflowView(location.href) === 'profile'
-          && /^#(stamoplysninger|vagter|kalender|kommunikation|blokering|klager|sygedage)$/.test(href)) return 'profile-tab';
-      // Anchors and javascript actions are not navigation to another booking.
-      if (href.startsWith('#') || /^\s*javascript:/i.test(href)) return '';
-      return {profile:'profile-open', booking:'booking-open', overview:'overview-open', 'shift-create':'shift-create-open', shift:'shift-open'}[workflowView(href)] || '';
-    }
-    return '';
-  }
-
-  function validateWorkflowPacket(packet) {
-    if (packet?.schema === 2) return validateWorkflowSnapshot(packet);
-    const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
-    if (!packet || typeof packet !== 'object' || Array.isArray(packet)
-        || Object.keys(packet).sort().join(',') !== 'day,id,schema,steps,version'
-        || packet.schema !== 1 || typeof packet.id !== 'string' || !uuid.test(packet.id)
-        || typeof packet.version !== 'string' || !/^\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(packet.version)
-        || typeof packet.day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(packet.day) || !Number.isFinite(Date.parse(packet.day))
-        || new Date(packet.day).toISOString().slice(0, 10) !== packet.day
-        || !Array.isArray(packet.steps) || packet.steps.length < 1 || packet.steps.length > 500) return false;
-    return packet.steps.every(step => step && Object.keys(step).sort().join(',') === 'a,g,n,s,v'
-      && WORKFLOW_ACTIONS.includes(step.a) && WORKFLOW_VIEWS.includes(step.v)
-      && Number.isInteger(step.g) && step.g >= 0 && step.g <= 4 && typeof step.s === 'string' && uuid.test(step.s)
-      && Number.isInteger(step.n) && step.n >= 1 && step.n <= 1000000)
-      && JSON.stringify({type:'message', workflow:packet}).length <= 60000;
-  }
-
-  function createWorkflowTracker() {
-    const databaseName = 'tpWorkflowQueueV1', maxAge = 14 * 86400000;
-    let initialized = false, dbPromise = null, broken = false, buffer = [], flushTimer = null;
-    let previousAt = 0, generation = 0, activeRequest = null, interval = null, serial = Promise.resolve();
-    let collector = null, configCheckedAt = 0, collectorExpires = 0, status = 'Afventer opsætning', dropped = 0;
-    let remoteStopped = false, logRequest = null;
-    let segment = '';
-    let sequence = 0;
-    const uuid = () => globalThis.crypto.randomUUID();
-    const enabled = () => {
-      try {
-        const local = localStorage.getItem(WORKFLOW_PREF);
-        if (local === 'false') return false;
-        return GM_getValue(WORKFLOW_PREF, true) === true;
-      } catch (_) { return false; }
-    };
-    function configured() { return collector?.enabled === true && collectorExpires > Date.now(); }
-    function paintConfiguration() {
-      if (remoteStopped) status = 'Deaktiveret centralt';
-      else if (!configured()) status = 'Afventer opsætning';
-      else if (['Afventer opsætning', 'Afventer forbindelse', 'Deaktiveret centralt'].includes(status)) {
-        status = 'Klar; sender automatisk højst én gang i timen';
-      }
-      paint();
-    }
-    function paint() {
-      const checkbox = document.getElementById('tpWorkflowEnabled');
-      if (checkbox) checkbox.checked = enabled();
-      const label = document.getElementById('tpWorkflowStatus');
-      if (label) label.textContent = !enabled() ? 'Slået fra' : broken ? 'Lokalt lager utilgængeligt' : status;
-    }
-    function fail() { broken = true; buffer = []; paint(); }
-    function open() {
-      if (broken) return Promise.resolve(null);
-      if (dbPromise) return dbPromise;
-      dbPromise = new Promise(resolve => {
-        let done = false;
-        const finish = db => { if (done) { db?.close(); return; } done = true; clearTimeout(timer); if (!db) fail(); resolve(db); };
-        const timer = setTimeout(() => finish(null), 3000);
-        try {
-          const request = indexedDB.open(databaseName, 3);
-          request.onupgradeneeded = () => {
-            for (const name of ['events', 'packets', 'logs']) {
-              if (!request.result.objectStoreNames.contains(name)) request.result.createObjectStore(name, {keyPath:'id'}).createIndex('at', 'at');
-            }
-            const events = request.transaction.objectStore('events');
-            // UUID order is random; retain per-page order when timestamps are equal.
-            if (!events.indexNames.contains('order')) events.createIndex('order', ['at', 'segment', 'step.n']);
-          };
-          request.onerror = request.onblocked = () => finish(null);
-          request.onsuccess = () => {
-            const db = request.result;
-            db.onversionchange = () => { db.close(); dbPromise = null; };
-            finish(db);
-          };
-        } catch (_) { finish(null); }
-      });
-      return dbPromise;
-    }
-    async function transact(mode, work) {
-      const db = await open();
-      if (!db) throw new Error('Workflow storage unavailable');
-      return new Promise((resolve, reject) => {
-        const tx = db.transaction(['events', 'packets', 'logs'], mode);
-        let value, done = false;
-        const finish = error => { if (done) return; done = true; clearTimeout(timer); error ? reject(error) : resolve(value); };
-        const timer = setTimeout(() => { try { tx.abort(); } catch (_) {} finish(new Error('Workflow storage timeout')); }, 3000);
-        tx.oncomplete = () => finish();
-        tx.onerror = tx.onabort = () => finish(new Error('Workflow storage unavailable'));
-        try { work(tx, result => { value = result; }); } catch (error) { try { tx.abort(); } catch (_) {} finish(error); }
-      });
-    }
-    function prune(store, maximum) {
-      const expired = store.index('at').openCursor(IDBKeyRange.upperBound(Date.now() - maxAge));
-      expired.onsuccess = () => {
-        const row = expired.result;
-        if (row) { row.delete(); row.continue(); return; }
-        const count = store.count();
-        count.onsuccess = () => {
-          let excess = count.result - maximum;
-          if (excess <= 0) return;
-          const oldest = store.index('at').openCursor();
-          oldest.onsuccess = () => { const item = oldest.result; if (item && excess-- > 0) { dropped++; item.delete(); item.continue(); } };
-        };
-      };
-    }
-    function flush() {
-      clearTimeout(flushTimer); flushTimer = null;
-      const rows = buffer.splice(0, 100), epoch = generation;
-      serial = serial.then(async () => {
-        if (!enabled() || epoch !== generation || broken) return;
-        await transact('readwrite', tx => {
-          if (!enabled() || epoch !== generation) return;
-          const store = tx.objectStore('events');
-          for (const row of rows) store.put(row);
-          prune(store, 2000); prune(tx.objectStore('packets'), 32);
-        });
-      }).catch(fail);
-      return serial;
-    }
-    function record(action, view = workflowView(location.href)) {
-      try {
-        if (!initialized || !enabled() || !configured() || broken || document.hidden
-            || !WORKFLOW_ACTIONS.includes(action) || !WORKFLOW_VIEWS.includes(view)) return;
-        const at = Date.now(), gap = previousAt ? at - previousAt : -1;
-        previousAt = at;
-        if (buffer.length >= 100 || sequence >= 1000000) { dropped++; return; }
-        if (!segment) segment = uuid();
-        buffer.push({id:uuid(), at, segment, version:TP_VERSION,
-          step:{a:action, v:view, s:segment, n:++sequence, g:gap < 0 ? 0 : gap < 5000 ? 1 : gap < 30000 ? 2 : gap < 120000 ? 3 : 4}});
-        if (!flushTimer) flushTimer = setTimeout(() => void flush(), 250);
-      } catch (_) { fail(); }
-    }
-    async function nextPacket() {
-      await flush();
-      return transact('readwrite', (tx, set) => {
-        const packets = tx.objectStore('packets'), existing = packets.index('at').openCursor();
-        existing.onsuccess = () => {
-          const row = existing.result;
-          if (row) {
-            if (!Number.isFinite(row.value.at) || row.value.at <= Date.now() - maxAge
-                || row.value.at > Date.now() + 60000 || !validateWorkflowPacket(row.value.packet)) { row.delete(); row.continue(); return; }
-            if (row.value.quarantined || row.value.attempts >= 3 || row.value.retryAt > Date.now()) { row.continue(); return; }
-            set(row.value.packet); return;
-          }
-          const events = tx.objectStore('events'), cursor = events.index('order').openCursor(), selected = [];
-          let day = '', version = '';
-          function save() {
-            if (!selected.length) return;
-            const packet = {schema:1, id:uuid(), day, version, steps:selected.map(item => item.step)};
-            if (validateWorkflowPacket(packet)) packets.put({id:packet.id, at:selected[0].at, packet});
-            for (const item of selected) events.delete(item.id);
-            if (validateWorkflowPacket(packet)) set(packet);
-          }
-          cursor.onsuccess = () => {
-            const item = cursor.result;
-            if (!item) { save(); return; }
-            const event = item.value;
-            if (!Number.isFinite(event.at) || event.at <= Date.now() - maxAge || event.at > Date.now() + 60000
-                || !validateWorkflowPacket({schema:1,id:event.id,day:'2026-01-01',version:event.version,steps:[event.step]})) {
-              item.delete(); item.continue(); return;
-            }
-            const eventDay = new Date(event.at).toISOString().slice(0, 10);
-            if (!selected.length) { day = eventDay; version = event.version; }
-            if (selected.length >= 500 || eventDay !== day || event.version !== version) { save(); return; }
-            selected.push(event); item.continue();
-          };
-        };
-      });
-    }
-    function reset() {
-      generation++; previousAt = 0; buffer = []; segment = ''; sequence = 0;
-      clearTimeout(flushTimer); flushTimer = null;
-      try { activeRequest?.abort(); } catch (_) {}
-      activeRequest = null;
-      logRequest?.abort(); logRequest = null;
-      serial = serial.then(() => transact('readwrite', tx => {
-        tx.objectStore('events').clear(); tx.objectStore('packets').clear(); tx.objectStore('logs').clear();
-      })).catch(fail);
-      paint(); return serial;
-    }
-    async function setEnabled(value) {
-      try {
-        GM_setValue(WORKFLOW_PREF, value === true);
-        localStorage.setItem(WORKFLOW_PREF, value === true ? 'true' : 'false');
-      } catch (_) { fail(); }
-      if (!value) await reset();
-      else { readConfig(); record('view'); }
-      paint();
-    }
-    // Deployment stays closed until a verified receiver configuration is available.
-    function validateConfig(value) {
-      if (!value || value.schema !== 1 || value.policy !== 'workflow-v1' || value.enabled !== true) return null;
-      try {
-        const url = new URL(value.url);
-        if (url.protocol !== 'https:' || url.username || url.password || url.hash
-            || url.hostname !== 'default5ba2afb43ff949bbbbec063d521acc.76.environment.api.powerplatform.com'
-            || url.pathname !== '/powerautomate/automations/direct/cu/29/workflows/fe2cae7e5732481daa988a5292a4fb26/triggers/manual/paths/invoke'
-            || !url.searchParams.get('sig')) return null;
-        if (value.salt !== undefined && !/^[a-f0-9]{64}$/.test(value.salt)) return null;
-        return {enabled:true, url:url.href, ...(value.salt ? {salt:value.salt} : {})};
-      } catch (_) { return null; }
-    }
-    async function refreshConfig() {
-      if (Date.now() - configCheckedAt < 900000) return;
-      configCheckedAt = Date.now();
-      const response = await gmRequest({url:spListBaseUrl() + "/items?$select=Enabled,SetupData&$filter="
-        + encodeURIComponent("Title eq 'WorkflowCollector'") + '&$top=2', headers:{Accept:'application/json;odata=nometadata'}});
-      const rows = JSON.parse(response.responseText).value;
-      if (!Array.isArray(rows)) throw new Error('Workflow configuration unavailable');
-      collector = Array.isArray(rows) && rows.length === 1 && rows[0].Enabled === true
-        ? validateConfig(JSON.parse(rows[0].SetupData)) : null;
-      collectorExpires = configCheckedAt + 1800000;
-      const disabled = rows.length === 1 && rows[0].Enabled === false;
-      GM_setValue(WORKFLOW_CONFIG, {checkedAt:configCheckedAt, value:collector, disabled});
-      if (disabled && !remoteStopped) { remoteStopped = true; await reset(); }
-      if (collector) remoteStopped = false;
-      paintConfiguration();
-    }
-    function readConfig() {
-      try {
-        const saved = GM_getValue(WORKFLOW_CONFIG, null);
-        if (saved?.disabled === true) {
-          status = 'Deaktiveret centralt';
-          if (!remoteStopped) { remoteStopped = true; void reset(); }
-        }
-        if (saved?.checkedAt > Date.now() - 1800000 && saved.checkedAt <= Date.now() + 60000) {
-          collector = saved.disabled !== true && saved.value?.enabled ? validateConfig({schema:1, policy:'workflow-v1', ...saved.value}) : null;
-          if (collector) remoteStopped = false;
-          collectorExpires = saved.checkedAt + 1800000;
-        }
-        else collector = null;
-      } catch (_) { collector = null; }
-      paintConfiguration();
-    }
-    function send(packet, epoch) {
-      return new Promise((resolve, reject) => {
-        let settled = false;
-        const finish = (error, response) => {
-          if (settled) return; settled = true; clearTimeout(timer); activeRequest = null;
-          if (error) reject(new Error('Workflow delivery unconfirmed')); else resolve(response);
-        };
-        const timer = setTimeout(() => { try { activeRequest?.abort(); } catch (_) {} finish(true); }, 15000);
-        if (!enabled() || epoch !== generation || !configured()) { finish(true); return; }
-        try {
-          activeRequest = GM_xmlhttpRequest({method:'POST', url:collector.url, anonymous:true, redirect:'error',
-            headers:{'Content-Type':'application/json'}, data:JSON.stringify({type:'message', workflow:packet}), timeout:15000,
-            onload:response => {
-              try {
-                if (response.status >= 400 && response.status < 500 && ![408, 425, 429].includes(response.status)) {
-                  finish(null, {rejected:true}); return;
-                }
-                if (response.status === 202) { finish(null, {accepted:true}); return; }
-                const receipt = JSON.parse(response.responseText);
-                if (response.status !== 200 || receipt.stored !== true || receipt.id !== packet.id) return finish(true);
-                finish(null, receipt);
-              } catch (_) { finish(true); }
-            }, onerror:() => finish(true), ontimeout:() => finish(true), onabort:() => finish(true)});
-        } catch (_) { finish(true); }
-      });
-    }
-    async function collectShiftLog() {
-      if (!initialized || !enabled() || !configured() || !collector.salt || broken || document.hidden || !navigator.locks?.request) return;
-      const source = workflowShiftSource(document, location.href);
-      if (!source) return;
-      try {
-        await navigator.locks.request('tpWorkflowLogV1', {ifAvailable:true}, async lock => {
-          if (!lock) return;
-          const epoch = generation, salt = collector.salt, key = await workflowSourceKey(source.order, salt);
-          if (!key || !initialized || !enabled() || !configured() || epoch !== generation) return;
-          const previous = await transact('readonly', (tx, set) => {
-            const request = tx.objectStore('logs').get(key); request.onsuccess = () => set(request.result);
-          });
-          if (previous?.at > Date.now() - WORKFLOW_SEND_MS && previous.at <= Date.now()) return;
-          const last = GM_getValue('tpWorkflowLastLogAtV1', 0);
-          if (last > Date.now() - 10000 && last <= Date.now()) return;
-          GM_setValue('tpWorkflowLastLogAtV1', Date.now());
-          const controller = new AbortController(); logRequest = controller;
-          const timer = setTimeout(() => controller.abort(), 8000);
-          let snapshot;
-          try {
-            const response = await fetch(source.url, {credentials:'same-origin', cache:'no-store', signal:controller.signal});
-            if (!response.ok) throw new Error('Workflow log unavailable');
-            const html = await response.text();
-            if (html.length > 1000000) throw new Error('Workflow log size limit');
-            snapshot = parseWorkflowShiftLog(new DOMParser().parseFromString(html, 'text/html'));
-          } finally { clearTimeout(timer); if (logRequest === controller) logRequest = null; }
-          const packet = await makeWorkflowSnapshot(source.order, snapshot, salt, TP_VERSION);
-          if (!initialized || !enabled() || !configured() || epoch !== generation) return;
-          if (!packet) { status = 'Vagtlog kunne ikke genkendes; intet udtræk gemt'; paint(); return; }
-          await transact('readwrite', tx => {
-            if (!initialized || !enabled() || !configured() || epoch !== generation) return;
-            if (previous?.packetId !== packet.id) {
-              const packets = tx.objectStore('packets'), request = packets.get(packet.id);
-              request.onsuccess = () => {
-                if (!request.result && initialized && enabled() && configured() && epoch === generation) {
-                  packets.put({id:packet.id, at:Date.now(), packet});
-                }
-              };
-            }
-            tx.objectStore('logs').put({id:key, at:Date.now(), packetId:packet.id});
-            prune(tx.objectStore('logs'), 200); prune(tx.objectStore('packets'), 32);
-          });
-        });
-      } catch (_) { status = 'Vagtlog afventer; øvrig registrering fortsætter'; paint(); }
-    }
-    async function tick() {
-      if (!enabled() || !initialized || broken || !navigator.locks?.request) return;
-      try {
-        await navigator.locks.request('tpWorkflowSendV1', {ifAvailable:true}, async lock => {
-          if (!lock || !enabled()) return;
-          const epoch = generation;
-          await transact('readwrite', tx => {
-            prune(tx.objectStore('events'), 2000); prune(tx.objectStore('packets'), 32); prune(tx.objectStore('logs'), 200);
-          });
-          readConfig();
-          // Only the elected tab fetches configuration. Logs are limited to visible working pages.
-          if (isLeader()) await refreshConfig();
-          if (!configured() || !enabled() || epoch !== generation) return;
-          await collectShiftLog();
-          const nextSend = GM_getValue('tpWorkflowNextSendAtV1', 0);
-          if (Number.isFinite(nextSend) && nextSend > Date.now() && nextSend <= Date.now() + WORKFLOW_SEND_MS) return;
-          const packet = await nextPacket();
-          if (!packet || !enabled() || epoch !== generation) return;
-          // The receiver deduplicates immutable packet IDs. Reserve before I/O so a crash cannot reset retries.
-          const attempt = await transact('readwrite', (tx, set) => {
-            const packets = tx.objectStore('packets'), request = packets.get(packet.id);
-            request.onsuccess = () => {
-              const row = request.result, count = row?.attempts ?? 0;
-              if (!row || !enabled() || epoch !== generation || row.quarantined || count >= 3 || row.retryAt > Date.now()) return;
-              if (!Number.isInteger(count) || count < 0) { row.quarantined = true; packets.put(row); return; }
-              row.attempts = count + 1;
-              row.retryAt = Date.now() + (row.attempts === 1 ? 1 : 3) * 86400000;
-              row.outcome = 'unknown';
-              row.quarantined = row.attempts >= 3;
-              packets.put(row); set(row.attempts);
-            };
-          });
-          if (!attempt || !enabled() || epoch !== generation) return;
-          GM_setValue('tpWorkflowNextSendAtV1', Date.now() + WORKFLOW_SEND_MS);
-          status = 'Sender opsummering'; paint();
-          const receipt = await send(packet, epoch).catch(() => ({unknown:true}));
-          if (!enabled() || epoch !== generation) return;
-          await transact('readwrite', tx => {
-            const packets = tx.objectStore('packets');
-            if (receipt.stored === true) { packets.delete(packet.id); return; }
-            const request = packets.get(packet.id);
-            request.onsuccess = () => {
-              const row = request.result;
-              if (row) {
-                row.outcome = receipt.rejected ? 'rejected' : receipt.accepted ? 'accepted' : 'unknown';
-                if (receipt.rejected) row.quarantined = true;
-                packets.put(row);
-              }
-            };
-          });
-          status = receipt.stored ? 'Seneste opsummering gemt'
-            : receipt.rejected ? 'Indsendelse afvist; lokal kopi tilbageholdt uden nye forsøg'
-            : receipt.accepted ? 'Modtaget til behandling; lokal kopi beholdes'
-            : attempt >= 3 ? 'Levering ukendt; lokal kopi tilbageholdt uden nye forsøg'
-            : 'Indsendelse afventer; levering ukendt, lokal kopi beholdes';
-          paint();
-        });
-      } catch (_) { status = 'Indsendelse afventer; data beholdes lokalt'; paint(); }
-    }
-    function onClick(event) { if (event.isTrusted) { const action = workflowAction(event.target); if (action) record(action); } }
-    function onChange(event) {
-      if (event.isTrusted && workflowView(location.href) === 'booking'
-          && event.target?.matches?.('#kunde_type_select_input, #container_bookingfiltre input[type="checkbox"]')) record('filter-change');
-    }
-    function onStorage(event) {
-      if (event.key === WORKFLOW_PREF) {
-        if (!enabled()) void reset();
-        paint();
-      }
-    }
-    function onPageHide() { void flush(); }
-    function init() {
-      if (initialized) return;
-      initialized = true; readConfig();
-      document.addEventListener('click', onClick, true);
-      document.addEventListener('change', onChange, true);
-      window.addEventListener('storage', onStorage);
-      window.addEventListener('pagehide', onPageHide);
-      interval = setInterval(() => { readConfig(); void tick(); }, 600000);
-      if (!GM_getValue('tpWorkflowNextSendAtV1', 0)) GM_setValue('tpWorkflowNextSendAtV1', Date.now() + WORKFLOW_SEND_MS);
-      if (!enabled()) { void reset(); return; }
-      record('view');
-      void collectShiftLog();
-      if (!configured() && enabled() && isLeader()) {
-        void refreshConfig().then(() => { record('view'); void collectShiftLog(); }).catch(() => { status = 'Afventer forbindelse'; paint(); });
-      }
-    }
-    async function report() {
-      await flush();
-      return transact('readonly', (tx, set) => {
-        const events = tx.objectStore('events').getAll(), packets = tx.objectStore('packets').getAll();
-        packets.onsuccess = () => set({events:events.result, packets:packets.result, dropped});
-      });
-    }
-    function menu(parent) {
-      if (parent.querySelector('#tpWorkflowSection')) return;
-      const section = document.createElement('div'); section.id = 'tpWorkflowSection';
-      section.style.cssText = 'border-top:1px solid #eee;margin-top:10px;padding-top:8px;font-size:12px';
-      section.innerHTML = '<label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="tpWorkflowEnabled">Hjælp til udvikling</label>'
-        + '<div id="tpWorkflowStatus" role="status" style="margin-top:4px;font-size:11px;color:#666"></div>'
-        + '<button type="button" id="tpWorkflowInfo" class="tp-diagnostic-button" style="margin-top:6px">Om registreringen</button>';
-      parent.appendChild(section);
-      section.querySelector('input').addEventListener('change', event => { void setEnabled(event.target.checked); });
-      section.querySelector('button').addEventListener('click', show);
-      paint();
-    }
-    function show() {
-      document.getElementById('tpWorkflowDialog')?.remove();
-      const dialog = document.createElement('dialog'); dialog.id = 'tpWorkflowDialog';
-      dialog.style.cssText = 'box-sizing:border-box;width:360px;max-width:calc(100vw - 24px);max-height:80vh;overflow:auto;border:1px solid #bbb;border-radius:6px;padding:16px;font:13px/1.5 Arial,sans-serif;color:#333;background:#fff';
-      dialog.innerHTML = '<h3 style="font-size:15px;margin:0 0 10px">Hjælp til udvikling</h3>'
-        + '<p>Formål: færre klik og bedre arbejdsgange. Kendte handlinger og rækkefølger registreres, ikke tastetryk, navne, numre eller beskedtekst. Klik er ikke bevis for en gennemført handling.</p>'
-        + '<p>For besøgte enkeltvagter læses udvalgte ændringslogfelter: uddannelse, kendte kompetencer og om kommentarfelter er udfyldt eller ændret. Teksten gemmes ikke. Logudtræk er øjebliksbilleder, ikke en komplet optælling af handlinger.</p>'
-        + '<p>Opsummeringer sendes højst én gang i timen til Daniels private arbejdsliste i SharePoint. En accepteret indsendelse beviser ikke, at data er gemt. Data er ikke garanteret anonyme; tjenestens administratorer kan have særlig adgang.</p>'
-        + '<p>Lokalt beholdes højst 2.000 handlinger og 32 pakker i op til 14 dage. Den private liste ryddes dagligt for poster ældre end 14 dage. SharePoints papirkurv og organisationens opbevaringsregler kan bevare kopier længere. Fravalg stopper indsendelse og rydder den lokale kø; allerede afsendte data trækkes ikke tilbage.</p>'
-        + '<p id="tpWorkflowQueueCount" role="status">Kontrollerer lokal kø...</p>'
-        + '<button type="button" class="tp-diagnostic-button">Luk</button>';
-      dialog.querySelector('button').onclick = () => dialog.close();
-      dialog.addEventListener('close', () => dialog.remove());
-      document.body.appendChild(dialog); dialog.showModal();
-      void report().then(result => {
-        const held = result.packets.filter(row => row.quarantined || row.attempts >= 3).length;
-        dialog.querySelector('#tpWorkflowQueueCount').textContent = result.events.length + ' handlinger og ' + (result.packets.length - held) + ' pakker afventer. '
-          + held + ' pakker tilbageholdt uden nye forsøg. ' + result.dropped + ' poster udeladt ved kapacitetsgrænsen.';
-      }).catch(() => { dialog.querySelector('#tpWorkflowQueueCount').textContent = 'Den lokale kø kunne ikke læses.'; });
-    }
-    return Object.freeze({init, menu, paint, show, record, enabled, setEnabled, flush, nextPacket, report, tick, validateConfig, collectShiftLog,
-      stop:() => {
-        clearInterval(interval); void flush(); initialized = false;
-        document.removeEventListener('click', onClick, true);
-        document.removeEventListener('change', onChange, true);
-        window.removeEventListener('storage', onStorage);
-        window.removeEventListener('pagehide', onPageHide);
-        try { activeRequest?.abort(); } catch (_) {}
-        logRequest?.abort();
-      }});
-  }
-
-  const workflowTracker = createWorkflowTracker();
   const ipnordicGuideConfigs = new WeakMap();
 
   function resetIPnordicGuideTest(backdrop) {
@@ -9997,12 +9294,21 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
         '<div style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">TP Notifikationer</div>' +
         '<span id="tpPollingHealth" role="status" style="width:10px;flex:0 0 10px;text-align:center;font-weight:bold">!</span>' +
         '<div style="margin-left:auto;display:flex;align-items:center;gap:6px">' +
-          '<button id="tpHandoverBtn" type="button" title="Overlevering" aria-label="Overlevering" aria-haspopup="dialog" aria-expanded="false" style="width:24px;height:22px;line-height:20px;text-align:center;background:#fff;border:1px solid #ccc;border-radius:4px;cursor:pointer;padding:0;font-size:15px">&#9993;</button>' +
-          '<button id="tpGearBtn" type="button" title="Indstillinger" aria-label="Indstillinger" style="width:22px;height:22px;line-height:20px;text-align:center;background:#fff;border:1px solid #ccc;border-radius:50%;box-shadow:0 4px 12px rgba(0,0,0,.18);cursor:pointer;padding:0;user-select:none">⚙</button>' +
-          '<button id="tpCollapseBtn" type="button" title="Minimer TP Notifikationer" aria-label="Minimer TP Notifikationer" aria-expanded="true" style="width:22px;height:22px;line-height:19px;text-align:center;background:#fff;border:1px solid #ccc;border-radius:3px;cursor:pointer;padding:0;user-select:none;font-size:16px">&#8722;</button>' +
+          '<button id="tpHandoverBtn" type="button" title="Overlevering" aria-label="Overlevering" aria-haspopup="dialog" aria-expanded="false">' +
+            '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="4.5" width="19" height="15" rx="2.5"/><path d="m3 6 9 7 9-7"/></svg>' +
+          '</button>' +
+          '<button id="tpGearBtn" type="button" title="Indstillinger" aria-label="Indstillinger" aria-haspopup="dialog" aria-expanded="false">' +
+            '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.6 2h4.8l.5 2.5 2 .9 2.2-1.3 2.6 4.3-2.1 1.8v3.6l2.1 1.8-2.6 4.3-2.2-1.3-2 .9-.5 2.5H9.6l-.5-2.5-2-.9-2.2 1.3-2.6-4.3 2.1-1.8v-3.6L2.3 8.4l2.6-4.3 2.2 1.3 2-.9z"/><circle cx="12" cy="12" r="3.5"/></svg>' +
+            '<span id="tpUpdateBadge" hidden aria-hidden="true"><svg viewBox="0 0 16 16"><path d="M8 13V3m-4.5 4.5L8 3l4.5 4.5"/></svg></span>' +
+          '</button>' +
+          '<button id="tpCollapseBtn" type="button" title="Minimer TP Notifikationer" aria-label="Minimer TP Notifikationer" aria-expanded="true">&#8722;</button>' +
         '</div>' +
       '</div>' +
       '<div id="tpPanelBody">' +
+      '<div id="tpUpdateBar" hidden>' +
+        '<span role="status"></span>' +
+        '<a id="tpUpdateQuick" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">Opdatér ↗</a>' +
+      '</div>' +
       '<div style="display:flex;align-items:center;gap:6px;margin:2px 0;white-space:nowrap">' +
         '<label style="display:flex;align-items:center;gap:6px;min-width:0"><input type="checkbox" id="tpEnableMsg"> <span>Besked</span></label>' +
         '<span id="tpMsgCountBadge" style="display:flex;align-items:center;justify-content:center;margin-left:auto;min-width:18px;text-align:center;padding:1px 6px;border-radius:999px;background:#f0f0f0;border:1px solid #e3e3e3;font-size:11px">0</span>' +
@@ -10027,6 +9333,73 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
       '</div>' +
       '</div>';
 
+    const styles=document.createElement('style');
+    styles.textContent=`
+      #tpHeader button{
+        display:inline-grid;place-items:center;position:relative;box-sizing:border-box;overflow:visible;
+        flex:none;width:26px;height:24px;padding:0;margin:0;border:1px solid #c9d6de;border-radius:5px;
+        background:#fff;color:#163f58;cursor:pointer;box-shadow:none;font:17px/1 "Segoe UI",Arial,sans-serif;
+      }
+      #tpHeader button:hover,#tpGearBtn[aria-expanded=true],#tpHandoverBtn[aria-expanded=true]{background:#e8f3fa}
+      #tpHeader button:focus-visible,#tpMenu :focus-visible{outline:2px solid #2886bd;outline-offset:1px}
+      #tpHeader button>svg,#tpUpdateBadge svg{width:16px;height:16px;fill:none;stroke:currentColor;
+        stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round;pointer-events:none}
+      #tpUpdateBadge[hidden],#tpMenu [hidden],#tpUpdateBar[hidden],#tpUpdateQuick[hidden]{display:none!important}
+      #tpUpdateBar{display:flex;align-items:center;justify-content:space-between;gap:6px;max-width:230px;
+        margin:8px 0;padding:6px 7px;border-radius:6px;background:#eaf5fc;color:#12547a;
+        text-align:left;font:600 12px/1.35 "Segoe UI",Arial,sans-serif}
+      #tpUpdateQuick{padding:5px 8px;flex:none;color:white;background:#12547a;border-radius:5px;
+        font:600 12px/1.35 "Segoe UI",Arial,sans-serif;text-decoration:none}
+      #tpUpdateQuick:hover{background:#0b4060}
+      #tpUpdateQuick:focus-visible{outline:2px solid #2886bd;outline-offset:1px}
+      #tpUpdateBadge{position:absolute;top:-8px;right:-5px;display:grid;place-items:center;width:16px;height:16px;
+        background:#12639a;color:#fff;box-shadow:0 0 0 1px #fff;border-radius:50%;pointer-events:none}
+      #tpUpdateBadge svg{width:13px;height:13px;stroke-width:2.2}
+      #tpMenu{
+        --ink:#163249;--blue:#12547a;--muted:#52697b;--stroke:#dbe4ea;
+        position:fixed;z-index:2147483647;box-sizing:border-box;width:min(410px,100vw - 16px);
+        margin:0;padding:0;overflow:auto;overscroll-behavior:contain;color:var(--ink);background:#fff;text-align:left;
+        border:1px solid #d5dfe6;border-radius:11px;box-shadow:0 6px 26px #203c5026;overflow-wrap:anywhere;
+        font:14px/1.45 "Segoe UI",Arial,sans-serif;
+        & *{box-sizing:border-box;font-family:inherit}
+        & header,& .tpPrefRow{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+        & header{position:sticky;top:0;z-index:1;justify-content:space-between;font-size:18px;font-weight:700;
+          background:white;padding:10px 14px 10px 18px;border-bottom:1px solid var(--stroke)}
+        & section{padding:14px 18px;margin:0}
+        & section+section{border-top:1px solid var(--stroke)}
+        & h3{margin:0;color:var(--ink);font:700 15px/1.4 "Segoe UI",Arial,sans-serif}
+        & p,& small{display:block;color:var(--muted);margin:0;font:13px/1.45 "Segoe UI",Arial,sans-serif}
+        & a,& summary{cursor:pointer;color:var(--blue);text-decoration:none;font-size:13px;font-weight:600}
+        & a:hover,& summary:hover{text-decoration:underline}
+        & button,& #tpInstallUpdate,& input[type=password]{float:none;max-width:100%;width:auto;height:auto;
+          margin:0;min-height:34px;padding:5px 10px;display:inline-flex;align-items:center;justify-content:center;
+          border-radius:6px;border:1px solid #c9d6de;background:white;box-shadow:none;white-space:normal;
+          cursor:pointer;color:var(--blue);font:550 14px/1.4 "Segoe UI",Arial,sans-serif}
+        & button:hover:not(:disabled){background:#e8f3fa}
+        & button:disabled{opacity:.6;cursor:default}
+        & #tpMenuClose{font-size:20px;line-height:1;min-height:30px;width:30px;border:0;padding:0;color:var(--muted)}
+        & #tpInstallUpdate,& #tpSaveUserKeyMenu{color:white;background:var(--blue);border-color:var(--blue);text-decoration:none}
+        & #tpInstallUpdate:hover,& #tpSaveUserKeyMenu:hover{background:#0b4060}
+        & #tpInstallUpdate{margin-top:9px}
+        & #tpUserKeyForm{display:flex;flex:1 1 100%;min-width:0;max-width:100%;gap:8px;margin:0}
+        & input[type=password]{min-width:0;flex:1;cursor:text}
+        & input[type=checkbox]{margin:0;accent-color:var(--blue);width:15px;height:15px}
+        & .tpPrefSpace{justify-content:space-between}
+        & .tpPrefActions{margin-top:9px}
+        & .tpPrefLabel{font-size:13px;gap:4px 7px;cursor:pointer;margin-top:8px}
+        & details{margin-top:9px}
+        & details p{margin-top:6px}
+        & #tpUpdateSection{background:#f6f9fb}
+        & #tpUpdateSection[data-action=true]{background:#eaf5fc}
+        & #tpUpdateSection[data-state=current] #tpUpdateStatus{color:#176247}
+        & #tpUpdateSection[data-state=error] #tpUpdateStatus{color:#943b17}
+        & #tpUpdateStatus{font-size:15px;color:var(--blue);font-weight:700;line-height:1.35}
+        & #tpCheckUpdate{flex:none}
+        & #tpWeeklyStatus[data-state=current],& #tpWeeklyStatus[data-state=published]{color:#176247}
+        & .tpPrefWeek p{margin-top:4px}
+        @media(max-width:375px){& section{padding:12px}& header{padding:8px 10px 8px 12px}}
+      }`;
+    document.head.append(styles);
     document.body.appendChild(panel);
     const handover=createHandoverDependencies();
     const envelope=panel.querySelector('#tpHandoverBtn');
@@ -10036,8 +9409,44 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
     });
     initIPnordicSetupGuide(panel);
     const gearButton = panel.querySelector('#tpGearBtn');
+    const updateBar=panel.querySelector('#tpUpdateBar');
+    const quickUpdate=updateBar.querySelector('#tpUpdateQuick');
+    quickUpdate.href=SCRIPT_RAW_URL;
     let menu = null;
     let cleanupMenuListeners = () => {};
+    let updateState={state:'idle',version:TP_VERSION,latest:''};
+    const updater=createUpdateNotice(paintUpdate);
+    function paintUpdate(info) {
+      updateState=info;
+      const {state,version,latest}=info;
+      const reload=state==='reload', available=state==='available'||(!!latest && ['checking','error'].includes(state));
+      const badge=gearButton.querySelector('#tpUpdateBadge');
+      badge.hidden=!available && !reload;
+      updateBar.hidden=badge.hidden;
+      quickUpdate.hidden=!available;
+      updateBar.querySelector('span').textContent=reload?'Gem dit arbejde, og genindlæs fanen for at bruge '+latest+'.':
+        available?'Ny version '+latest:'';
+      gearButton.title=reload?'Indstillinger · Genindlæs for at bruge '+latest:
+        available?'Indstillinger · Ny opdatering '+latest:'Indstillinger';
+      gearButton.setAttribute('aria-label',gearButton.title);
+      if (!menu) return;
+      const section=menu.querySelector('#tpUpdateSection');
+      section.dataset.state=state;
+      section.dataset.action=String(!badge.hidden);
+      const status=menu.querySelector('#tpUpdateStatus');
+      status.textContent={
+        idle:'Opdateringer',checking:'Søger efter opdateringer …',current:'Du har nyeste version',
+        ahead:'Denne fane er foran udgivelsen',available:'Ny version '+latest,
+        reload:'Version '+latest+' er klar',error:'Kunne ikke tjekke for opdateringer'
+      }[state];
+      const hint=menu.querySelector('#tpUpdateHint');
+      hint.textContent=reload?'Gem dine rettelser, og genindlæs fanen.':
+        available?((state==='error'?'Senest fundet '+latest+'. ':'')+'Bekræft i Tampermonkey. Gem dine rettelser, og genindlæs fanen.'):'';
+      hint.hidden=!hint.textContent;
+      menu.querySelector('#tpInstallUpdate').hidden=!available;
+      menu.querySelector('#tpCheckUpdate').disabled=state==='checking';
+      menu.querySelector('#tpActiveVersion').textContent='Denne fane · '+version;
+    }
 
     function closeUserKeyEditor() {
       const form = menu.querySelector('#tpUserKeyForm');
@@ -10058,10 +9467,9 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
       const form = document.createElement('form');
       form.id = 'tpUserKeyForm';
       form.autocomplete = 'off';
-      form.style.cssText = 'width:100%;margin:0';
       form.innerHTML =
-        '<input id="tpUserKeyMenu" type="password" autocomplete="new-password" aria-label="Ny USER-token" placeholder="Ny USER-token" style="width:100%;box-sizing:border-box;padding:6px;border:1px solid #ccc;border-radius:6px">' +
-        '<button id="tpSaveUserKeyMenu" type="button" style="margin-top:6px;padding:6px 8px;border:1px solid #ccc;border-radius:6px;background:#fff;cursor:pointer">Gem</button>';
+        '<input id="tpUserKeyMenu" type="password" autocomplete="new-password" aria-label="Ny USER-token" placeholder="Ny USER-token">' +
+        '<button id="tpSaveUserKeyMenu" type="button">Gem</button>';
       const input = form.querySelector('#tpUserKeyMenu');
       function saveUserKey() {
         const value = String(input.value || '').trim();
@@ -10095,55 +9503,59 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
       if (menu) return menu;
       menu = document.createElement('div');
       menu.id = 'tpMenu';
-      Object.assign(menu.style, {
-        position: 'fixed',
-        zIndex: 2147483647,
-        background: '#fff',
-        border: '1px solid #ccc',
-        borderRadius: '8px',
-        boxShadow: '0 10px 28px rgba(0,0,0,.20)',
-        padding: '10px',
-        boxSizing: 'border-box',
-        width: '320px',
-        maxWidth: 'calc(100vw - 16px)',
-        maxHeight: '70vh',
-        overflow: 'auto',
-        display: 'none'
-      });
-
-      menu.innerHTML =
-        '<div style="font-weight:700;margin-bottom:6px">Indstillinger</div>' +
-        '<div style="margin-bottom:10px">' +
-          '<div style="font-weight:600;margin-bottom:4px">Pushover USER-token</div>' +
-          '<div style="margin-top:6px;display:flex;gap:6px;align-items:center;flex-wrap:wrap">' +
-            '<button id="tpEditUserKeyMenu" type="button" style="padding:6px 8px;border:1px solid #ccc;border-radius:6px;background:#fff;cursor:pointer">Angiv USER-token</button>' +
-            '<a href="https://pushover.net/" target="_blank" rel="noopener" style="color:#06c;text-decoration:none">Guide</a>' +
-          '</div>' +
-        '</div>' +
-        '<div style="border-top:1px solid #eee;margin:10px 0"></div>' +
-        '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
-          '<button id="tpTestPushover" type="button" style="padding:6px 8px;border:1px solid #ccc;border-radius:6px;background:#fff;cursor:pointer">Test Pushover</button>' +
-          '<button id="tpCheckUpdate" type="button" style="padding:6px 8px;border:1px solid #ccc;border-radius:6px;background:#fff;cursor:pointer">Tjek update</button>' +
-        '</div>' +
-        '<div style="border-top:1px solid #eee;margin:10px 0"></div>' +
-        '<div style="font-weight:600;margin-bottom:6px">Diagnose</div>' +
-        '<label style="display:flex;align-items:center;gap:6px;font-size:12px"><input id="tpDiagDetail" type="checkbox">Detaljeret log i 15 minutter</label>' +
-        '<div id="tpDiagStatus" role="status" style="margin:5px 0 8px;font-size:11px;color:#666"></div>' +
-        '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
-          '<button id="tpDiagShow" type="button" class="tp-diagnostic-button">Se log</button>' +
-          '<button id="tpEventJournalShow" type="button" class="tp-diagnostic-button">Hændelser (7 dage)</button>' +
-          '<button id="tpDiagDownload" type="button" class="tp-diagnostic-button">Hent rapport</button>' +
-          '<button id="tpDiagSharing" type="button" class="tp-diagnostic-button">Privat deling</button>' +
-        '</div>' +
-        '<div id="tpDiagSharingStatus" style="margin-top:6px;font-size:11px;color:#666"></div>' +
-        '<div style="font-size:11px;margin-top:8px">Ugerapport · <span id="tpWeeklyStatus"></span></div>' +
-        '<div style="font-size:11px;color:#555">Vagter og annulleringsnotater gemmes automatisk i Vikarkonsulenternes SharePoint.</div>' +
-        '<div style="margin-top:8px;font-size:11px;color:#666">Version: ' + TP_VERSION + '</div>';
+      menu.style.display='none';
+      menu.setAttribute('role','dialog');
+      menu.setAttribute('aria-labelledby','tpMenuTitle');
+      gearButton.setAttribute('aria-controls',menu.id);
+      menu.innerHTML=`
+        <header><span id="tpMenuTitle">Indstillinger</span><button type="button" id="tpMenuClose" aria-label="Luk indstillinger">×</button></header>
+        <section id="tpUpdateSection">
+          <div class="tpPrefRow tpPrefSpace">
+            <div role="status"><div id="tpUpdateStatus"></div><small id="tpActiveVersion"></small></div>
+            <button type="button" id="tpCheckUpdate" aria-label="Tjek for opdateringer">Tjek nu</button>
+          </div>
+          <div class="tpPrefRow">
+            <a id="tpInstallUpdate" class="tpPrefActions" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" hidden>Opdatér i Tampermonkey ↗</a>
+          </div>
+          <p class="tpPrefActions" id="tpUpdateHint" hidden></p>
+          <details>
+            <summary>Automatiske opdateringer</summary>
+            <p>Åbn Tampermonkey → Kontrolpanel → Indstillinger. Vælg et interval for opdateringstjek, og kontrollér <strong>Automatisk installation</strong> under scriptopdateringer. Indstillingen kan gælde flere scripts.</p>
+            <p>Gem dit arbejde, før du genindlæser en åben Temponizer-fane.</p>
+          </details>
+        </section>
+        <section>
+          <div class="tpPrefRow tpPrefSpace">
+            <h3>Pushover</h3><a href="https://pushover.net/" target="_blank" rel="noopener noreferrer">Guide ↗</a>
+          </div>
+          <div class="tpPrefRow tpPrefActions">
+            <button id="tpEditUserKeyMenu" type="button">Angiv USER-token</button>
+            <button id="tpTestPushover" type="button">Test Pushover</button>
+          </div>
+        </section>
+        <section>
+          <div class="tpPrefRow tpPrefSpace"><h3>Diagnose</h3><small id="tpDiagStatus" role="status"></small></div>
+          <label class="tpPrefRow tpPrefLabel"><input id="tpDiagDetail" type="checkbox">Detaljeret log i 15 minutter</label>
+          <div class="tpPrefRow tpPrefActions">
+            <button id="tpDiagShow" type="button">Se log</button>
+            <button id="tpEventJournalShow" type="button">Hændelser (7 dage)</button>
+            <button id="tpDiagDownload" type="button">Hent rapport</button>
+          </div>
+          <div class="tpPrefRow tpPrefActions">
+            <button id="tpDiagSharing" type="button">Privat deling</button><small id="tpDiagSharingStatus"></small>
+          </div>
+        </section>
+        <section class="tpPrefWeek">
+          <div class="tpPrefRow tpPrefSpace"><h3>Ugerapport</h3><small id="tpWeeklyStatus"></small></div>
+          <p>Vagter og annulleringsnotater gemmes automatisk i Vikarkonsulenternes SharePoint.</p>
+        </section>`;
+      menu.querySelector('#tpInstallUpdate').href=SCRIPT_RAW_URL;
+      menu.querySelector('#tpCheckUpdate').addEventListener('click',()=>{void updater.check();});
+      menu.querySelector('#tpMenuClose').addEventListener('click',()=>{closeMenu();gearButton.focus();});
+      paintUpdate(updateState);
 
       document.body.appendChild(menu);
       showWeeklyStatus(weeklyStatus);
-      initContactSyncMenu(menu);
-      workflowTracker.menu(menu);
       menu.querySelector('#tpDiagDetail').addEventListener('change', event => diagnostics.detail(event.target.checked));
       menu.querySelector('#tpDiagShow').addEventListener('click', () => { toggleMenu(false); diagnostics.show(); });
       menu.querySelector('#tpEventJournalShow').addEventListener('click', () => {toggleMenu(false);void eventJournal.show();});
@@ -10156,60 +9568,22 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
         tpTestPushoverBoth();
         toggleMenu(false);
       });
-      menu.querySelector('#tpCheckUpdate').addEventListener('click', async () => {
-        try {
-          const raw = await gmGET(SCRIPT_RAW_URL + '?t=' + Date.now());
-          const match = raw.match(/@version\s+([0-9.]+)/);
-          if (!match) {
-            showToast('Kunne ikke læse remote version.');
-            return;
-          }
-          const remote = match[1];
-          const comparison = compareVersions(remote, TP_VERSION);
-          if (comparison === 0) {
-            showToast('Du kører allerede nyeste version (' + remote + ').');
-          } else if (comparison > 0) {
-            showToast('Ny version tilgængelig: ' + remote + ' (du kører ' + TP_VERSION + '). Åbner…');
-            window.open(SCRIPT_RAW_URL, '_blank', 'noopener');
-          } else {
-            showToast('Din version ' + TP_VERSION + ' er nyere end den offentliggjorte ' + remote + '.');
-          }
-        } catch (error) {
-          console.warn('[TP][UPDATE]', error);
-          showToast('Update-tjek fejlede.');
-        }
-      });
       return menu;
     }
 
     function positionMenu(element) {
-      const panelRect = panel.getBoundingClientRect();
-      const width = Math.min(element.offsetWidth || 320, window.innerWidth - 16);
-      const height = Math.min(element.offsetHeight || 260, Math.floor(window.innerHeight * .7));
-      let top = panelRect.top - height - 10;
-      let below = false;
-      if (top < 8) {
-        top = panelRect.bottom + 8;
-        below = true;
-      }
-      let left = panelRect.right - width;
-      if (left < 8) left = 8;
-      if (left + width > window.innerWidth - 8) left = window.innerWidth - 8 - width;
-      if (below && top + height > window.innerHeight - 8) {
-        top = Math.max(8, window.innerHeight - 8 - height);
-      }
-      Object.assign(element.style, {
-        left: left + 'px',
-        top: top + 'px',
-        right: 'auto',
-        bottom: 'auto',
-        display: 'block'
-      });
+      const panelRect=panel.getBoundingClientRect();
+      const bottom=Math.max(8,Math.min(window.innerHeight-80,window.innerHeight-panelRect.top+10));
+      element.style.bottom=bottom+'px';
+      element.style.right=Math.max(8,window.innerWidth-panelRect.right)+'px';
+      element.style.maxHeight=Math.max(72,window.innerHeight-bottom-8)+'px';
     }
 
     function closeMenu() {
       if (!menu) return;
       menu.style.display = 'none';
+      gearButton.setAttribute('aria-expanded','false');
+      menu.querySelector('details').open=false;
       closeUserKeyEditor();
       cleanupMenuListeners();
       cleanupMenuListeners = () => {};
@@ -10218,24 +9592,25 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
     function toggleMenu(show) {
       if (show === false || menu?.style.display === 'block') return closeMenu();
       const element = buildMenu();
+      updater.sync();
+      gearButton.setAttribute('aria-expanded','true');
       element.style.display = 'block';
-      element.style.visibility = 'hidden';
+      element.scrollTop=0;
       closeUserKeyEditor();
-      paintContactSyncUI();
-      workflowTracker.paint();
       positionMenu(element);
-      element.style.visibility = 'visible';
-      ensureFullyVisible(element);
+      element.querySelector('#tpMenuClose').focus({preventScroll:true});
       diagnostics.paint();
       diagnosticSharing.paint();
       const outside = event => {
         if (element.style.display !== 'block') return closeMenu();
-        if (element.contains(event.target) || event.target === gearButton) return;
+        if (element.contains(event.target) || gearButton.contains(event.target)) return;
         closeMenu();
       };
       const escape = event => {
         if (event.key !== 'Escape') return;
+        event.stopPropagation();
         closeMenu();
+        gearButton.focus();
       };
       cleanupMenuListeners = () => {
         document.removeEventListener('mousedown', outside, true);
@@ -10256,7 +9631,10 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
       pinPanelBottomRight(panel);
       if (menu?.style.display === 'block') positionMenu(menu);
     });
-    if (typeof ResizeObserver === 'function') new ResizeObserver(() => pinPanelBottomRight(panel)).observe(panel);
+    if (typeof ResizeObserver === 'function') new ResizeObserver(() => {
+      pinPanelBottomRight(panel);
+      if (menu?.style.display === 'block') positionMenu(menu);
+    }).observe(panel);
 
     const messageCheckbox = panel.querySelector('#tpEnableMsg');
     const interestCheckbox = panel.querySelector('#tpEnableInt');
@@ -10290,26 +9668,7 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
       }
     });
     setInterval(paintPollingHealth, 30000);
-  }
-
-  function ensureFullyVisible(element, margin = 8) {
-    if (!element) return;
-    const rect = element.getBoundingClientRect();
-    let left = rect.left;
-    let top = rect.top;
-    if (left < margin) left = margin;
-    if (top < margin) top = margin;
-    if (left + rect.width > window.innerWidth - margin) {
-      left = Math.max(margin, window.innerWidth - margin - rect.width);
-    }
-    if (top + rect.height > window.innerHeight - margin) {
-      top = Math.max(margin, window.innerHeight - margin - rect.height);
-    }
-    element.style.position = 'fixed';
-    element.style.left = left + 'px';
-    element.style.top = top + 'px';
-    element.style.right = 'auto';
-    element.style.bottom = 'auto';
+    updater.start();
   }
   // SMS-blokken er bevidst bevaret tæt på den fungerende 7.11.9-version.
   function hasDisplayBlock(element) {
@@ -13715,7 +13074,6 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
       icon.src = 'images/phone_accept.png';
       icon.alt = 'Opkald registreret';
       phoneDiv.replaceChildren(icon);
-      runtimeGuard.run('workflow', () => workflowTracker.record('registration-saved'));
     } catch (_) {
       showToast('Registreringen kunne ikke bekræftes. Kontrollér via telefonikonet før du prøver igen.');
     } finally {
@@ -13885,9 +13243,7 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
     runtimeGuard.run('hover', initWorkerProfileHover);
     runtimeGuard.run('quick', initQuickNoAnswer);
     startPolling();
-    runtimeGuard.run('contacts', initWorkerContactSync);
     runtimeGuard.run('sharing', () => diagnosticSharing.init());
-    runtimeGuard.run('workflow', () => workflowTracker.init());
     paintRuntimeWarning();
   }
   const TEST_API = Object.freeze({
@@ -13909,20 +13265,7 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
     openAnnualAuthorizationUI,
     initAnnualAuthorization,
     createRuntimeSupervisor,
-    createWorkflowTracker,
-    workflowTracker,
-    validateWorkflowPacket,
-    workflowAction,
-    workflowView,
-    parseWorkflowShiftLog,
     runtimeGuard,
-    normalizeContactPhone,
-    validateContactSnapshot,
-    parseActiveContactListHTML,
-    assertContactSnapshotChange,
-    syncWorkerContacts,
-    contactSyncEnabled,
-    initContactSyncMenu,
     diagnostics,
     eventJournal,
     diagnosticSharing,
