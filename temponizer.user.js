@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Temponizer -> Pushover + Toast + Mail + SMS + Quick "Intet Svar" (AjourCare)
 // @namespace    ajourcare.dk
-// @version      7.14.53
+// @version      7.14.54
 // @description  Notifikation ved nye indgaaende vikarbeskeder, interesse og IPnordic-opkald, Pushover/Toast, Mail-status, SMS, hurtig telefonregistrering, vikaroverblik og autorisationskontrol.
 // @match        https://ajourcare.temponizer.dk/*
 // @grant        GM_xmlhttpRequest
@@ -25,7 +25,7 @@
 
 (() => {
   'use strict';
-  const TP_VERSION = '7.14.53';
+  const TP_VERSION = '7.14.54';
   const IS_TEST = globalThis.__TP_TEST_MODE__ === true;
 
   const PUSHOVER_CONFIG_KEY = 'tpPushoverAppConfigV1';
@@ -5504,6 +5504,17 @@
     return new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Copenhagen'}).format(new Date(time).getTime()-3600000);
   }
 
+  // The validated day lists parents before replies. Propagate completion down
+  // the thread without removing anything from the shared day or its archive.
+  function handoverMailNotes(notes) {
+    const finished=new Set();
+    return notes.filter(note=>{
+      if (!note.task?.finishedAt && !finished.has(note.replyTo)) return true;
+      finished.add(note.id);
+      return false;
+    });
+  }
+
   function handoverFormatRanges(text, format, maxMask=15) {
     return handoverRanges(text, format, mask=>Number.isSafeInteger(mask) && mask>=1 && mask<=maxMask, true);
   }
@@ -5640,6 +5651,7 @@
           handoverWorkDate(t.finishedAt)===date : t.finishedAt===undefined && t.finishedBy===undefined);
         requireValid((t.remindAt===undefined && t.reminderId===undefined && t.reminderById===undefined) ||
           (!t.finishedAt && validTime(t.remindAt) && validId(t.reminderId) && positiveId(t.reminderById)));
+        requireValid(t.holdForReminder===undefined || t.holdForReminder===true);
         if (t.action==='take') requireValid(t.ownerId===t.byId);
         if (t.action==='release') requireValid(t.ownerId===undefined);
         if (t.action==='remind') requireValid(t.reminderId===t.id && t.reminderById===t.byId);
@@ -5839,6 +5851,11 @@
       if (!note.important && (note.keepUntilRemoved || (series && [...series.values()].some(a=>a.keepUntilRemoved)))) return false;
       return series?.size===readers.length || (series?.size===5 && [...series.values()].every(a=>!a.extra && !a.six));
     }
+    // Older versions retired important threads at six even with a deadline.
+    // Protect new reminders without resurfacing a historical, already retired thread.
+    function holdsReminder(task) {
+      return task?.holdForReminder===true && !!task.remindAt;
+    }
     function receipts(day) {
       return [...(day.carryExtra||[]).map(a=>({...a,extra:true})),...(day.carryAcknowledgments||[])];
     }
@@ -5860,7 +5877,7 @@
         notes:change.notes.map(({id,authorId,replyTo,carryForward,carryFrom,important,keepUntilRemoved,editedOn,editId})=>
           ({id,authorId,replyTo,carryForward,carryFrom,important,keepUntilRemoved,editedOn,editId})),
         removed:change.removed.map(({id,replies,carryStop})=>({id,replies,carryStop})),
-        tasks:change.tasks.map(({id,task})=>({id,finished:!!task.finishedAt,remindAt:task.remindAt})),
+        tasks:change.tasks.map(({id,task})=>({id,finished:!!task.finishedAt,remindAt:task.remindAt,held:holdsReminder(task)})),
         seen:change.seen.map(({id,reader,byId,extra,six,keepUntilRemoved,forEdit})=>({id,reader,byId,extra,six,keepUntilRemoved,forEdit}))
       };
       carryIndex.delete(head.id);
@@ -5954,7 +5971,7 @@
     // project active inherited deadlines, only when today's version changes.
     async function getNoteActivity(date,userId,previousToken=null,includeReminders=false) {
       requireValid(validDate(date) && positiveId(userId));
-      const version=row=>JSON.stringify([date,userId,row?.id ?? null,row?.etag ?? null]);
+      const version=row=>JSON.stringify([date,userId,row?.id ?? null,row?.etag ?? null,...(includeReminders?['reminders-v2']:[])]);
       let head;
       if (previousToken!==null) {
         const heads=await query("Title eq '"+date+"'",2,true);
@@ -5975,7 +5992,7 @@
         const required=new Map(roots.filter(n=>n.important && n.editId).map(n=>[n.id,n.editId]));
         recordSeen(slots,receipts(day),required);
         await creditAuthors(roots,slots);
-        roots=roots.filter(n=>!n.carryForward || !complete(n,slots.get(n.id)));
+        roots=roots.filter(n=>!n.carryForward || holdsReminder(n.task) || !complete(n,slots.get(n.id)));
       }
       const ids=roots.filter(n=>!n.task?.finishedAt).map(n=>n.id);
       if (!includeReminders) return {token,ids};
@@ -5992,13 +6009,15 @@
       let before=date;
       while (before) before=await readCarryPage(before,history);
       const active=new Map(), slots=new Map(), stopped=new Set();
-      const tasks=new Map(),taskSources=new Map();
+      const tasks=new Map(),taskSources=new Map(),heldReminders=new Set();
       function applyTasks(entries,source) {
-        for (const {id,task,finished,remindAt} of entries) {
+        for (const {id,task,finished,remindAt,held} of entries) {
           if (!active.has(id)) continue;
           requireValid(!active.get(id).replyTo);
           if (source!==date && (finished || task?.finishedAt)) stopped.add(id);
           taskSources.set(id,source);
+          if (task ? holdsReminder(task) : held) heldReminders.add(id);
+          else heldReminders.delete(id);
           if (task) tasks.set(id,task);
           else if (activityOnly && remindAt) tasks.set(id,{remindAt});
           else tasks.delete(id);
@@ -6030,7 +6049,8 @@
         }
         for (const [id,note] of active) {
           if (stopped.has(id) || stopped.has(note.replyTo) ||
-              (note.carryForward && !tasks.get(id)?.finishedAt && (historyOnly || !archive) && complete(note,slots.get(id)))) {
+              (note.carryForward && !tasks.get(id)?.finishedAt && !heldReminders.has(id)
+                && (historyOnly || !archive) && complete(note,slots.get(id)))) {
             active.delete(id);stopped.add(id);
             tasks.delete(id);taskSources.delete(id);
           }
@@ -6050,7 +6070,7 @@
       if (activityOnly) {
         // The index covers inherited reminders. A pending sixth (author)
         // vote is the only reason their eligibility can require original text.
-        const undecided=new Map([...active].filter(([id,n])=>n.important &&
+        const undecided=new Map([...active].filter(([id,n])=>n.important && !heldReminders.has(id) &&
           tasks.get(id)?.remindAt && slots.get(id)?.size===readers.length-1));
         await readActiveText(undecided,history,taskSources,tasks);
         for (const [id,n] of undecided) active.set(id,n);
@@ -6061,7 +6081,7 @@
         // a completed inheritance without hiding anything saved on this date.
         const stored=new Set(day.notes.map(n=>n.id));
         for (const [id,n] of active) {
-          if (!stored.has(id) && n.important && n.carryForward && complete(n,slots.get(id))) stopped.add(id);
+          if (!stored.has(id) && n.important && n.carryForward && !heldReminders.has(id) && complete(n,slots.get(id))) stopped.add(id);
         }
       }
       applyStops([],false);
@@ -6315,6 +6335,11 @@
       },view,verify);
     }
 
+    function promoteCarry(day,id,user) {
+      const next={...day,notes:day.notes.map(n=>n.id===id ? {...n,...carryFields(day.date,n.important)} : n)};
+      return checkedNoteChange(next,next.notes.find(n=>n.id===id),user);
+    }
+
     async function markCarryForward(date,input) {
       requireValid(input && validId(input.id));
       return mutate(date,(day)=>{
@@ -6322,11 +6347,7 @@
         const note=day.notes.find(n=>n.id===input.id);
         if (!note || note.replyTo) throw failure('HANDOVER_CONFLICT');
         return note.carryForward===true;
-      },(row,user)=>{
-        const next={...row.document,notes:row.document.notes.map(n=>n.id===input.id
-          ? {...n,...carryFields(date,n.important)} : n)};
-        return checkedNoteChange(next,next.notes.find(n=>n.id===input.id),user);
-      },view,verifyReceiptAccount);
+      },(row,user)=>promoteCarry(row.document,input.id,user),view,verifyReceiptAccount);
     }
 
     async function currentReader(user) {
@@ -6365,8 +6386,17 @@
         if (handoverWorkDate(user.time)!==date) throw failure('HANDOVER_DATE');
         const root=row.document.notes.find(n=>n.id===id && n.carryForward);
         if (!root) throw failure('HANDOVER_CONFLICT');
-        return withReceipt(row.document,root,user,reader,row.slots?.get(id)?.size);
+        const next=withReceipt(row.document,root,user,reader,row.slots?.get(id)?.size);
+        // A live, older reminder may receive its sixth Set after the update.
+        const task=row.tasks.get(id);
+        return root.important && task?.remindAt && !holdsReminder(task)
+          ? withTask(next,id,{...task,holdForReminder:true}) : next;
       },row=>({...view(row),carryReceipt:{id,reader,byId,complete:row.slots?.get(id)?.size===readers.length}}),verifyReceiptAccount);
+    }
+
+    function withTask(day,id,task) {
+      const changes=(day.taskChanges || []).filter(t=>t.id!==id);
+      return {...day,taskChanges:[...changes,{id,task}]};
     }
 
     async function updateTask(date,input) {
@@ -6376,9 +6406,13 @@
         && input.taskId!==input.expectedTaskId && taskActions.includes(input.action)
         && (input.action==='remind'?validTime(input.remindAt):input.remindAt===undefined));
       const {id,action,taskId,expectedEditId,expectedUserId,expectedTaskId,remindAt}=input;
-      function verify(user) {
+      function verify(user,previous) {
         if (expectedUserId!==user.id) throw failure('HANDOVER_FORBIDDEN');
         if (handoverWorkDate(user.time)!==date) throw failure('HANDOVER_DATE');
+        if (previous && action==='remind') {
+          verifyReceiptAccount(user,previous);
+          requireValid(Date.parse(remindAt)>Date.parse(user.time));
+        }
       }
       return mutate(date,(day,user,row)=>{
         verify(user);
@@ -6398,8 +6432,7 @@
         if ((task?.id || null)!==expectedTaskId || Boolean(task?.finishedAt)!==(action==='reopen')
             || (action==='take' && task?.ownerId) || (action==='release' && !task?.ownerId)
             || (action==='cancelReminder' && !task?.remindAt)) throw failure('HANDOVER_CONFLICT');
-        if (action==='remind') requireValid(Date.parse(remindAt)>Date.parse(user.time)
-          && (handoverWorkDate(remindAt)===date || (note.carryForward && !note.important)));
+        if (action==='remind') requireValid(Date.parse(remindAt)>Date.parse(user.time));
         return false;
       },(row,user)=>{
         verify(user);
@@ -6412,10 +6445,14 @@
         if (action==='finish' || action==='cancelReminder') {
           delete task.remindAt;delete task.reminderId;delete task.reminderById;
         }
+        const root=row.document.notes.find(n=>n.id===id);
+        if (root.important && task.remindAt) task.holdForReminder=true;
+        else delete task.holdForReminder;
         // A per-day delta survives legacy tabs that reconstruct inherited notes
         // from their creation date. Never change an earlier handover or saved mail.
-        const changes=(row.document.taskChanges || []).filter(t=>t.id!==id);
-        const next={...row.document,taskChanges:[...changes,{id,task}]};
+        const next=withTask(row.document,id,task);
+        if (action==='remind' && !root.carryForward && handoverWorkDate(remindAt)!==date)
+          return promoteCarry(next,id,user);
         ensureMailFits(next);
         return next;
       },view,verify);
@@ -6480,8 +6517,9 @@
       },(row,user)=>{
         if (row.document.state!=='open') throw failure('HANDOVER_CLOSED');
         if (revision!==(row.revision??row.etag)) throw failure('HANDOVER_CONFLICT');
-        const savedMail={id,subject,body,authorId,author:user.name,savedAt:user.time,noteIds:row.document.notes.map(n=>n.id)};
-        const noteEdits=row.document.notes.filter(n=>n.editId).map(n=>[n.id,n.editId]);
+        const notes=handoverMailNotes(view(row).notes);
+        const savedMail={id,subject,body,authorId,author:user.name,savedAt:user.time,noteIds:notes.map(n=>n.id)};
+        const noteEdits=notes.filter(n=>n.editId).map(n=>[n.id,n.editId]);
         if (noteEdits.length) savedMail.noteEdits=noteEdits;
         if (format.length) savedMail.format=format;
         if (mentions.length) savedMail.mentions=mentions;
@@ -6697,7 +6735,7 @@
         + ' og booket ' + (counts.booked ?? '…') + (counts.booked === 1 ? ' vagt' : ' vagter') + ' i dag.');
       // Keep later follow-ups alongside their case, including when another case was opened in between.
       const cases = [], caseByNote = new Map();
-      for (const note of day.notes) {
+      for (const note of handoverMailNotes(day.notes)) {
         let group = caseByNote.get(note.replyTo);
         if (!group) { group = []; cases.push(group); }
         group.push(note);
@@ -6881,45 +6919,64 @@
       const user=await store.getCurrentUser({withCarryReader:true});
       return !!user.carryReader && user.id===id;
     }
-    async function enabled(id) {
+    async function disabledReason(id) {
       try {
-        if((!queueOnly && mode!=='standard') || !Number.isSafeInteger(id)||id<1) return false;
+        if(!queueOnly && mode!=='standard') return 'setup';
+        if(!Number.isSafeInteger(id)||id<1) return 'account';
         const row=await single(settings,'Enabled,SetupData',setting);
-        if(row.Enabled!==true) return false;
-        const data=JSON.parse(row.SetupData);
-        if(!Array.isArray(data.senderIds) || !data.senderIds.every(n=>Number.isSafeInteger(n)&&n>0) ||
-           !data.senderIds.includes(id)) return false;
+        if(row.Enabled!==true) return row.Enabled===false?'setup':'read';
+        if(row.SetupData===undefined) return 'read';
+        let data;
+        try {data=JSON.parse(row.SetupData);} catch {return 'setup';}
+        if(!Array.isArray(data?.senderIds) || !data.senderIds.every(n=>Number.isSafeInteger(n)&&n>0)) return 'setup';
+        if(!data.senderIds.includes(id)) return 'account';
         if(queueOnly) {
           if(data.schema!==2 || data.mode!==mode || Object.keys(data).length!==3 ||
-             new Set(data.senderIds).size!==data.senderIds.length) return false;
-        } else if(data.schema!==1 || data.mode!==undefined) return false;
-        return await sameOwner(id);
-      } catch {return false;}
+             new Set(data.senderIds).size!==data.senderIds.length) return 'setup';
+        } else if(data.schema!==1 || data.mode!==undefined) return 'setup';
+        return await sameOwner(id) ? null : 'account';
+      } catch {return 'read';}
+    }
+    async function enabled(id) {
+      return (await disabledReason(id))===null;
     }
     function matches(row,receipt) {
       return row.Arbejdsdato===receipt.date && row.MailId===receipt.mailId;
     }
     async function enqueue(date,mail,revision) {
       const receipt={date,authorId:mail.authorId,mailId:mail.id,state:'NotQueued'};
+      // Local reason codes apply only before a write. Never surface server text or imply a retry is safe afterwards.
+      const stopped=reason=>queueOnly ? {...receipt,reason} : receipt;
       try {
-        if(!uuid(mail.id)||typeof revision!=='string'||!revision||mail.format?.length>1000||mail.mentions?.length>1000||
-           today()!==date||!(await enabled(mail.authorId))) return receipt;
+        if(!uuid(mail.id)||typeof revision!=='string'||!revision) return stopped('changed');
+        if(mail.format?.length>1000||mail.mentions?.length>1000) return stopped('format');
+        if(today()!==date) return stopped('date');
+        const reason=await disabledReason(mail.authorId);
+        if(reason) return stopped(reason);
         const title="/fields/getbyinternalnameortitle('Title')?$select=EnforceUniqueValues,Indexed";
         const uniqueLists=queueOnly?[queue]:[queue,status];
         const [metadata,...titles]=await Promise.all([
           read(queue+'?$select=ListItemEntityTypeFullName'),...uniqueLists.map(base=>read(base+title))
         ]);
-        if(!titles.every(field=>field?.EnforceUniqueValues===true && field.Indexed===true)) return receipt;
+        for(const field of titles) {
+          if(field?.EnforceUniqueValues===false || field?.Indexed===false) return stopped('setup');
+          if(field?.EnforceUniqueValues!==true || field?.Indexed!==true) return stopped('read');
+        }
         const type=metadata.ListItemEntityTypeFullName;
-        if(typeof type!=='string'||!/^SP\.Data\.\w+ListItem$/.test(type)) return receipt;
+        if(type===undefined) return stopped('read');
+        if(typeof type!=='string'||!/^SP\.Data\.\w+ListItem$/.test(type)) return stopped('setup');
         const token=await digest();
-        if(!token) return receipt;
+        if(!token) return stopped('read');
         const current=await store.getDay(date);
         const copy=current.savedMail;
+        // A task can close after the archive write but before its acknowledgement.
+        // Even a matching fresh revision must not forward that older mail.
+        if (queueOnly && current.notes?.some(n=>n.task?.finishedAt && copy?.noteIds?.includes(n.id))) return stopped('changed');
         if(current.revision!==revision || current.date!==date || current.state!=='open' || copy?.id!==mail.id || copy.authorId!==mail.authorId ||
             copy.subject!==mail.subject || copy.body!==mail.body ||
-            ['format','mentions'].some(k=>JSON.stringify(copy[k]||[])!==JSON.stringify(mail[k]||[])) ||
-            !(await sameOwner(mail.authorId)) || date!==today()) return receipt;
+            ['format','mentions'].some(k=>JSON.stringify(copy[k]||[])!==JSON.stringify(mail[k]||[]))) return stopped('changed');
+        if(!(await sameOwner(mail.authorId))) return stopped('account');
+        if(date!==today()) return stopped('date');
         receipt.id=crypto.randomUUID();
         const data=JSON.stringify({__metadata:{type},Title:receipt.id,Arbejdsdato:date,MailId:mail.id});
         receipt.state='Unknown';
@@ -6932,7 +6989,9 @@
         const row=await single(queue,'Arbejdsdato,MailId,AuthorId',receipt.id);
         if(matches(row,receipt) && row.AuthorId===receipt.authorId &&
            (!queueOnly || await sameOwner(receipt.authorId))) Object.assign(receipt,{state:'Queued',queuedAt});
-      } catch { /* Keep pre-write failure distinct from an unknown outcome. */ }
+      } catch {
+        if(receipt.state==='NotQueued') return stopped('read');
+      }
       return receipt;
     }
     async function check(receipt) {
@@ -7677,12 +7736,30 @@
           & .tpHoFoot .tpHoSendButtons{gap:4px;grid-template-columns:1fr 1.15fr 1.25fr}
           & .tpHoSendButtons button{padding:4px 2px;font-size:13px;min-height:44px}
         }
-        & .tpHoDispatch{background:#edf5fa;padding:6px 18px;margin:0}
+        & .tpHoBottom{background:#fff;margin-top:auto}
+        & .tpHoCompact .tpHoBottom{position:sticky;bottom:0;z-index:2}
+        & .tpHoFeedback{max-height:min(40vh,252px);overflow:auto;overscroll-behavior:contain}
+        & .tpHoFeedback>*:not(:empty){border-left:4px solid #2279a6;background:#edf6fb;color:#144764;
+          margin:0;padding:9px 16px;font-size:15px;line-height:1.45;font-weight:550}
+        & .tpHoFeedback>[role=status]:not(:empty){padding:9px 16px;font-size:15px;color:#144764;background:#edf6fb}
+        & .tpHoFeedback>:empty:not([role=status]){display:none}
+        & .tpHoFeedback>small:not(:empty){display:block}
+        & .tpHoFeedback .tpHoRow small{font-size:15px;color:inherit;font-weight:inherit}
+        & .tpHoFeedback .tpHoNotice small{flex:1 1 300px}
+        & .tpHoFeedback .tpHoNotice:has(button+button) small{flex-basis:100%}
+        & .tpHoFeedback>.tpHoNotice:not(:empty),& .tpHoFeedback>[data-tone=warning]:not(:empty){
+          border-color:#c58513;background:#fff6df;color:#674209}
+        & .tpHoFeedback>[data-tone=success]:not(:empty){
+          border-color:#227351;background:#eaf7ef;color:#135238}
+        & .tpHoFeedback>small:not(:empty),& .tpHoFeedback>[data-tone=error]:not(:empty){
+          border-color:#bc303e;background:#fff0f1;color:#8a1f2b}
+        & .tpHoFeedback button{font-size:14px}
+        & .tpHoPrior p{max-height:50vh;overflow:auto;margin:12px 0}
         & .tpHoDispatch small{flex:1;min-width:120px}
         & .tpHoDispatch button{min-height:28px;padding:2px 8px}
         &.tpHoWide{width:min(940px,100vw - 16px)}
         &.tpHoWide .tpHoContent{padding:0}
-        &.tpHoWide .tpHoContent>form,&.tpHoWide .tpHoContent>p,&.tpHoWide .tpHoNotice{margin:6px 18px}
+        &.tpHoWide .tpHoContent>form,&.tpHoWide .tpHoContent>p{margin:6px 18px}
         & .tpHoHead,& .tpHoSubject{padding:14px 20px;margin:0;border-bottom:1px solid var(--stroke)}
         & .tpHoSubject{font-size:16px;font-weight:600;letter-spacing:-.2px}
         & .tpHoSubject small{margin-right:8px;font-weight:400}
@@ -7749,6 +7826,15 @@
       }`;
     const side=el('div',undefined,'tpHoSide'), nav = el('div',undefined,'tpHoNav'), content = el('div',undefined,'tpHoContent'), status = el('div');
     status.setAttribute('role','status');
+    status.setAttribute('aria-atomic','true');
+    function mailStatus(message,tone='info') {
+      status.dataset.tone=tone;
+      status.textContent=message;
+    }
+    function restoreStatus(reset=true) {
+      if (status.parentElement!==popup) content.before(status);
+      if (reset) delete status.dataset.tone;
+    }
     const dayTab = action('Dagens overlevering',()=>openDay(today()));
     const previousWorkday=()=>shiftDate(today(),-1);
     const archiveTab = action('Arkiv',()=>openDay(previousWorkday(),'archiveDay'));
@@ -7769,6 +7855,7 @@
     const carryLabel='Viderefør til næste dag';
     const carryHelp='Bliver stående, indtil hændelsen afsluttes eller slettes manuelt, også når alle seks har set den.';
     const importantHelp='Følger med, indtil alle seks har set hændelsen, eller den afsluttes eller slettes.';
+    const importantReminderHelp='Bliver stående ved seks Set, indtil påmindelsen fjernes eller hændelsen afsluttes.';
     const carryIdentityError='Din bruger til Set kunne ikke bekræftes. Du kan stadig læse hændelserne.';
     const states = {open:'Fælles kladde', outlook:'Klargjort til Outlook', sent:'Sendt'};
     function position() {
@@ -7800,6 +7887,7 @@
     }
     function current(token) {return token === generation && !popup.hidden;}
     function setView(next) {
+      restoreStatus();
       view = next;popup.style.height='';side.replaceChildren();expanded=false;popup.classList.remove('tpHoWide','tpHoSplit');archiveEvents=false;unseen=false;
       dayTab.setAttribute('aria-pressed',String(next === 'day'));
       archiveTab.setAttribute('aria-pressed',String(next !== 'day'));
@@ -8127,7 +8215,7 @@
         if (acknowledge) {
           const confirmed=updated.carryReceipt;
           if (!matchesReader(confirmed) || typeof confirmed.complete!=='boolean' ||
-            (confirmed.complete && note.important ? !!root :
+            (confirmed.complete && note.important && !root?.task?.remindAt && !root?.task?.finishedAt ? !!root :
               !root?.carrySeen?.includes(reader.carryReader) || (confirmed.complete && root.carrySeen.length!==6))) throw Error();
           receipt=confirmed;
         } else {
@@ -8151,6 +8239,8 @@
         if (canUseReadback && (!root || root.editId===note.editId)) {
           if (!acknowledge && root?.carryForward) message='Hændelsen er markeret til videreføring.';
           else if (receipt?.complete && note.important && !root) message='Alle seks har set hændelsen.';
+          else if (receipt?.complete && note.important && root?.carrySeen?.length===6 && root.task?.remindAt)
+            message='Alle seks har set hændelsen. Den bliver stående med påmindelsen.';
           else if (receipt?.complete && !note.important && root?.carrySeen?.length===6) message='Alle seks har set hændelsen. Den bliver stående, indtil den slettes.';
           else if (acknowledge && root?.carrySeen?.includes(reader.carryReader) &&
               (receipt || fresh.carryAcknowledgments?.some(matchesReader) || fresh.carryExtra?.some(matchesReader))) {
@@ -8175,7 +8265,8 @@
       return matches.length===1 ? matches[0] : null;
     }
     function taskStamp(time) {
-      return new Date(time).toLocaleString('da-DK',{timeZone:'Europe/Copenhagen',day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'});
+      const year=taskTime(Date.parse(time)).slice(0,4)!==taskTime(Date.now()).slice(0,4)?'numeric':undefined;
+      return new Date(time).toLocaleString('da-DK',{timeZone:'Europe/Copenhagen',day:'numeric',month:'short',year,hour:'2-digit',minute:'2-digit'});
     }
     function captureNewNotes(record) {
       if (markedDate!==record.date || markedUser!==editUserId) {
@@ -8219,8 +8310,15 @@
       if (kind==='finish') status.textContent='Flyttet til Afsluttet. Du kan genåbne den i dag.';
       if (kind==='reopen') status.textContent=fresh.notes.some(note=>note.id===n.id)
         ?'Hændelsen er genåbnet.':'Alle seks har set hændelsen. Du finder den i arkivet.';
-      if (kind==='remind') status.textContent='Påmindelsen er gemt for alle på vagt.';
-      if (kind==='cancelReminder') status.textContent='Påmindelsen er fjernet.';
+      if (kind==='remind') {
+        const root=fresh.notes.find(note=>note.id===n.id);
+        const later=handoverWorkDate(remindAt)!==record.date;
+        if (result.remindAt!==remindAt || !root || (later && !root.carryForward) || (root.important && !result.holdForReminder))
+          status.textContent=writingError();
+        else status.textContent='Påmindelsen er gemt for alle på vagt.'+(later && !n.carryForward?' Hændelsen videreføres automatisk.':'');
+      }
+      if (kind==='cancelReminder') status.textContent='Påmindelsen er fjernet.'+
+        (n.important && !fresh.notes.some(note=>note.id===n.id)?' Du finder hændelsen i arkivet.':'');
       const card=threadCard(n.id);
       (card?.querySelector('.tpHoTaskToggle') || content.querySelector('button') || dayTab).focus({preventScroll:true});
     }
@@ -8249,19 +8347,24 @@
       for (const minutes of [15,30,60]) short.append(action(minutes===60?'Om 1 time':'Om '+minutes+' min',()=>{
         input.value=taskTime(Date.now()+minutes*60000);alert.textContent='';
       }));
+      short.append(action('I morgen',()=>{
+        const now=taskTime(Date.now());
+        input.value=shiftDate(now.slice(0,10),1)+(input.value||now).slice(10);
+        alert.textContent='';
+      }));
+      input.addEventListener('input',()=>{alert.textContent='';});
       const save=el('button','Gem påmindelse','tpHoPrimary');save.type='submit';
       row.append(save,action('Annuller',cancel));
       if (n.task?.remindAt) row.append(action('Fjern påmindelse',e=>changeTask(e.currentTarget,record,n,'cancelReminder')));
-      const later=n.carryForward&&!n.important;
-      box.append(label,short,el('small','Dansk tid · '+(later?'Alle på vagt får en markering i Temponizer.':
-        n.important?'Inden kl. 01. Udløber ved seks Set eller afslutning.':'Inden kl. 01. Vælg Viderefør for en senere dag.')),row,alert);
+      box.append(label,short,el('small','Dansk tid · '+(n.important?importantReminderHelp:
+        n.carryForward?'Alle på vagt får en markering i Temponizer.':
+        'Hændelsen videreføres automatisk, hvis du vælger en senere arbejdsdag.')),row,alert);
       box.addEventListener('keydown',e=>{if(e.key==='Escape'){e.preventDefault();e.stopPropagation();if(!saving)cancel();}});
       box.addEventListener('submit',e=>{
         e.preventDefault();
         const ms=reminderUtc(input.value);
         if (!ms) alert.textContent='Vælg en entydig dansk tid uden for skiftet til sommer- eller vintertid.';
         else if (ms<=Date.now()) alert.textContent='Vælg et tidspunkt i fremtiden.';
-        else if (!later && handoverWorkDate(ms)!==record.date) alert.textContent='Vælg et tidspunkt inden arbejdsdagen slutter kl. 01.';
         else {changeTask(save,record,n,'remind',new Date(ms).toISOString());return;}
         input.focus();
       });
@@ -8372,7 +8475,8 @@
             if (inherited(note)) node.classList.add('tpHoCarry');
             else row.append(el('small','↪ Videreføres i morgen'));
             const seen=note.carrySeen || [];
-            const detail=el('small','Set af '+(seen.join(', ')||'ingen endnu')+'. '+(note.important?importantHelp:carryHelp));
+            const help=!note.important?carryHelp:note.task?.remindAt?importantReminderHelp:importantHelp;
+            const detail=el('small','Set af '+(seen.join(', ')||'ingen endnu')+'. '+help);
             detail.hidden=true;
             const count=action('Set af '+seen.length+' af 6',()=>{detail.hidden=!detail.hidden;count.setAttribute('aria-expanded',String(!detail.hidden));});
             count.className='tpHoFlat';count.setAttribute('aria-expanded','false');
@@ -8468,6 +8572,7 @@
     }
     function renderDay() {
       if (popup.hidden || editor || view === 'archive' || !day || rollToToday()) return;
+      restoreStatus(!previewOpen);
       clearTimeout(dueTimer);
       const box=content.querySelector('.tpHoReminder');
       const saved=reminderForms.get(box),focus=box?.contains(document.activeElement);
@@ -8584,7 +8689,7 @@
       else if (mail) renderComposer();
       else content.append(el('p',loading?'Henter mailudkast …':'Mailudkastet er ikke tilgængeligt.'));
       if (mail || day.delivery) appendSignature();
-      const foot=content.querySelector('.tpHoFoot');if(foot) content.append(foot);
+      const bottom=content.querySelector('.tpHoBottom');if(bottom) content.append(bottom);
       if (day.state==='outlook') outlookActions();
       if (day.state==='sent' && day.delivery?.source==='manual-outlook') content.append(el('small','Bekræftet af afsender'));
       position();
@@ -8626,6 +8731,7 @@
           JSON.stringify(nextMail?.format)!==JSON.stringify(mail?.format) ||
           nextMail?.subject !== mail?.subject || nextMail?.authorId !== mail?.authorId || nextMail?.signatureName !== mail?.signatureName ||
           nextMail?.sourceCounts?.created !== mail?.sourceCounts?.created || nextMail?.sourceCounts?.booked !== mail?.sourceCounts?.booked;
+        if (previewOpen && changed && status.dataset.tone==='success') mailStatus('');
         day=next;mail=nextMail;ownerId=nextOwner;carryUser=nextCarryUser;editUserId=nextEditUserId;loading=false;
         if (identityError) status.textContent=readError(identityError);
         else if (carryUserError) status.textContent=carryIdentityError;
@@ -8639,6 +8745,7 @@
         return next;
       } catch(error) {
         if (current(token)) {
+          restoreStatus();
           status.textContent=readError(error);
           if (!editor) {
             popup.classList.remove('tpHoSplit','tpHoWide');popup.style.height='';side.replaceChildren();day=null; mail=null; content.replaceChildren(action('Prøv igen',()=>refresh(true)));
@@ -8788,13 +8895,21 @@
         },Math.max(1,Math.ceil(pause.until-performance.now())));
       }
     }
-    function dispatchInfo(row,author,date) {
+    function dispatchInfo(feedback,author,date) {
       if (!sender || lastDispatch?.authorId!==author || lastDispatch.date!==date) return;
       if (sender.queueOnly && lastDispatch.state==='Queued') return;
       const area=el('div',undefined,'tpHoRow tpHoDispatch');
-      area.setAttribute('aria-live','polite');
+      area.setAttribute('aria-atomic','true');
+      const reasons={
+        changed:'Overleveringen er ændret. Kontrollér det nye udkast, før du sender.',
+        account:'Din arbejdskonto kunne ikke bekræftes som afsender. Kontrollér din konto i Microsoft 365.',
+        read:'Et opslag i SharePoint mislykkedes. Tjek forbindelsen, og prøv igen.',
+        setup:'Opsætningen af sendekøen skal kontrolleres.',
+        date:'Arbejdsdagen er skiftet. Kontrollér datoen i arkivet.',
+        format:'Kontrollér mailens formatering, eller kopiér teksten til Outlook.'
+      };
       const labels={
-        NotQueued:'Mailen blev gemt, men kom ikke i kø. Kontrollér konto og opsætning.',
+        NotQueued:'Mailen er gemt, men kom ikke i kø. '+(Object.hasOwn(reasons,lastDispatch.reason)?reasons[lastDispatch.reason]:'Kontrollér konto og opsætning.'),
         Queued:'Mailen er i kø. Vent med at ændre den, til Outlook har svaret.',
         Processing:'Afsendelsen behandles. Vent med at ændre mailen.',
         Accepted:'Outlook har accepteret mailen. Modtagelsen er ikke bekræftet.',
@@ -8802,8 +8917,13 @@
         Unknown:sender.queueOnly?'Uafklaret afsendelse. Tjek vikarindbakken, før du sender igen.':'Uafklaret afsendelse. Tjek Sendt post, før du sender igen.'
       };
       function paint(receipt) {
+        area.dataset.tone=['NotQueued','Rejected'].includes(receipt.state)?'error':
+          receipt.state==='Unknown'?'warning':receipt.state==='Accepted'?'success':'info';
+        if (['error','warning'].includes(area.dataset.tone)) area.setAttribute('role','alert');
+        else {area.removeAttribute('role');area.setAttribute('aria-live','polite');}
         const other=receipt.mailId!==day?.savedMail?.id || drafts.has(date);
-        area.hidden=other && ['Accepted','Rejected','NotQueued'].includes(receipt.state);
+        area.hidden=other && (['Accepted','Rejected'].includes(receipt.state) ||
+          (receipt.state==='NotQueued' && receipt.mailId!==day?.savedMail?.id));
         if (area.hidden) {area.replaceChildren();return;}
         area.replaceChildren(el('small',(other?'Tidligere mail · ':'')+(labels[receipt.state] || labels.Unknown)));
         if (!sender.queueOnly && receipt.id && !['Accepted','Rejected'].includes(receipt.state)) {
@@ -8817,12 +8937,12 @@
           area.append(check);
         }
       }
-      paint(lastDispatch);row.before(area);
+      paint(lastDispatch);feedback.prepend(area);
       return ()=>paint(lastDispatch);
     }
-    function offerDispatch(direct,save,row,author,date) {
+    function offerDispatch(direct,save,row,author,date,feedback) {
       if (!sender || !author || view!=='day' || date!==today() || !mail.signatureName) return;
-      const refreshStatus=dispatchInfo(row,author,date);
+      const refreshStatus=dispatchInfo(feedback,author,date);
       const buttons=save.parentElement;
       let confirmation;
       // Reserve the rightmost slot before the asynchronous eligibility check.
@@ -8868,38 +8988,66 @@
         if (sender.queueOnly) paintSendButton(direct,save,author,date);
       };
     }
+    function includesFinished(record,ids) {
+      if (!ids || !record.notes?.some(n=>n.task?.finishedAt)) return false;
+      const selected=new Set(ids);
+      return record.notes.some(n=>n.task?.finishedAt && selected.has(n.id));
+    }
+    function showPrevious(button,versions) {
+      const dialog=el('dialog',undefined,'tpHoPrior');
+      dialog.setAttribute('aria-label','Tidligere mailtekst');
+      const body=el('p',versions.join('\n\n—— Tidligere udkast ——\n\n'));
+      body.tabIndex=0;
+      dialog.append(el('h3','Tidligere mailtekst'),el('small','Kun til sammenligning. Denne tekst sendes ikke.'),
+        body,action('Tilbage til nyt udkast',()=>dialog.close()));
+      dialog.addEventListener('keydown',e=>{if(e.key==='Escape') e.stopPropagation();});
+      dialog.addEventListener('close',()=>{dialog.remove();if(button.isConnected)button.focus();});
+      content.append(dialog);dialog.showModal();
+    }
     function renderComposer() {
       const date=selectedDate, saved=day.savedMail, author=mail.authorId;
       const verified=Number.isSafeInteger(author) && author>0;
-      const currentEdits=new Map(day.notes.filter(n=>n.editId).map(n=>[n.id,n.editId]));
+      const active=handoverMailNotes(day.notes);
+      const currentEdits=new Map(active.filter(n=>n.editId).map(n=>[n.id,n.editId]));
       let draft=drafts.get(date);
       if (author && draft && draft.author!==author) {drafts.delete(date);draft=null;}
-      if (!draft || !verified) {
+      // Free text cannot be safely divided by matching names or timestamps.
+      // Start clean and keep any superseded text separate from the outgoing body.
+      const stale=includesFinished(day,verified && draft?draft.ids:saved?.noteIds);
+      if (!draft || !verified || stale) {
+        const previous=stale && verified ? [...(draft?.previous || [])] : [];
+        if (stale && verified && (!previous.length || draft?.modified)) {
+          const text=draft ? draft.tools.value()?.text ?? draft.tools.rich.innerText : saved.body;
+          if (text && previous[0]!==text) previous.unshift(text);
+        }
         const holder=el('div'), label=el('label','Mailtekst'), text=el('textarea');
         text.maxLength=48000;label.append(text);holder.append(label);
         const tools=initHandoverFormatting(text,true);
-        const base=saved || mail;
+        const base=stale?mail:saved || mail;
         appendMailBody(tools.rich,base.body,base.format,false,base.mentions);styleMail(tools.rich,mail.blocks);
-        draft={tools,author,baseId:saved?.id,ids:new Set(saved?.noteIds || day.notes.map(n=>n.id)),
-          edits:saved?new Map(saved.noteEdits):currentEdits,
+        draft={tools,author,baseId:verified && draft?draft.baseId:saved?.id,ids:new Set(base.noteIds || active.map(n=>n.id)),
+          edits:base===saved?new Map(saved.noteEdits):currentEdits,
+          previous,review:previous.length>0,
           counts:mail.lines?.find(l=>/^(Der er oprettet |Oprettede )/.test(l.text))?.text};
+        if (draft.review) drafts.set(date,draft);
       }
       const {rich,bar,status:hint}=draft.tools;
       draft.tools.setDisabled(!verified);
       for (const button of bar.querySelectorAll('button')) button.disabled=!verified;
       const changed=saved?.id!==draft.baseId;
-      const added=day.notes.filter(n=>!draft.ids.has(n.id));
-      const removed=[...draft.ids].some(id=>!day.notes.some(n=>n.id===id));
-      const revised=day.notes.some(n=>draft.ids.has(n.id) && draft.edits.get(n.id)!==n.editId);
+      const added=active.filter(n=>!draft.ids.has(n.id));
+      const removed=[...draft.ids].some(id=>!active.some(n=>n.id===id));
+      const revised=active.some(n=>draft.ids.has(n.id) && draft.edits.get(n.id)!==n.editId);
       const stats=mail.lines?.find(l=>/^(Der er oprettet |Oprettede )/.test(l.text))?.text;
-      let blocked=changed || !!added.length || removed || revised || !verified;
+      let blocked=changed || !!added.length || removed || revised || !verified || draft.review;
       const row=el('div',undefined,'tpHoRow'), notice=el('div',undefined,'tpHoRow');
       let updateReceipt;
       const dirty=()=>{
         const first=!drafts.has(date);
+        draft.modified=true;
         if (verified) drafts.set(date,draft);
         if (first) updateReceipt?.();
-        status.textContent='Ugemte rettelser i denne fane.';
+        mailStatus('Ugemte rettelser i denne fane.');
       };
       rich.oninput=dirty;
       const save=action('Gem overlevering',()=>saveDraft(draft));
@@ -8909,7 +9057,7 @@
         if (value?.text) copyMail(value.text,rich,value.format,value.mentions);
       });
       save.disabled=blocked || !mail.complete || !mail.body?.trim() || !mail.subject?.trim();
-      copy.disabled=!!added.length && !changed;
+      copy.disabled=draft.review || (!!added.length && !changed);
       row.classList.add('tpHoFoot');
       const buttons=el('div',undefined,'tpHoRow');buttons.style.margin='0';buttons.append(copy,save);
       row.append(el('small','Mailen kan redigeres frit'),buttons);
@@ -8917,21 +9065,28 @@
         if (drafts.has(date) && !window.confirm('Erstat dine egne rettelser med den senest gemte mail?')) return;
         drafts.delete(date);renderDay();
       });
+      if (draft.previous.length) {
+        if (draft.review && !changed) notice.append(el('small','En opgave er afsluttet. Det nye udkast indeholder kun åbne opgaver. Tjek dine egne tilføjelser.'));
+        notice.append(action('Vis tidligere tekst',e=>showPrevious(e.currentTarget,draft.previous)));
+        if (draft.review && !changed) notice.append(action('Brug nyt udkast',()=>{
+          draft.review=false;dirty();renderDay();
+        }));
+      }
       if (changed) notice.append(el('small','En kollega har gemt en nyere mail. Kopiér dine rettelser først.'),reset);
-      else if (revised && verified) {
+      else if (!draft.review && revised && verified) {
         notice.append(el('small','En hændelse er redigeret. Erstat hele mailteksten, eller ret den selv og bekræft.'),
           action('Hent opdateret tekst',()=>{
             if (!window.confirm('Erstat hele mailteksten med dagens opdaterede hændelser? Egne tilføjelser i mailen bliver fjernet.')) return;
             rich.replaceChildren();
             appendMailBody(rich,mail.body,mail.format,false,mail.mentions);
             styleMail(rich,mail.blocks);
-            draft.ids=new Set(day.notes.map(n=>n.id));
+            draft.ids=new Set(active.map(n=>n.id));
             draft.edits=currentEdits;
             dirty();renderDay();
           }),
           action('Tekst gennemgået',()=>{draft.edits=currentEdits;dirty();renderDay();}));
       }
-      else if (added.length) {
+      else if (!draft.review && added.length) {
         const newIds=new Set(added.map(n=>n.id));
         const blocks=(mail.blocks || []).filter(block=>newIds.has(block.id));
         notice.append(el('small',added.length+' nye hændelser eller opfølgninger.'));
@@ -8945,7 +9100,7 @@
               frag.append(el('span',heading,'tpHoSubtitle'),'\n\n');
             }
             if (reply && !parent) {
-              const root=day.notes.find(n=>n.id===block.root);
+              const root=active.find(n=>n.id===block.root);
               frag.append('Opfølgning på '+(root?.author || 'hændelse')+' · '+(root?.text||'').slice(0,90),'\n');
             }
             for (const line of block.lines) {
@@ -8964,8 +9119,8 @@
           }
           dirty();renderDay();
         }));
-      } else if (removed) notice.append(el('small','En hændelse er fjernet eller set af alle. Kontrollér teksten.'),
-        action('Tekst gennemgået',()=>{draft.ids=new Set(day.notes.map(n=>n.id));dirty();renderDay();}));
+      } else if (!draft.review && removed) notice.append(el('small','En hændelse er fjernet eller set af alle. Kontrollér teksten.'),
+        action('Tekst gennemgået',()=>{draft.ids=new Set(active.map(n=>n.id));dirty();renderDay();}));
       if (!verified) notice.append(el('small','Din konto kan ikke bekræftes. Kontrollér Microsoft 365.'),action('Kontrollér konto',()=>refresh(true)));
       const countLine=Array.from(rich.children).find(n=>/^(Der er oprettet (?:\d+|…) vagt(?:er)? og booket (?:\d+|…)(?: vagt(?:er)? i dag)?\.|Oprettede (?:\d+|ukendt) · Bookede (?:\d+|ukendt))$/.test(n.textContent));
       if (verified && manual?.applyCounts) {
@@ -8991,7 +9146,10 @@
           }),action('Behold mine tal',()=>{draft.confirmedCounts=stats;dirty();renderDay();}));
         }
       }
-      if (notice.childNodes.length) content.append(notice);
+      const bottom=el('div',undefined,'tpHoBottom'),feedback=el('div',undefined,'tpHoFeedback');
+      notice.setAttribute('aria-live','polite');
+      feedback.append(status,hint,notice);
+      bottom.append(feedback,row);
       const direct=action('Gem og send',event=>{
         if (event.isTrusted && !direct.disabled && !save.disabled && direct.isConnected &&
             view==='day' && date===today() && date===selectedDate) saveDraft(draft,true);
@@ -9000,17 +9158,17 @@
       direct.title=dispatchTitle;
       manualFields(save,blocked,direct);
       const subject=el('div',undefined,'tpHoSubject');subject.append(el('small','Emne'),saved?.subject || mail.subject);
-      notice.classList.add('tpHoNotice');content.append(subject,bar,hint,rich,row);
-      updateReceipt=offerDispatch(direct,save,row,author,date);
+      notice.classList.add('tpHoNotice');content.append(subject,bar,rich,bottom);
+      updateReceipt=offerDispatch(direct,save,row,author,date,feedback);
     }
     async function saveDraft(draft,dispatch=false) {
-      if (saving || !previewOpen || !mail?.complete || !draft.tools.rich.isConnected || draft.author!==mail.authorId) return;
+      if (saving || draft.review || !previewOpen || !mail?.complete || !draft.tools.rich.isConnected || draft.author!==mail.authorId) return;
       const value=draft.tools.value();
-      if (!value?.text) {status.textContent='Skriv en mailtekst før du gemmer.';return;}
+      if (!value?.text) {mailStatus('Skriv en mailtekst før du gemmer.','error');return;}
       const date=selectedDate;
       if (dispatch && (!sender || view!=='day' || date!==today() || day.state!=='open' || (sender.queueOnly && paused(draft.author,date)))) return;
       if (dispatch && (value.format?.length>1000 || value.mentions?.length>1000)) {
-        status.textContent='For mange formateringer til direkte afsendelse. Kopiér mailteksten eller forenkl formateringen.';return;
+        mailStatus('For mange formateringer til direkte afsendelse. Kopiér mailteksten eller forenkl formateringen.','error');return;
       }
       const attempt={id:crypto.randomUUID(),revision:day.revision,authorId:draft.author,
         subject:day.savedMail?.subject || mail.subject,body:value.text};
@@ -9024,7 +9182,7 @@
       };
       controls(true);++generation;loading=false;draft.tools.setDisabled(true);
       for (const node of content.querySelectorAll('button,input')) node.disabled=true;
-      status.textContent='Gemmer …';
+      mailStatus('Gemmer …');
       if (dispatch && sender.queueOnly) {
         const active=content.querySelector('.tpHoSendButtons button:last-child');
         if (active) active.textContent='Gemmer …';
@@ -9032,6 +9190,13 @@
       let error, accepted;
       try {accepted=await store.saveMail(date,attempt);}
       catch(e) {error=e;}
+      if (confirmed(accepted) && accepted.state==='open' && includesFinished(accepted,draft.ids)) {
+        controls(false);draft.tools.setDisabled(false);
+        drafts.delete(date);lastDispatch=null;
+        await refresh(true);
+        if (previewOpen && selectedDate===date && day) mailStatus('En opgave blev afsluttet under gemningen. Mailen blev gemt, men er ikke sendt.','warning');
+        return;
+      }
       if (dispatch && confirmed(accepted) && accepted.state==='open') {
         status.textContent='Gemt i arkivet. Opretter afsendelse …';
         try { lastDispatch=await sender.enqueue(date,accepted.savedMail,accepted.revision); }
@@ -9045,15 +9210,28 @@
       controls(false);draft.tools.setDisabled(false);
       if (confirmed(accepted)) {
         drafts.delete(date);day=accepted;if(manual)manual.revision=accepted.revision;
-        renderDay();status.textContent=dispatch && accepted.state==='open'?'':'Gemt i arkivet. Mailen er ikke sendt.';
+        if (dispatch && lastDispatch?.state==='NotQueued' && lastDispatch.reason==='changed') {
+          // A colleague changed the day during the last check. Never expose the
+          // stale copy as ready or retry the write. Fetch the new draft first.
+          mailStatus('Henter det opdaterede udkast …');
+          const currentDay=await refresh(true);
+          if (currentDay && previewOpen && selectedDate===date && !popup.hidden) {
+            mailStatus(currentDay.savedMail?.id===attempt.id ? '' :
+              'Mailen kom ikke i kø. En anden version er nu gemt. Kontrollér teksten.','error');
+          }
+          return;
+        }
+        renderDay();
+        if (dispatch && accepted.state==='open') mailStatus(sender.queueOnly && lastDispatch?.state==='Queued'?'Mailen er gemt og lagt i kø til Outlook.':'','success');
+        else mailStatus('Gemt i arkivet. Mailen er ikke sendt.','success');
         return;
       }
       const read=refresh(true),token=generation;
       const fresh=await read;
       if (!current(token) || !fresh) return;
       if (confirmed(fresh)) {
-        drafts.delete(date);renderDay();status.textContent='Gemt i arkivet. Mailen er ikke sendt.';
-      } else status.textContent=error?.code==='HANDOVER_FULL'?'Mailen fylder for meget. Forkort den eller kopiér teksten. Hændelserne er bevaret.':writingError(error);
+        drafts.delete(date);renderDay();mailStatus('Gemt i arkivet. Mailen er ikke sendt.','warning');
+      } else mailStatus(error?.code==='HANDOVER_FULL'?'Mailen fylder for meget. Forkort den eller kopiér teksten. Hændelserne er bevaret.':writingError(error),'error');
     }
     function sentReceipt(record,id,userId) {
       const d=record.delivery;
@@ -9086,12 +9264,12 @@
         const data = new ClipboardItem({'text/plain':new Blob([body],{type:'text/plain'}),
           'text/html':new Blob([rich.outerHTML],{type:'text/html'})});
         await navigator.clipboard.write([data]);
-        if (container.isConnected && !popup.hidden) status.textContent='Mailtekst kopieret med formatering.';
+        if (container.isConnected && !popup.hidden) mailStatus('Mailtekst kopieret med formatering.','success');
         return;
       } catch { /* Some browsers allow only plain text. */ }
       try {
         await navigator.clipboard.writeText(body);
-        if (container.isConnected && !popup.hidden) status.textContent='Mailtekst kopieret som ren tekst.';
+        if (container.isConnected && !popup.hidden) mailStatus('Mailtekst kopieret som ren tekst.','success');
       } catch {
         if (!container.isConnected || popup.hidden) return;
         const selection=window.getSelection(), range=document.createRange();
