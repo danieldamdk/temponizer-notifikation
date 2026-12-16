@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Temponizer -> Pushover + Toast + Mail + SMS + Quick "Intet Svar" (AjourCare)
 // @namespace    ajourcare.dk
-// @version      7.14.55
+// @version      7.14.56
 // @description  Notifikation ved nye indgaaende vikarbeskeder, interesse og IPnordic-opkald, Pushover/Toast, Mail-status, SMS, hurtig telefonregistrering, vikaroverblik og autorisationskontrol.
 // @match        https://ajourcare.temponizer.dk/*
 // @grant        GM_xmlhttpRequest
@@ -24,7 +24,7 @@
 
 (() => {
   'use strict';
-  const TP_VERSION = '7.14.55';
+  const TP_VERSION = '7.14.56';
   const IS_TEST = globalThis.__TP_TEST_MODE__ === true;
 
   const PUSHOVER_CONFIG_KEY = 'tpPushoverAppConfigV1';
@@ -1033,6 +1033,7 @@
 
   function parseWorkerProfileHTML(html) {
     const doc = parseHtml(html);
+    if (doc.querySelector('#login-form, #password, form[action*="login"]')) throw new Error('Vikarprofil kunne ikke kontrolleres');
     const completedTabs = [
       doc.querySelector('#afholdtikkegodkendt_link'),
       doc.querySelector('#afholdtgodkendt_link'),
@@ -1041,6 +1042,7 @@
     const completedCounts = completedTabs.map(tab => tab ? parseLabelCount(tab.textContent, true) : null);
     const complaintTab = doc.querySelector('#klager_link');
     return {
+      historyCounts: workerHistoryCounts(doc, [...WORKER_COMPLETED_TYPES, ...WORKER_CANCELLED_TYPES]),
       totalCompletedShifts: completedCounts.every(Number.isSafeInteger) && Number.isSafeInteger(completedCounts.reduce((sum, count) => sum + count, 0))
         ? completedCounts.reduce((sum, count) => sum + count, 0)
         : null,
@@ -1049,13 +1051,17 @@
   }
 
   const WORKER_COMPLETED_TYPES = ['afholdtikkegodkendt', 'afholdtgodkendt', 'loenudbetalt'];
+  const WORKER_CANCELLED_TYPES = ['annullerede', 'annulleredeloenudbetalt'];
+
+  function workerHistoryCounts(doc, types) {
+    return Object.fromEntries(types.map(type => {
+      const tabs = doc.querySelectorAll('#' + type + '_link');
+      return [type, tabs.length === 1 ? parseLabelCount(tabs[0].textContent) : null];
+    }));
+  }
 
   function parseWorkerCompletedCounts(html) {
-    const doc = parseHtml(html);
-    return Object.fromEntries(WORKER_COMPLETED_TYPES.map(type => {
-      const tab = doc.getElementById(type + '_link');
-      return [type, tab ? parseLabelCount(tab.textContent) : null];
-    }));
+    return workerHistoryCounts(parseHtml(html), WORKER_COMPLETED_TYPES);
   }
 
   function readWorkerCustomerNumber(doc = document) {
@@ -1070,13 +1076,33 @@
 
   function parseWorkerCompletedPage(html, type) {
     if (!WORKER_COMPLETED_TYPES.includes(type)) throw new Error('Ukendt vagtgruppe');
+    return parseWorkerHistoryPage(html, type);
+  }
+
+  function parseWorkerHistoryPage(html, type) {
+    const cancelled = WORKER_CANCELLED_TYPES.includes(type);
     const doc = parseHtml(html);
-    const table = Array.from(doc.querySelectorAll('table')).find(element => {
+    if (doc.querySelector('#login-form, #password, form[action*="login"]')) throw new Error('Vagthistorik kunne ikke kontrolleres');
+    if (cancelled && !doc.querySelector('tr[id^="vagtrow_"], [onclick*="switchpage"]')) {
+      const empty = doc.querySelector('table.vagtlist');
+      const labels = Array.from(empty?.rows[0]?.cells || [], cell=>normalizeText(cell.textContent));
+      if (doc.querySelectorAll('table').length === 1 && empty?.rows.length === 2 &&
+          labels.join('|') === 'Dato|Tidsrum|Timer|Uddannelse|Vikar|Kunde' &&
+          empty.rows[1].cells.length === 1 && normalizeText(empty.rows[1].textContent) === 'Ingen vagter fundet') {
+        return {rows:[], offsets:[]};
+      }
+      if (!doc.querySelector('table') && /^ingen (?:annullerede )?vagter(?: fundet)?[.!]?$/i.test(normalizeText(doc.body?.textContent))) {
+        return {rows:[], offsets:[]};
+      }
+    }
+    const tables = Array.from(doc.querySelectorAll('table')).filter(element => {
       const headers = Array.from(element.querySelectorAll('th')).map(th => normalizeText(th.textContent));
       return headers.includes('Vagt ID') && headers.includes('Kunde nr');
     });
-    if (!table || doc.querySelector('#login-form')) throw new Error('Vagthistorik kunne ikke kontrolleres');
+    if (tables.length !== 1) throw new Error('Vagthistorik kunne ikke kontrolleres');
+    const table = tables[0];
     const headers = Array.from(table.querySelectorAll('th')).map(th => normalizeText(th.textContent));
+    const idIndex = headers.indexOf('Vagt ID');
     const customerIndex = headers.indexOf('Kunde nr');
     const dateIndex = headers.indexOf('Dato');
     const timeIndex = headers.indexOf('Tidsrum');
@@ -1084,24 +1110,32 @@
     const rows = [];
     for (const row of table.querySelectorAll('tr[id^="vagtrow_"]')) {
       const id = row.id.match(/^vagtrow_booket_(\d+)$/)?.[1];
+      if (!id || id === '0' || id !== normalizeText(row.cells[idIndex]?.textContent)) throw new Error('Vagt-id kunne ikke kontrolleres');
       const customer = normalizeText(row.cells[customerIndex]?.textContent);
       const dateText = normalizeText(row.cells[dateIndex]?.textContent);
       const date = parseDanishDate(dateText);
       const dateParts = dateText.match(/\b(\d{1,2})\.(\d{1,2})\.(\d{4})\b/);
       const time = normalizeText(row.cells[timeIndex]?.textContent).match(/^(\d{2}):(\d{2})\s*-\s*(\d{2}):(\d{2})$/);
-      if (!id || !/^\d+$/.test(customer) || !date || !dateParts || date.getDate() !== Number(dateParts[1]) || date.getMonth() + 1 !== Number(dateParts[2]) || !time || Number(time[1]) > 23 || Number(time[3]) > 23 || Number(time[2]) > 59 || Number(time[4]) > 59) {
+      if (!/^\d+$/.test(customer) || !date || !dateParts || date.getDate() !== Number(dateParts[1]) ||
+          date.getMonth() + 1 !== Number(dateParts[2]) || date.getFullYear() !== Number(dateParts[3]) ||
+          !time || Number(time[1]) > 23 || Number(time[3]) > 23 || Number(time[2]) > 59 || Number(time[4]) > 59) {
         throw new Error('Ufuldstændig vagthistorik');
       }
       const end = new Date(date);
       end.setHours(Number(time[3]), Number(time[4]), 0, 0);
       if (time[3] + time[4] <= time[1] + time[2]) end.setDate(end.getDate() + 1);
-      rows.push({id, customer, end: end.getTime()});
+      const color = cancelled ? workerCancellationColor(row.cells[idIndex - 1]) : null;
+      rows.push({id, customer, color, start:time[1]+time[2], end:end.getTime()});
     }
     const offsets = new Set();
     for (const element of doc.querySelectorAll('[onclick*="switchpage"]')) {
       const match = element.getAttribute('onclick').match(/switchpage\(\s*['"]([a-z]+)['"]\s*,\s*(\d+)\s*\)/);
       if (!match || match[1] !== type) throw new Error('Ukendt paginering');
       offsets.add(Number(match[2]));
+    }
+    if (cancelled && !rows.length && !Array.from(table.rows).some(row=>row.cells.length===1 &&
+        /^ingen (?:annullerede )?vagter(?: fundet)?[.!]?$/i.test(normalizeText(row.textContent)))) {
+      throw new Error('Ubekræftet tom vagtliste');
     }
     return {rows, offsets: [...offsets]};
   }
@@ -2038,7 +2072,8 @@
     saveJson(WORKER_HOVER_CACHE_KEY, cache);
   }
 
-  async function fetchWorkerCancellationSummary(workerId, range) {
+  async function fetchWorkerCancellationSummary(workerId, range, type = 'annullerede') {
+    if (!WORKER_CANCELLED_TYPES.includes(type)) throw new Error('Ukendt annulleringsliste');
     const pendingOffsets = [0];
     const visitedOffsets = new Set();
     const records = new Map();
@@ -2049,8 +2084,16 @@
       if (visitedOffsets.has(offset)) continue;
       visitedOffsets.add(offset);
       const url = ORIGIN + '/index.php?page=vagtlist_get&ajax=true&switchpage=true&vikar_id=' +
-        encodeURIComponent(workerId) + '&type=annullerede&field=dato&sort=desc&offset=' + offset;
-      const parsed = parseWorkerCancellationHTML(await fetchText(url), range);
+        encodeURIComponent(workerId) + '&type=' + type + '&field=dato&sort=desc&offset=' + offset;
+      const html = await fetchText(url);
+      if (!range) {
+        const page = parseWorkerHistoryPage(html, type);
+        if (!page.rows.length && (offset || page.offsets.length || pendingOffsets.length)) throw new Error('Tom side i vagthistorik');
+        for (const row of page.rows) addWorkerHistoryRow(records, row);
+        for (const next of page.offsets) if (!visitedOffsets.has(next) && !pendingOffsets.includes(next)) pendingOffsets.push(next);
+        continue;
+      }
+      const parsed = parseWorkerCancellationHTML(html, range);
       if (!parsed.recognized) throw new Error('Annullerede vagter kunne ikke kontrolleres');
       if (!parsed.complete) return { withdrawnShifts: null };
       for (const record of parsed.records) {
@@ -2067,11 +2110,12 @@
       }
     }
 
+    if (!range) return pendingOffsets.length ? null : records;
     return { withdrawnShifts: pendingOffsets.length ? null : withdrawnShifts };
   }
 
   async function fetchWorkerHoverData(workerId) {
-    const cached = getCachedWorkerHoverData(workerId);
+    const cached = cachedWorkerOverview(workerId);
     if (cached) return cached;
 
     const range = getWorkerHoverDateRange();
@@ -2085,7 +2129,7 @@
     const [profileResult, statsResult, cancellationResult, blockingsResult] = await Promise.allSettled([
       fetchText(profileUrl).then(parseWorkerProfileHTML),
       fetchText(statsUrl).then(parseWorkerStatsHTML),
-      fetchWorkerCancellationSummary(workerId, range),
+      fetchWorkerCancellationSummary(workerId),
       fetchText(blockingsUrl).then(parseWorkerBlockingsHTML)
     ]);
 
@@ -2095,17 +2139,16 @@
 
     const profile = profileResult.status === 'fulfilled' ? profileResult.value : {};
     const stats = statsResult.status === 'fulfilled' ? statsResult.value : {};
-    const cancellations = cancellationResult.status === 'fulfilled' ? cancellationResult.value : {};
+    const cancellations = cancellationResult.status === 'fulfilled' ? cancellationResult.value : null;
     const data = {
       completedShifts: stats.completedShifts ?? null,
       totalCompletedShifts: profile.totalCompletedShifts ?? null,
-      sickShifts: stats.sickShifts ?? null,
-      withdrawnShifts: cancellations.withdrawnShifts ?? null,
       complaints: profile.complaints ?? null,
       blockings: blockingsResult.status === 'fulfilled' ? blockingsResult.value : null
     };
-    if (Object.values(data).every(value => value !== null && value !== undefined)) {
-      saveCachedWorkerHoverData(workerId, data);
+    const counts = profile.historyCounts;
+    if (counts && Object.values(counts).every(Number.isSafeInteger)) {
+      data.historySource = {counts, cancellations};
     }
     return data;
   }
@@ -2134,7 +2177,7 @@
 
   function getWorkerHoverData(workerId, isCurrent = () => true) {
     const key = String(workerId);
-    const cached = getCachedWorkerHoverData(key);
+    const cached = cachedWorkerOverview(key);
     if (cached) {
       drainWorkerHoverQueue();
       return Promise.resolve(cached);
@@ -2158,7 +2201,14 @@
     const cached = getCachedWorkerHoverData(cacheKey);
     if (cached?.byCustomer) return cached.byCustomer;
     const counts = parseWorkerCompletedCounts(await fetchText(buildWorkerProfileURL(workerId)));
-    if (!Object.values(counts).every(value => Number.isInteger(value) && value >= 0)) throw new Error('Ufuldstændig vagtoversigt');
+    const records = await readWorkerCompletedRows(workerId, counts);
+    const byCustomer = workerCustomerCounts(records, workerLocalTime());
+    saveCachedWorkerHoverData(cacheKey, {byCustomer});
+    return byCustomer;
+  }
+
+  async function readWorkerCompletedRows(workerId, counts) {
+    if (!WORKER_COMPLETED_TYPES.every(type => Number.isSafeInteger(counts[type]) && counts[type] >= 0)) throw new Error('Ufuldstændig vagtoversigt');
     const records = new Map();
     let pages = 0;
     for (const type of WORKER_COMPLETED_TYPES) {
@@ -2176,19 +2226,20 @@
         for (const row of parsed.rows) {
           // Adjacent pages can overlap; identical rows still count only once.
           seen.add(row.id);
-          const previous = records.get(row.id);
-          if (previous && (previous.customer !== row.customer || previous.end !== row.end)) throw new Error('Vagthistorik ændret under hentning');
-          records.set(row.id, row);
+          addWorkerHistoryRow(records, row);
         }
         for (const next of parsed.offsets) if (!visited.has(next) && !pending.includes(next)) pending.push(next);
       }
       if (seen.size !== counts[type]) throw new Error('Ikke alle afholdte vagter kunne kontrolleres');
     }
+    return records;
+  }
+
+  function workerCustomerCounts(records, cutoff) {
     const byCustomer = {};
     for (const row of records.values()) {
-      if (row.end <= now()) byCustomer[row.customer] = (byCustomer[row.customer] || 0) + 1;
+      if (row.end <= cutoff) byCustomer[row.customer] = (byCustomer[row.customer] || 0) + 1;
     }
-    saveCachedWorkerHoverData(cacheKey, {byCustomer});
     return byCustomer;
   }
 
@@ -8766,12 +8817,14 @@ function parsePilotBookings(doc) {
   return [...ids];
 }
 
+// Shared by the weekly report and the worker's own cancellation history.
+const LOST_SHIFT_CATEGORIES = new Map([['179,39,39','syg'],['199,37,37','syg'],['23,54,230','sprang fra'],
+  ['240,12,210','barn syg'],['233,240,26','udeblev']]);
+
 // The transport distinguishes a proven end from a page that is still loading.
 // It supplies allowlisted navigation and detail readers from the native list.
 async function readPilotRange({tab,from,through,firstPage,readComment,checkLease,excludedColors}) {
   requirePilotSource(['afholdtgodkendt','afholdtikkegodkendt','anulbesat'].includes(tab));
-  const categories=new Map([['179,39,39','syg'],['199,37,37','syg'],['23,54,230','sprang fra'],
-    ['240,12,210','barn syg'],['233,240,26','udeblev']]);
   const ids=new Set(),rows=[];
   let previous=null,next=firstPage;
   const completed=()=>({tab,from,through,complete:true,rows});
@@ -8796,7 +8849,7 @@ async function readPilotRange({tab,from,through,firstPage,readComment,checkLease
       const rgb=tr.cells[3].querySelector('span[style*="background-color"]')?.style.backgroundColor;
       const color=/^rgb\((\d+),\s*(\d+),\s*(\d+)\)$/.exec(rgb||'')?.slice(1).join(',');
       if(color && excludedColors?.has(color)) continue;
-      const kategori=categories.get(color);
+      const kategori=LOST_SHIFT_CATEGORIES.get(color);
       requirePilotSource(kategori && cell(6) && cell(10) && cell(12) && await checkLease());
       const detail=await readComment(id,tr);
       requirePilotSource(detail?.id===id && typeof detail.grund==='string' && detail.grund.trim() &&
@@ -8842,6 +8895,121 @@ function createPilotWeekReader({monday,readRange,readBookingDocument}) {
       coverage:{heldApproved:true,heldPending:true,lost:true,booked:true}};
   };
 }
+  // The wall clock on the shift list is Danish, even when the laptop is abroad.
+  function workerLocalTime() {
+    const parts = new Intl.DateTimeFormat('sv-SE', {
+      timeZone:'Europe/Copenhagen', dateStyle:'short', timeStyle:'medium'
+    }).format(new Date(now()));
+    return new Date(parts.replace(' ', 'T')).getTime();
+  }
+
+  function workerCancellationColor(cell) {
+    if (!cell) throw new Error('Manglende kategorifelt');
+    if (!cell.children.length && !normalizeText(cell.textContent)) return '';
+    const markers = cell.querySelectorAll('span[style*="background-color"]');
+    const color = markers.length === 1 && markers[0].style.backgroundColor;
+    const rgb = /^rgb\((\d+),\s*(\d+),\s*(\d+)\)$/.exec(color || '');
+    if (!rgb) throw new Error('Ukendt kategorimarkering');
+    return rgb.slice(1).join(',');
+  }
+
+  function sameWorkerShift(a, b) {
+    return a.customer === b.customer && a.end === b.end && a.start === b.start;
+  }
+
+  function addWorkerHistoryRow(records, row) {
+    const previous = records.get(row.id);
+    if (previous && (!sameWorkerShift(previous, row) || previous.color !== row.color)) {
+      throw new Error('Vagthistorik ændret under hentning');
+    }
+    records.set(row.id, row);
+  }
+
+  async function verifiedWorkerCancellations(workerId, {counts, cancellations}) {
+    if (!cancellations || cancellations.size !== counts.annullerede) return null;
+    const rows = new Map(cancellations);
+    if (counts.annulleredeloenudbetalt) {
+      const paid = await fetchWorkerCancellationSummary(workerId, undefined, 'annulleredeloenudbetalt');
+      if (!paid || paid.size !== counts.annulleredeloenudbetalt) return null;
+      for (const row of paid.values()) addWorkerHistoryRow(rows, row);
+    }
+    return rows;
+  }
+
+  function workerCompletionText(done, missed) {
+    const total = done + missed;
+    if (!total) return '–';
+    const tenths = Math.round(done * 1000 / total);
+    if (missed && tenths === 1000) return '>99,9 %';
+    if (done && tenths === 0) return '<0,1 %';
+    return (tenths / 10).toFixed(1).replace('.', ',') + ' %';
+  }
+
+  // Only short-lived, per-tab totals. Never persist individual shifts, reasons or percentages.
+  const workerOverviewMemory = new Map();
+  function cachedWorkerOverview(key) {
+    const current = now();
+    for (const [id, entry] of workerOverviewMemory) {
+      if (entry.expires <= current) workerOverviewMemory.delete(id);
+    }
+    return workerOverviewMemory.get(key)?.data || getCachedWorkerHoverData(key);
+  }
+
+  // The profile also includes cancellations of the entire shift and retired codes.
+  // The old dark red 199,37,37 denotes withdrawal in the historical settings.
+  const WORKER_LOST_COLORS = new Set([...LOST_SHIFT_CATEGORIES.keys(),
+    '8,105,24', // whole shift: Annulleret af vikaren
+    '204,12,12', '226,9,242', // whole shift: sick or child sick
+    '217,31,31', '217,28,28', '87,81,166' // legacy sick and no-show
+  ]);
+
+  async function calculateWorkerHistory(workerId, data) {
+    const {historySource, ...base} = data;
+    const completed = await readWorkerCompletedRows(workerId, historySource.counts);
+    const cancellations = await verifiedWorkerCancellations(workerId, historySource).catch(() => null);
+    const cutoff = workerLocalTime();
+    if (!Number.isFinite(cutoff)) throw new Error('Ukendt tidspunkt');
+    let missed = 0, consistent = !!cancellations;
+    if (cancellations) {
+      for (const row of cancellations.values()) {
+        const relevant = WORKER_LOST_COLORS.has(row.color);
+        // Retired plain red is shared by customer and worker reasons.
+        if (row.color === '255,0,0' && row.end <= cutoff) consistent = false;
+        const held = completed.get(row.id);
+        if (held) {
+          // A paid customer cancellation is neutral. Conflicting outcomes must be resolved at source.
+          if (relevant || !sameWorkerShift(held, row)) consistent = false;
+          else completed.delete(row.id);
+        }
+        if (relevant && row.end <= cutoff) missed++;
+      }
+    }
+    const byCustomer = workerCustomerCounts(completed, cutoff);
+    const totalCompletedShifts = Object.values(byCustomer).reduce((a,b) => a+b, 0);
+    const completionText = consistent ? workerCompletionText(totalCompletedShifts, missed) : null;
+    if (consistent && Object.values(base).every(value => value != null)) {
+      const result = {...base, totalCompletedShifts, completionText, byCustomer};
+      workerOverviewMemory.set(workerId, {data:result, expires:now()+WORKER_HOVER_CACHE_MS});
+      if (workerOverviewMemory.size > WORKER_HOVER_CACHE_LIMIT) {
+        workerOverviewMemory.delete(workerOverviewMemory.keys().next().value);
+      }
+    }
+    return {completionText, totalCompletedShifts, byCustomer};
+  }
+
+  function getWorkerCompletionHistory(workerId, data) {
+    const key = 'completion:' + workerId;
+    if (workerHoverRequests.has(key)) return workerHoverRequests.get(key);
+    if (workerHistoryActive >= 2) return Promise.resolve(null);
+    workerHistoryActive++;
+    const work = calculateWorkerHistory(workerId, data).finally(() => {
+      workerHoverRequests.delete(key);
+      workerHistoryActive--;
+    });
+    workerHoverRequests.set(key, work);
+    return work;
+  }
+
   // Only the two read operations behind the shift list and its cancellation notes.
   async function weeklyListDocument(parameters) {
     const url = ORIGIN + '/index.php';
@@ -10066,14 +10234,20 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
         font-size: 14px;
         text-align: right;
       }
-      .tp-worker-hover-marker {
-        flex: 0 0 8px;
-        width: 8px;
-        height: 8px;
-        border: 1px solid rgba(0, 0, 0, 0.13);
+      .tp-worker-hover-row[data-worker-completion] {
+        min-height: 31px;
+        color: #25303b !important;
+        font-size: 12px;
+        font-weight: 700;
       }
-      .tp-worker-hover-marker-sick { background: ${WORKER_SICK_COLOR}; }
-      .tp-worker-hover-marker-withdrawn { background: ${WORKER_WITHDRAWN_COLOR}; }
+      .tp-worker-hover-row[data-worker-completion] .tp-worker-hover-value {
+        color: inherit;
+        font-variant-numeric: tabular-nums;
+      }
+      .tp-worker-hover-row[data-worker-completion] strong {
+        font-size: 13px;
+        font-weight: 700;
+      }
       .tp-worker-hover-pair {
         display: grid;
         grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
@@ -10113,20 +10287,14 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
     return head;
   }
 
-  function createWorkerHoverRow({ label, value, detail = '', href, marker = '' }) {
+  function createWorkerHoverRow({ label, value, detail = '', href }) {
     const link = document.createElement('a');
     link.className = 'tp-worker-hover-row';
     if (href) link.href = href;
 
     const labelElement = document.createElement('span');
     labelElement.className = 'tp-worker-hover-label';
-    if (marker) {
-      const markerElement = document.createElement('span');
-      markerElement.className = 'tp-worker-hover-marker tp-worker-hover-marker-' + marker;
-      markerElement.setAttribute('aria-hidden', 'true');
-      labelElement.appendChild(markerElement);
-    }
-    labelElement.appendChild(document.createTextNode(label));
+    labelElement.textContent = label;
 
     const valueElement = document.createElement('span');
     valueElement.className = 'tp-worker-hover-value';
@@ -10192,20 +10360,11 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
       totalValue: data.totalCompletedShifts,
       href: buildWorkerProfileURL(context.workerId, '#vagter')
     });
-    const sick = createWorkerHoverRow({
-      label: 'Sygemeldinger',
-      detail: '90 dage',
-      value: data.sickShifts,
-      href: buildWorkerProfileURL(context.workerId, '#vagter,annullerede'),
-      marker: 'sick'
+    const completion = createWorkerHoverRow({
+      label: 'Gennemførelsesprocent',
+      value: data.historySource ? '…' : (data.completionText ?? '–')
     });
-    const withdrawn = createWorkerHoverRow({
-      label: 'Sprunget fra vagter',
-      detail: '90 dage',
-      value: data.withdrawnShifts,
-      href: buildWorkerProfileURL(context.workerId, '#vagter,annullerede'),
-      marker: 'withdrawn'
-    });
+    completion.dataset.workerCompletion = 'true';
     const pair = document.createElement('div');
     pair.className = 'tp-worker-hover-pair';
     pair.append(
@@ -10222,10 +10381,9 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
     );
     popover.replaceChildren(
       createWorkerHoverHead(context.name),
+      completion,
       createWorkerCustomerHistoryRow(context, data),
       completed,
-      sick,
-      withdrawn,
       pair
     );
   }
@@ -10335,9 +10493,24 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
         if (!isCurrent() || !data) return;
         renderWorkerHoverData(popover, context, {...data, customerPending:!!context.customerNumber});
         positionWorkerHover(popover, activeImage);
-        const customerShifts = await getWorkerCustomerHistory(context.workerId, context.customerNumber).catch(() => null);
-        if (!isCurrent()) return;
-        // Keep focused profile links intact when the slower customer total arrives.
+        // Update numbers in place to keep focus on the existing profile links.
+        let customerShifts = null;
+        if (data.historySource) {
+          const history = await getWorkerCompletionHistory(context.workerId, data).catch(() => null);
+          if (!isCurrent()) return;
+          popover.querySelector('[data-worker-completion] strong').textContent = history?.completionText ?? '–';
+          if (history?.totalCompletedShifts != null) {
+            popover.querySelector('.tp-worker-hover-count:last-child strong').textContent = String(history.totalCompletedShifts);
+          }
+          if (history?.byCustomer && context.customerNumber) {
+            customerShifts = history.byCustomer[context.customerNumber] ?? 0;
+          }
+        } else if (data.byCustomer) {
+          if (context.customerNumber) customerShifts = data.byCustomer[context.customerNumber] ?? 0;
+        } else {
+          customerShifts = await getWorkerCustomerHistory(context.workerId, context.customerNumber).catch(() => null);
+          if (!isCurrent()) return;
+        }
         popover.querySelector('[data-customer-history]')?.replaceWith(createWorkerCustomerHistoryRow(context, {customerShifts}));
         positionWorkerHover(popover, activeImage);
       } catch (error) {
