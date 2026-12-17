@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Temponizer -> Pushover + Toast + Mail + SMS + Quick "Intet Svar" (AjourCare)
 // @namespace    ajourcare.dk
-// @version      8.0.12
+// @version      8.0.13
 // @description  Notifikation ved nye indgaaende vikarbeskeder, interesse og IPnordic-opkald, Pushover/Toast, Mail-status, SMS, hurtig telefonregistrering, vikaroverblik og autorisationskontrol.
 // @match        https://ajourcare.temponizer.dk/*
 // @grant        GM_xmlhttpRequest
@@ -24,7 +24,7 @@
 
 (() => {
   'use strict';
-  const TP_VERSION = '8.0.12';
+  const TP_VERSION = '8.0.13';
   const IS_TEST = globalThis.__TP_TEST_MODE__ === true;
 
   const PUSHOVER_CONFIG_KEY = 'tpPushoverAppConfigV1';
@@ -13001,7 +13001,8 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
       let url;
       try { url = new URL(link.href); } catch { return null; }
       const pages = url.searchParams.getAll('page'), workers = url.searchParams.getAll('vikar_id');
-      if (url.origin !== ORIGIN || url.pathname !== '/index.php' ||
+      // Book vagt uses query-relative shortcuts alongside absolute profile links.
+      if (url.origin !== ORIGIN || (url.pathname !== '/index.php' && url.pathname !== '/') ||
           pages.length !== 1 || pages[0] !== 'showvikaroplysninger' ||
           workers.length !== 1 || workers[0] !== workerId) return null;
     }
@@ -13022,9 +13023,17 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
     const popoverRect = popover.getBoundingClientRect();
     const gap = 5;
     let left = imageRect.right + gap;
-    if (left + popoverRect.width > window.innerWidth - gap) left = imageRect.left - popoverRect.width - gap;
-    left = Math.max(gap, Math.min(left, window.innerWidth - popoverRect.width - gap));
     let top = imageRect.top;
+    if (left + popoverRect.width > window.innerWidth - gap) {
+      left = imageRect.left - popoverRect.width - gap;
+      if (left < gap) {
+        // Keep the pointer on the photo when neither side has room for the card.
+        left = imageRect.left;
+        const below = window.innerHeight - imageRect.bottom;
+        top = below >= imageRect.top ? imageRect.bottom + gap : imageRect.top - popoverRect.height - gap;
+      }
+    }
+    left = Math.max(gap, Math.min(left, window.innerWidth - popoverRect.width - gap));
     top = Math.max(gap, Math.min(top, window.innerHeight - popoverRect.height - gap));
     popover.style.left = Math.round(left) + 'px';
     popover.style.top = Math.round(top) + 'px';
