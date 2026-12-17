@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Temponizer -> Pushover + Toast + Mail + SMS + Quick "Intet Svar" (AjourCare)
 // @namespace    ajourcare.dk
-// @version      8.0.13
+// @version      8.0.14
 // @description  Notifikation ved nye indgaaende vikarbeskeder, interesse og IPnordic-opkald, Pushover/Toast, Mail-status, SMS, hurtig telefonregistrering, vikaroverblik og autorisationskontrol.
 // @match        https://ajourcare.temponizer.dk/*
 // @grant        GM_xmlhttpRequest
@@ -24,7 +24,7 @@
 
 (() => {
   'use strict';
-  const TP_VERSION = '8.0.13';
+  const TP_VERSION = '8.0.14';
   const IS_TEST = globalThis.__TP_TEST_MODE__ === true;
 
   const PUSHOVER_CONFIG_KEY = 'tpPushoverAppConfigV1';
@@ -135,7 +135,7 @@
   const MAIL_FEED_STATE_KEY = 'tpMailFeedStateV1';
   const MAIL_MAX_AGE_MS = 10 * 60 * 1000;
   let tpSpDigestCache = { value: '', expires: 0 };
-  let tpSpEntityTypeCache = '';
+
   const workerHoverRequests = new Map();
   const eventJournal = createEventJournal();
 
@@ -572,6 +572,7 @@
     // Local to this runtime. No additional storage writes, external sharing or raw request data.
     const spFrom = Date.now(), spSources = new Map(), spRecent = [], spPauses = new Map();
     const spLimit = 96, spMax = 2147483647;
+    const activeReads = new Set();
     let spActive = 0, spPeak = 0;
     const spKnown = step => typeof step === 'string' && step !== 'lookup' && Object.hasOwn(steps,step);
     const spCount = (row,key) => row[key] = Math.min(spMax,(row[key] || 0) + 1);
@@ -717,6 +718,7 @@
       if (!spSources.has(step)) spSources.set(step,{
         started:0, finished:0, ok:0, errors:0, timer:0, transport:0, hidden:0, hiddenErrors:0,
         hiddenTimeouts:0, post:0, peak:0,
+        overlapStarts:0, overlapFinished:0, overlapTimeouts:0, overlapMail:0,
         confirmed:0, lastConfirmedAt:null, maxConfirmedGapMs:null, lastOkAt:null, maxOkGapMs:null,
         skipped:{}, durations:[]
       });
@@ -787,6 +789,12 @@
       const rows = headers.split(/\r?\n/).filter(h=>h.toLowerCase().startsWith(name+':'));
       if (rows.length!==1) return null;
       const value = rows[0].slice(name.length+1).trim();
+      if (name==='retry-after' && value.endsWith(' GMT')) {
+        const at = Date.parse(value);
+        if (!Number.isFinite(at) || new Date(at).toUTCString()!==value) return null;
+        const seconds = Math.ceil((at-Date.now())/1000);
+        return safeCount(seconds) ? seconds : null;
+      }
       return /^\d{1,7}$/.test(value) && safeCount(+value) ? +value : null;
     }
     function spRequest(options) {
@@ -808,6 +816,17 @@
       const row = spSource(step);
       const sample = {...moment(),step,method,automatic,concurrent:spActive,serverMs:null,retrySeconds:null,
         transport:'gm', dispatchMs:null};
+      // A slow call can begin alone and only overlap a later call. Record both
+      // directions locally, without retaining any URL, headers or identity.
+      sample.overlap = spActive > 0;
+      sample.withMail = false;
+      if (spActive) spCount(row,'overlapStarts');
+      for (const other of activeReads) {
+        other.overlap = true;
+        if (other.step==='mail') sample.withMail = true;
+        if (step==='mail') other.withMail = true;
+      }
+      activeReads.add(sample);
       const probe = observeTransport(sample,timeout);
       const checkId = options.trace?.checkId;
       if (safeCount(checkId) && Number.isInteger(checkId) && checkId>0) sample.checkId = checkId;
@@ -828,10 +847,14 @@
         finish(error,response,source) {
         const status = response?.status ?? error?.status;
         if (!probe.finish(error,status,source)) return;
+        activeReads.delete(sample);
         spActive--;
         spCount(row,'finished');
         const timedOut = source==='timer' || source==='transport';
         if (timedOut) spCount(row,source);
+        if (sample.overlap) spCount(row,'overlapFinished');
+        if (sample.overlap && timedOut) spCount(row,'overlapTimeouts');
+        if (sample.withMail) spCount(row,'overlapMail');
         if (error) {
           spCount(row,'errors');
           if (sample.hidden) spCount(row,'hiddenErrors');
@@ -1168,8 +1191,11 @@
   function truncateText(value, maxLength) {
     const text = normalizeText(value);
     if (text.length <= maxLength) return text;
-    if (maxLength <= 1) return text.slice(0, maxLength);
-    return text.slice(0, maxLength - 1).trimEnd() + '…';
+    if (maxLength <= 0) return '';
+    const end = maxLength === 1 ? 1 : maxLength - 1;
+    // Length limits are in UTF-16 units. Do not leave half of a surrogate pair.
+    const boundary = /[\uD800-\uDBFF]/.test(text[end-1]) ? end - 1 : end;
+    return text.slice(0, boundary).trimEnd() + (maxLength === 1 && boundary ? '' : '…');
   }
 
   function clampInteger(value, fallback = 0) {
@@ -1213,6 +1239,9 @@
   }
 
   function parseHtml(html) {
+    // Network readers pass the document already checked for a login page.
+    // Keep accepting text from frames and parser fixtures without caching it.
+    if (html?.nodeType === 9 && typeof html.querySelector === 'function') return html;
     const finish = diagnostics.begin('html', 100, 'processing');
     let parseError = null;
     try { return new DOMParser().parseFromString(String(html || ''), 'text/html'); }
@@ -1374,9 +1403,22 @@
     return matches;
   }
 
-  function parseWorkerProfileHTML(html) {
+  function workerProfileIdsMatch(root, workerId) {
+    for (const id of root.querySelectorAll('input[name="vikar_id"],input#vikar_id')) {
+      if (id.value !== String(workerId)) return false;
+    }
+    return true;
+  }
+
+  function parseWorkerProfileDocument(html, workerId) {
     const doc = parseHtml(html);
     if (doc.querySelector('#login-form, #password, form[action*="login"]')) throw new Error('Vikarprofil kunne ikke kontrolleres');
+    if (workerId != null && !workerProfileIdsMatch(doc, workerId)) throw new Error('Vikarprofilens id stemmer ikke');
+    return doc;
+  }
+
+  function parseWorkerProfileHTML(html, workerId) {
+    const doc = parseWorkerProfileDocument(html, workerId);
     const completedTabs = [
       doc.querySelector('#afholdtikkegodkendt_link'),
       doc.querySelector('#afholdtgodkendt_link'),
@@ -1403,8 +1445,8 @@
     }));
   }
 
-  function parseWorkerCompletedCounts(html) {
-    return workerHistoryCounts(parseHtml(html), WORKER_COMPLETED_TYPES);
+  function parseWorkerCompletedCounts(html, workerId) {
+    return workerHistoryCounts(parseWorkerProfileDocument(html, workerId), WORKER_COMPLETED_TYPES);
   }
 
   function readWorkerCustomerNumber(doc = document) {
@@ -1488,12 +1530,13 @@
     const values = new Map();
     for (const row of doc.querySelectorAll('tr')) {
       const cells = Array.from(row.cells || []);
-      for (let index = 0; index + 1 < cells.length; index += 2) {
+      for (let index = 0; index < cells.length; index += 2) {
         const label = normalizeText(cells[index].textContent).replace(/:\s*$/, '').toLocaleLowerCase('da');
-        if (!label || values.has(label)) continue;
-        const rawValue = normalizeText(cells[index + 1].textContent);
-        const match = rawValue.match(/-?[\d.]+/);
-        if (match) values.set(label, clampInteger(match[0].replace(/\./g, ''), 0));
+        if (label !== 'antal vagter' && label !== 'antal sygevagter') continue;
+        const rawValue = normalizeText(cells[index + 1]?.textContent);
+        const count = /^(?:\d+|\d{1,3}(?:\.\d{3})+)$/.test(rawValue) ? Number(rawValue.replace(/\./g, '')) : null;
+        const conflict = values.has(label) && values.get(label) !== count;
+        values.set(label, !conflict && Number.isSafeInteger(count) ? count : null);
       }
     }
     return {
@@ -1714,66 +1757,26 @@
     return previews;
   }
 
-  function parseOpenThreadPreview(doc = document) {
-    const wrapper = doc.querySelector('#smsmessages_wrapper');
-    if (!wrapper) return null;
-
-    const identitySource = [wrapper.id, wrapper.className, wrapper.getAttribute('data-vikar-id') || ''];
-    for (const input of Array.from(wrapper.querySelectorAll('input[type="hidden"]'))) {
-      identitySource.push(input.id || '', input.name || '', input.value || '');
-    }
-    const source = identitySource.join(' ');
-    const vikarMatch = source.match(/vikar(?:_id)?[^\d]{0,8}(\d+)/i);
-    const vagtMatch = source.match(/vagt(?:_avail)?(?:_id)?[^\d]{0,8}(\d+)/i);
-    if (!vikarMatch) return null;
-
-    const messages = Array.from(wrapper.querySelectorAll('.smsmessage'));
-    const latest = messages[messages.length - 1];
-    if (!latest) return null;
-    const incoming = latest.classList.contains('smsfrom')
-      ? true
-      : (latest.classList.contains('smsto') ? false : null);
-    const clone = latest.cloneNode(true);
-    clone.querySelectorAll('.smsdatetime, time, script, style').forEach(node => node.remove());
-    const snippet = truncateText(clone.textContent, 300);
-    if (!snippet) return null;
-
-    return {
-      type: Number(vagtMatch?.[1]) > 0 ? 'vagt' : 'generel',
-      vikarId: vikarMatch[1],
-      vagtId: Number(vagtMatch?.[1]) > 0 ? vagtMatch[1] : '',
-      incoming,
-      snippet
-    };
-  }
-
-  function enrichMessageRecords(records, sidebarPreviews, openPreview) {
+  function enrichMessageRecords(records, sidebarPreviews) {
     const previews = Array.isArray(sidebarPreviews) ? sidebarPreviews : [];
     return records.map(record => {
       const matchesThread = preview => preview
         && preview.type === record.type
         && String(preview.vikarId) === String(record.vikarId)
         && (record.type !== 'vagt' || String(preview.vagtId || '') === String(record.vagtId || ''));
-      const openMatches = matchesThread(openPreview);
       const matchingPreviews = previews.filter(matchesThread);
       const unreadIncoming = matchingPreviews.find(preview => preview.incoming === true && preview.unread === true);
       const unreadOutgoing = matchingPreviews.find(preview => preview.incoming === false && preview.unread === true);
       const sidebar = unreadIncoming || unreadOutgoing;
-      const snippet = openMatches ? openPreview.snippet : (sidebar?.snippet || '');
+      const snippet = sidebar?.snippet || '';
       const name = record.name === 'Ukendt vikar' && sidebar?.name ? sidebar.name : record.name;
-      const incoming = record.type === 'vagt'
-        ? true
-        : (openMatches && typeof openPreview.incoming === 'boolean'
-          ? openPreview.incoming
-          : (unreadIncoming ? true : (unreadOutgoing ? false : null)));
+      const incoming = record.type === 'vagt' || unreadIncoming ? true : (unreadOutgoing ? false : null);
       return { ...record, name, incoming, snippet: truncateText(snippet, 300) };
     });
   }
 
-  function buildMessageRecordMap(sourceRecords, sidebarPreviews, openPreview) {
-    const previews = Array.isArray(sidebarPreviews) ? sidebarPreviews : [];
-    const enriched = enrichMessageRecords(sourceRecords, previews, openPreview);
-    return recordsToMap(enriched);
+  function buildMessageRecordMap(sourceRecords, sidebarPreviews) {
+    return recordsToMap(enrichMessageRecords(sourceRecords, sidebarPreviews));
   }
 
   function messageRecordSignature(record) {
@@ -1938,10 +1941,19 @@
     return Array.from(merged.values());
   }
 
-  function prunePendingMessageEvents(pending, currentMap, currentTotal, rawTotal = currentTotal) {
+  function genericMessageStillUnread(event, currentTotal, rawTotal, userFallback, partial = false) {
+    if (rawTotal === 0) return false;
+    if (event.targetUsers != null) return userFallback >= event.targetUsers;
+    // On partial polls the raw count may include threads awaiting a direction check.
+    const total = partial ? Math.max(currentTotal || 0, rawTotal || 0) : currentTotal;
+    if (event.targetOther != null) return total - userFallback >= event.targetOther;
+    return total >= clampInteger(event.targetTotal, 1);
+  }
+
+  function prunePendingMessageEvents(pending, currentMap, currentTotal, rawTotal = currentTotal, userFallback) {
     const map = currentMap || {};
     return (pending || []).filter(event => {
-      if (event.kind === 'generic') return rawTotal !== 0 && currentTotal >= clampInteger(event.targetTotal, 1);
+      if (event.kind === 'generic') return genericMessageStillUnread(event, currentTotal, rawTotal, userFallback);
       const record = map[event.key];
       if (record?.unread > 0 && record.incoming == null) return true;
       if (!isIncomingMessageRecord(record)) return false;
@@ -2043,13 +2055,14 @@
       }
       const refresh = reusable && /^\d{1,2}:\d{2}$/.test(source.activity)
         && time - (old.historyCheckedAt || 0) >= GENERAL_HISTORY_REFRESH_MS;
-      if (!reusable || refresh) candidates.push({ source, priority:changed ? 0 : reusable ? 2 : 1,
+      // After changed rows, let retries and due refreshes share the same oldest-attempt queue.
+      if (!reusable || refresh) candidates.push({ source, priority:changed ? 0 : 1,
         lastAttempt:old?.historyRetryAt || old?.historyCheckedAt || 0 });
     }
     candidates.sort((a,b) => a.priority - b.priority || a.lastAttempt - b.lastAttempt);
     await mapLimit(candidates.slice(0, GENERAL_HISTORY_BATCH_SIZE), 2, async ({source}) => {
       try {
-        const html = await fetchText(ORIGIN + '/index.php?page=get_kommunikation_log&ajax=true&vikar_id='
+        const html = await fetchDocument(ORIGIN + '/index.php?page=get_kommunikation_log&ajax=true&vikar_id='
           + encodeURIComponent(source.vikarId) + '&log_offset=30&_=' + time);
         const detail = parseGeneralMessageHistoryHTML(html);
         records[source.key] = { ...source, ...detail, historyCheckedAt:time };
@@ -2243,7 +2256,8 @@
     const current = currentMap || {};
     return (pending || []).filter(event => {
       const entry = current[event.key];
-      return !!entry && !(event.entry?.interestDate && entry.interestDate
+      return !!entry && (!entry.occurrenceId || entry.occurrenceId === event.eventId)
+        && !(event.entry?.interestDate && entry.interestDate
         && event.entry.interestDate !== entry.interestDate);
     });
   }
@@ -2351,7 +2365,7 @@
       localStorage.setItem(key, JSON.stringify(value));
     } catch (error) {
       runtimeGuard.fail('storage');
-      console.warn('[TP] Kunne ikke gemme lokal status', error);
+      console.warn('[TP] Kunne ikke gemme lokal status', diagnostics.errorKind(error));
     }
   }
 
@@ -2371,10 +2385,11 @@
     });
     try {
       return await Promise.race([deadline, (async () => {
+        const { requireFull, ...requestOptions } = options || {};
         const response = await fetch(url, {
           credentials: 'same-origin',
           cache: 'no-store',
-          ...options,
+          ...requestOptions,
           signal: controller.signal,
           headers: {
             'Cache-Control': 'no-cache',
@@ -2384,6 +2399,9 @@
         });
         probe?.headers(response.status);
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        if (requireFull && (response.status !== 200 || response.headers?.has?.('Content-Range'))) {
+          throw new Error('TP_INCOMPLETE_RESPONSE');
+        }
         return await response[responseType]();
       })()]);
     } catch (error) {
@@ -2396,12 +2414,17 @@
     }
   }
 
-  async function fetchText(url, options, trace) {
+  function fetchDocument(url, options, trace) {
+    return fetchText(url, options, trace, true);
+  }
+
+  async function fetchText(url, options, trace, asDocument = false) {
     const html = await fetchWithTimeout(url, options, FETCH_TIMEOUT_MS, 'text', trace);
-    if (parseHtml(html).querySelector('#login-form, form[action*="login"]')) {
+    const doc = parseHtml(html);
+    if (doc.querySelector('#login-form, form[action*="login"]')) {
       throw new Error('TP_LOGIN_REQUIRED');
     }
-    return html;
+    return asDocument ? doc : html;
   }
 
   async function fetchJson(url, options) {
@@ -2415,7 +2438,7 @@
       ajax: 'true',
       term: normalized
     }).toString();
-    const html = await fetchText(ORIGIN + '/index.php', {
+    const html = await fetchDocument(ORIGIN + '/index.php', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
@@ -2458,7 +2481,11 @@
     saveJson(WORKER_HOVER_CACHE_KEY, cache);
   }
 
-  async function fetchWorkerCancellationSummary(workerId, range, type = 'annullerede') {
+  function fetchWorkerPage(url) {
+    return fetchDocument(url, {requireFull:true, redirect:'error'});
+  }
+
+  async function fetchWorkerCancellationSummary(workerId, range, type = 'annullerede', needNextPage) {
     if (!WORKER_CANCELLED_TYPES.includes(type)) throw new Error('Ukendt annulleringsliste');
     const pendingOffsets = [0];
     const visitedOffsets = new Set();
@@ -2468,10 +2495,11 @@
     while (pendingOffsets.length && visitedOffsets.size < WORKER_HOVER_CANCEL_PAGE_LIMIT) {
       const offset = pendingOffsets.shift();
       if (visitedOffsets.has(offset)) continue;
+      if (visitedOffsets.size && needNextPage && !needNextPage()) return null;
       visitedOffsets.add(offset);
       const url = ORIGIN + '/index.php?page=vagtlist_get&ajax=true&switchpage=true&vikar_id=' +
         encodeURIComponent(workerId) + '&type=' + type + '&field=dato&sort=desc&offset=' + offset;
-      const html = await fetchText(url);
+      const html = await fetchWorkerPage(url);
       if (!range) {
         const page = parseWorkerHistoryPage(html, type);
         if (!page.rows.length && (offset || page.offsets.length || pendingOffsets.length)) throw new Error('Tom side i vagthistorik');
@@ -2500,7 +2528,7 @@
     return { withdrawnShifts: pendingOffsets.length ? null : withdrawnShifts };
   }
 
-  async function fetchWorkerHoverData(workerId, cacheChecked = false) {
+  async function fetchWorkerHoverData(workerId, cacheChecked, needNextPage, showBase) {
     if (!cacheChecked) {
       const cached = cachedWorkerOverview(workerId);
       if (cached) return cached;
@@ -2514,86 +2542,102 @@
     const blockingsUrl = ORIGIN + '/index.php?page=get_blokeringer&vikar_id=' +
       encodeURIComponent(workerId) + '&ajax=true';
 
-    const [profileResult, statsResult, cancellationResult, blockingsResult] = await Promise.allSettled([
-      fetchText(profileUrl).then(parseWorkerProfileHTML),
-      fetchText(statsUrl).then(parseWorkerStatsHTML),
-      fetchWorkerCancellationSummary(workerId),
-      fetchText(blockingsUrl).then(parseWorkerBlockingsHTML)
+    const basis = Promise.allSettled([
+      fetchWorkerPage(profileUrl).then(html => parseWorkerProfileHTML(html, workerId)),
+      fetchWorkerPage(statsUrl).then(parseWorkerStatsHTML),
+      fetchWorkerPage(blockingsUrl).then(parseWorkerBlockingsHTML)
     ]);
-
-    if ([profileResult, statsResult, cancellationResult, blockingsResult].every(result => result.status === 'rejected')) {
-      throw new Error('Alle vikarens datakilder fejlede');
-    }
-
+    const cancellations = fetchWorkerCancellationSummary(workerId, undefined, 'annullerede', needNextPage).catch(() => null);
+    const [profileResult, statsResult, blockingsResult] = await basis;
     const profile = profileResult.status === 'fulfilled' ? profileResult.value : {};
     const stats = statsResult.status === 'fulfilled' ? statsResult.value : {};
-    const cancellations = cancellationResult.status === 'fulfilled' ? cancellationResult.value : null;
     const counts = profile.historyCounts;
-    // An unnumbered tab is not evidence for zero. The customer lookup can
-    // subsequently see a nonempty list while the original total is uncertain.
-    const hasCompletedCounts = counts && WORKER_COMPLETED_TYPES.every(type => Number.isSafeInteger(counts[type]));
+    // Both totals need all five tabs. Paid rows may also appear as cancellations.
+    const complete = counts && Object.values(counts).every(Number.isSafeInteger);
     const data = {
       completedShifts: stats.completedShifts ?? null,
-      totalCompletedShifts: hasCompletedCounts ? (profile.totalCompletedShifts ?? null) : null,
+      totalCompletedShifts: complete ? profile.totalCompletedShifts : null,
+      historySource: complete ? {counts, cancellations:null} : null,
       complaints: profile.complaints ?? null,
       blockings: blockingsResult.status === 'fulfilled' ? blockingsResult.value : null
     };
-    if (counts && Object.values(counts).every(Number.isSafeInteger)) {
-      data.historySource = {counts, cancellations};
+    if (complete) showBase(data);
+    const rows = await cancellations;
+    if (!rows && [profileResult, statsResult, blockingsResult].every(result => result.status === 'rejected')) {
+      throw new Error('Alle vikarens datakilder fejlede');
     }
+    if (complete) data.historySource.cancellations = rows;
     return data;
   }
 
   let workerHoverActive = 0;
-  const workerHoverQueue = new Map();
+  const workerHoverJobs = new Map();
 
-  function drainWorkerHoverQueue(justChecked = null) {
-    for (const [key, job] of workerHoverQueue) {
-      if (job.consumers.some(isCurrent => isCurrent())) continue;
-      workerHoverQueue.delete(key);
-      workerHoverRequests.delete(key);
-      job.resolve(null);
-    }
-    while (workerHoverActive < 2 && workerHoverQueue.size) {
-      const [key, job] = workerHoverQueue.entries().next().value;
-      workerHoverQueue.delete(key);
-      workerHoverActive++;
-      // Only a job started in this same synchronous lookup can skip a second
-      // storage read. Delayed jobs must check for newly available data again.
-      fetchWorkerHoverData(key, key === justChecked).then(job.resolve, job.reject).finally(() => {
-        workerHoverRequests.delete(key);
-        workerHoverActive--;
-        drainWorkerHoverQueue();
-      });
+  async function runWorkerHoverJob(key, job, cacheChecked) {
+    job.active = true;
+    workerHoverActive++;
+    const needNextPage = () => {
+      // Reopening a photo may add a new consumer while the previous page is in flight.
+      if (job.consumers.some(consumer => consumer.isCurrent())) return true;
+      job.stopped = true;
+      return false;
+    };
+    const showBase = data => {
+      job.base = data;
+      for (const consumer of job.consumers) consumer.showBase?.(data);
+    };
+    try {
+      const data = await fetchWorkerHoverData(key, cacheChecked, needNextPage, showBase);
+      job.resolve(job.stopped ? null : data);
+    } catch (error) {
+      job.reject(error);
+    } finally {
+      // A stopped scan may still await a profile while a fresh lookup has already started.
+      if (workerHoverJobs.get(key) === job) workerHoverJobs.delete(key);
+      workerHoverActive--;
+      drainWorkerHoverQueue();
     }
   }
 
-  function getWorkerHoverData(workerId, isCurrent = () => true) {
+  function drainWorkerHoverQueue(justChecked = null) {
+    for (const [key, job] of workerHoverJobs) {
+      if (job.active) continue;
+      if (!job.consumers.some(consumer => consumer.isCurrent())) {
+        workerHoverJobs.delete(key);
+        job.resolve(null);
+        continue;
+      }
+      // Only a job started in this same synchronous lookup can skip a second
+      // storage read. Delayed jobs must check for newly available data again.
+      if (workerHoverActive < 2) void runWorkerHoverJob(key, job, key === justChecked);
+    }
+  }
+
+  function getWorkerHoverData(workerId, isCurrent = () => true, showBase) {
     const key = String(workerId);
     const cached = cachedWorkerOverview(key);
     if (cached) {
       drainWorkerHoverQueue();
       return Promise.resolve(cached);
     }
-    if (!workerHoverRequests.has(key)) {
+    let job = workerHoverJobs.get(key);
+    if (!job || job.stopped) {
       let resolve, reject;
       const promise = new Promise((onSuccess, onError) => { resolve = onSuccess; reject = onError; });
-      workerHoverRequests.set(key, promise);
-      workerHoverQueue.set(key, {resolve, reject, consumers:[isCurrent]});
-    } else if (workerHoverQueue.has(key)) {
-      workerHoverQueue.get(key).consumers.push(isCurrent);
+      job = {promise, resolve, reject, consumers:[]};
+      workerHoverJobs.set(key, job);
     }
-    const promise = workerHoverRequests.get(key);
-    // Only queued obsolete work is dropped; shared in-flight reads can finish and populate the cache.
+    job.consumers.push({isCurrent, showBase});
+    if (job.base) showBase?.(job.base);
     drainWorkerHoverQueue(key);
-    return promise;
+    return job.promise;
   }
 
   async function fetchWorkerCustomerHistory(workerId) {
     const cacheKey = 'history:' + workerId;
     const cached = getCachedWorkerHoverData(cacheKey);
     if (cached?.byCustomer) return cached.byCustomer;
-    const counts = parseWorkerCompletedCounts(await fetchText(buildWorkerProfileURL(workerId)));
+    const counts = parseWorkerCompletedCounts(await fetchWorkerPage(buildWorkerProfileURL(workerId)), workerId);
     const records = await readWorkerCompletedRows(workerId, counts);
     const byCustomer = workerCustomerCounts(records, workerLocalTime());
     saveCachedWorkerHoverData(cacheKey, {byCustomer});
@@ -2614,7 +2658,7 @@
         visited.add(offset);
         const params = new URLSearchParams({page:'vagtlist_get', ajax:'true', switchpage:'true',
           vikar_id:String(workerId), type, field:'dato', sort:'desc', offset:String(offset)});
-        const parsed = parseWorkerCompletedPage(await fetchText(ORIGIN + '/index.php?' + params), type);
+        const parsed = parseWorkerCompletedPage(await fetchWorkerPage(ORIGIN + '/index.php?' + params), type);
         if (!parsed.rows.length) throw new Error('Ufuldstændig vagthistorik');
         for (const row of parsed.rows) {
           // Adjacent pages can overlap; identical rows still count only once.
@@ -2658,9 +2702,9 @@
     const stamp = Date.now();
     const [counterResult, vagtResult, generalResult, allGeneralResult] = await Promise.allSettled([
       fetchJson(MSG_COUNTER_URL + '&_=' + stamp),
-      fetchText(MSG_LIST_URLS.vagt + '&_=' + stamp),
-      fetchText(MSG_LIST_URLS.generel + '&_=' + stamp),
-      fetchText(MSG_LIST_URLS.allGenerel + '&_=' + stamp)
+      fetchDocument(MSG_LIST_URLS.vagt + '&_=' + stamp),
+      fetchDocument(MSG_LIST_URLS.generel + '&_=' + stamp),
+      fetchDocument(MSG_LIST_URLS.allGenerel + '&_=' + stamp)
     ]);
 
     const loginFailure = [vagtResult, generalResult, allGeneralResult].find(result =>
@@ -2702,7 +2746,6 @@
     let effectiveCounters = counters;
     // Page DOM can lag behind another tab. Notification text comes from a fresh read-only overview.
     let sidebar = [];
-    const openThread = null;
     const previousState = loadJson(ST_MSG_KEY, getDefaultMessageState());
     const selectedGeneral = selectGeneralHistoryRecords(generalIndex.records, allGeneralIndex.records, previousState, stamp);
     const sourceRecords = [...vagtIndex.records, ...selectedGeneral.records].filter(record => record.unread > 0);
@@ -2710,7 +2753,7 @@
       ?? vagtIndex.records.filter(record => record.unread > 0).length;
     const counterTotal = resolveMessageCounterTotal(counters, vagtIndex.records, generalIndex.records);
     let recordMap = carryForwardMessageDetails(
-      buildMessageRecordMap(sourceRecords, sidebar, openThread),
+      buildMessageRecordMap(sourceRecords, sidebar),
       previousState.records || {}
     );
     let detailedTotal = countUnreadMessageThreads(recordMap);
@@ -2723,7 +2766,7 @@
     // en frisk, læsende forside og accepter først derefter en højere total.
     if ((topMenuTotal ?? 0) > counterTotal) {
       try {
-        const homepageDoc = parseHtml(await fetchText(ORIGIN + '/index.php?_=' + Date.now()));
+        const homepageDoc = await fetchDocument(ORIGIN + '/index.php?_=' + Date.now());
         const freshTopMenuTotal = parseTopMenuMessageCount(homepageDoc) ?? 0;
         if (freshTopMenuTotal > counterTotal) {
           const inferredGeneral = Math.max(0, freshTopMenuTotal - vagtTotal);
@@ -2733,7 +2776,7 @@
           };
           sidebar = parseSidebarPreviews(homepageDoc);
           recordMap = carryForwardMessageDetails(
-            buildMessageRecordMap(sourceRecords, sidebar, openThread),
+            buildMessageRecordMap(sourceRecords, sidebar),
             previousState.records || {}
           );
           detailedTotal = countUnreadMessageThreads(recordMap);
@@ -2742,7 +2785,7 @@
           homepageEnriched = true;
         }
       } catch (error) {
-        console.warn('[TP][MSG] Kunne ikke bekræfte topmenuens beskedtal', error);
+        console.warn('[TP][MSG] Kunne ikke bekræfte topmenuens beskedtal', diagnostics.errorKind(error));
       }
     }
 
@@ -2784,13 +2827,11 @@
       && !snapshot.rawTotal && !snapshot.total) return snapshot;
 
     try {
-      const homepageHtml = await fetchText(ORIGIN + '/index.php?_=' + Date.now());
-      const homepageDoc = parseHtml(homepageHtml);
+      const homepageDoc = await fetchDocument(ORIGIN + '/index.php?_=' + Date.now());
       const freshPreviews = parseSidebarPreviews(homepageDoc);
       const records = buildMessageRecordMap(
         snapshot.sourceRecords || Object.values(snapshot.records || {}),
-        freshPreviews,
-        null
+        freshPreviews
       );
       const detailedTotal = countUnreadMessageThreads(records);
       const incomingTotal = countIncomingUnreadThreads(records);
@@ -2805,7 +2846,7 @@
           + clampInteger(snapshot.userFallback, 0)
       };
     } catch (error) {
-      console.warn('[TP][MSG] Kunne ikke hente frisk beskedoversigt', error);
+      console.warn('[TP][MSG] Kunne ikke hente frisk beskedoversigt', diagnostics.errorKind(error));
       throw error;
     }
   }
@@ -2814,13 +2855,13 @@
       + '&vagt_type=' + encodeURIComponent(shift.type)
       + '&vagt_avail_id=' + encodeURIComponent(shift.id)
       + '&_=' + Date.now();
-    let entries = parseInterestDetailHTML(await fetchText(url), shift);
+    let entries = parseInterestDetailHTML(await fetchDocument(url), shift);
     if (entries.length !== shift.count) {
       await sleep(650);
-      entries = parseInterestDetailHTML(await fetchText(url + '&retry=' + Date.now()), shift);
+      entries = parseInterestDetailHTML(await fetchDocument(url + '&retry=' + Date.now()), shift);
     }
     if (entries.length !== shift.count) {
-      throw new Error(`Interesselisten for vagt ${shift.id} var ufuldstændig (${entries.length}/${shift.count})`);
+      throw new Error('Interesselisten for vagten var ufuldstændig');
     }
     return entries;
   }
@@ -2829,7 +2870,7 @@
     if (shift.type !== 'multi') return [shift];
     // The group badge counts worker/shift pairs, not the worker cards in its popup.
     const readMembers = async () => {
-      const html = await fetchText(ORIGIN + '/index.php', {
+      const html = await fetchDocument(ORIGIN + '/index.php', {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({ page: 'get_multi_vagter', ajax: 'true',
@@ -2851,7 +2892,7 @@
   }
 
   async function fetchInterestSnapshot() {
-    const overview = parseInterestOverviewHTML(await fetchText(INTEREST_URL + '&_=' + Date.now()));
+    const overview = parseInterestOverviewHTML(await fetchDocument(INTEREST_URL + '&_=' + Date.now()));
     if (!overview.recognized) {
       throw new Error('Kunne ikke genkende interessetællerne på siden');
     }
@@ -2861,14 +2902,16 @@
       try { return await expandInterestShift(shift); }
       catch (error) {
         failedShifts.push(String(shift.id));
-        console.warn('[TP][INT] Bevarer seneste status for multivagt', shift.id, error?.message);
+        console.warn('[TP][INT] Bevarer seneste status for multivagt', diagnostics.errorKind(error));
         return [];
       }
     });
     const shifts = new Map();
+    let overlap = 0;
     for (const shift of expanded.flat()) {
       const old = shifts.get(String(shift.id));
       if (old && old.count !== shift.count) throw new Error('Modstridende interessetal for samme vagt');
+      if (old) overlap += shift.count;
       shifts.set(String(shift.id), { ...old, ...shift, groupId: shift.groupId || old?.groupId });
     }
     // Two bounded stages keep the global request limit intact, also with several groups.
@@ -2882,7 +2925,7 @@
             entry.shift?.type === 'multi' && String(entry.vagtId) === shift.groupId))) {
           failedShifts.push(shift.groupId);
         }
-        console.warn('[TP][INT] Bevarer seneste status for vagt', shift.id, error?.message);
+        console.warn('[TP][INT] Bevarer seneste status for vagt', diagnostics.errorKind(error));
         return [];
       }
     });
@@ -2891,7 +2934,7 @@
     const carried = retained.filter(entry => interestBelongsToFailedShift(entry, overview.missingShifts)
       && !shifts.has(String(entry.vagtId)));
     return {
-      total: overview.total + carried.length,
+      total: overview.total - overlap + carried.length,
       pairs: entriesToMap([...retained, ...nested.flat()]),
       failedShifts,
       observedAt: Date.now()
@@ -2991,17 +3034,20 @@
         localStorage.setItem(key, JSON.stringify({ token, until: Date.now() + MUTEX_LEASE_MS }));
         await sleep(25 + Math.floor(Math.random() * 35));
         const verified = JSON.parse(localStorage.getItem(key) || 'null');
-        if (verified?.token === token) {
+        if (verified?.token === token && verified.until > Date.now()) {
+          const ownsLock = () => {
+            const latest = JSON.parse(localStorage.getItem(key) || 'null');
+            return latest?.token === token && latest.until > Date.now();
+          };
           const renewal = setInterval(() => {
             try {
-              const latest = JSON.parse(localStorage.getItem(key) || 'null');
-              if (latest?.token === token) {
+              if (ownsLock()) {
                 localStorage.setItem(key, JSON.stringify({ token, until: Date.now() + MUTEX_LEASE_MS }));
               }
             } catch (_) {}
           }, MUTEX_LEASE_MS / 3);
           try {
-            return await task();
+            return await task(ownsLock);
           } finally {
             clearInterval(renewal);
             try {
@@ -3031,21 +3077,21 @@
             started = true;
             timing?.('acquired');
             finishWait();
-            return task();
+            return task(() => true);
           }
         );
       }
     } catch (error) {
       if (started) throw error;
       diagnostics.record('lock', 'error', { outcome:'fallback' }, true);
-      console.warn('[TP] Browserens flerfanelås fejlede; bruger lokal reserve.', error);
+      console.warn('[TP] Browserens flerfanelås fejlede; bruger lokal reserve.', diagnostics.errorKind(error));
     }
     try {
-      const result = await withLocalStorageMutex(name, () => {
+      const result = await withLocalStorageMutex(name, ownsLock => {
         started = true;
         timing?.('fallback');
         finishWait();
-        return task();
+        return task(ownsLock);
       });
       if (!started) finishWait(new Error('Timeout'));
       return result;
@@ -3260,8 +3306,12 @@
     });
     for (const item of runtimeGuard.failures()) entries.push({warning:true,text:item.label + ': fejl. Genindlæs siden.'});
     let outstanding = [];
-    try { outstanding = getNotificationOutbox().filter(job => !['sent', 'cancelled'].includes(job.status)); }
-    catch (_) { entries.push({warning:true,text:'Browserlager: afsendelseskøen kunne ikke læses.'}); }
+    let unreadable = false;
+    try {
+      outstanding = getNotificationOutbox(true, () => { unreadable = true; })
+        .filter(job => !['sent', 'cancelled'].includes(job.status));
+    } catch (_) { unreadable = true; }
+    if (unreadable) entries.push({warning:true,text:'Browserlager: afsendelseskøen kunne ikke læses.'});
     if (outstanding.length) entries.push({ warning: true, text: `Pushover: ${outstanding.length} afsendelse(r) afventer eller kræver kontrol. Klik for status.` });
     const warning = entries.some(entry => entry.warning);
     indicator.textContent = warning ? '!' : '\u00b7';
@@ -3321,9 +3371,19 @@
     return true;
   }
 
-  function dispatchNotification(kind, enableKey, notification, eventIds = [], events = []) {
-    const enabled = localStorage.getItem(enableKey) === 'true';
-    if (enabled) enqueueNotification(kind, enableKey, notification, eventIds, events);
+  function bindPushChoice(events, enableKey) {
+    if (!events.length) return events;
+    // null = push was off. An empty id retains the existing wait for the first key.
+    const pushRecipient = localStorage.getItem(enableKey) === 'true' ? pushRecipientId() : null;
+    return events.map(event => ({ ...event, pushRecipient }));
+  }
+
+  function dispatchNotification(kind, enableKey, notification, eventIds, events, recipient) {
+    // Pending events from older versions have no proof of opt-in. Keep local display.
+    if (typeof recipient === 'string' && localStorage.getItem(enableKey) === 'true') {
+      enqueueNotification(kind, enableKey, notification, eventIds, events, recipient);
+    }
+    if (recipient && recipient !== pushRecipientId()) return false;
     if (!takeNotificationDeliveryLock(kind, notification, eventIds)) {
       diagnostics.record(kind === 'msg' ? 'messages' : 'interest', 'skip', { outcome:'duplicate' });
       console.info('[TP] Ignorerer en allerede leveret notifikation:', kind);
@@ -3334,10 +3394,54 @@
     return true;
   }
 
+  // Keep the entire batch pending until the outbox or local delivery lock exists.
+  // A crash before cleanup must not merge an already queued batch with new events.
+  function recoverPendingEvents(state) {
+    const pending = Array.isArray(state.pending) ? state.pending : [];
+    if (!state.dispatching) return pending;
+    const batches = Array.isArray(state.dispatching) ? state.dispatching : [state.dispatching];
+    const queued = new Set();
+    for (const batch of batches) {
+      if (!batch?.id || !Array.isArray(batch.ids)) continue;
+      if (localStorage.getItem(OUTBOX_PREFIX + batch.id) === null &&
+          !loadJson(NOTIFICATION_DELIVERY_KEY, {})?.[batch.id]) continue;
+      for (const id of batch.ids) queued.add(id);
+    }
+    return pending.filter(event => !queued.has(event.eventId));
+  }
+
+  function dispatchPending(key, state, kind, enableKey, events, format) {
+    // A restart may bring fresh events for a different recipient into the same poll.
+    const groups = new Map();
+    for (const event of events) {
+      const recipient = event.pushRecipient ?? null;
+      if (!groups.has(recipient)) groups.set(recipient, []);
+      groups.get(recipient).push(event);
+    }
+    const dispatching = Array.from(groups, ([recipient, group]) => {
+      const ids = group.map(event => event.eventId);
+      return { id:notificationDeliveryId(kind, null, ids), ids, recipient };
+    });
+    const value = JSON.stringify({ ...state, dispatching });
+    try {
+      localStorage.setItem(key, value);
+      if (localStorage.getItem(key) !== value) throw new Error('Afventende hændelser kunne ikke gemmes');
+    } catch (error) {
+      runtimeGuard.fail('storage');
+      throw error;
+    }
+    for (const { ids, recipient } of dispatching) {
+      const group = groups.get(recipient);
+      dispatchNotification(kind, enableKey, format(group), ids, group, recipient);
+    }
+    const queued = new Set(events.map(event => event.eventId));
+    return state.pending.filter(event => !queued.has(event.eventId));
+  }
+
   function processMessageSnapshot(snapshot) {
     const state = { ...getDefaultMessageState(), ...loadJson(ST_MSG_KEY, getDefaultMessageState()) };
     state.records = state.records && typeof state.records === 'object' ? state.records : {};
-    state.pending = Array.isArray(state.pending) ? state.pending : [];
+    state.pending = recoverPendingEvents(state);
     const observedAt = Date.now();
     let seen = rememberMessageRecords(
       pruneSeenMessageEvents(state.seen, observedAt),
@@ -3351,6 +3455,7 @@
         initialized: true,
         total: snapshot.total,
         rawTotal: clampInteger(snapshot.rawTotal, snapshot.total),
+        userFallback: snapshot.userFallback,
         records: snapshot.records,
         pending: [],
         seen,
@@ -3371,20 +3476,29 @@
       return record.messageIdentity && record.messageIdentity === previous?.messageIdentity
         && isIncomingMessageRecord(record) && !isIncomingMessageRecord(previous);
     }).length;
-    const totalDelta = Math.max(0, snapshot.total - clampInteger(state.total, 0) - restoredKnownThreads);
+    // Older snapshots stored only the aggregate. Compare that once before separating user messages.
+    const separateUsers = Number.isSafeInteger(snapshot.userFallback) && Number.isSafeInteger(state.userFallback);
+    const previousTotal = clampInteger(state.total, 0);
     let genericSequence = clampInteger(state.genericSequence, 0);
-    if (snapshot.rawTotal !== 0 && totalDelta > detailedDelta) {
-      const unknownDelta = totalDelta - detailedDelta;
+    function addGeneric(delta, key, target) {
+      if (snapshot.rawTotal === 0 || delta <= 0) return;
       genericSequence += 1;
       events.push({
         kind: 'generic',
-        key: `generic:${snapshot.total}`,
-        eventId: `generic:${genericSequence}:${snapshot.total}:${clampInteger(state.total, 0)}`,
-        delta: unknownDelta,
+        key,
+        eventId: `generic:${genericSequence}:${snapshot.total}:${previousTotal}`,
+        delta,
         targetTotal: snapshot.total,
-        text: unknownDelta === 1 ? 'Ny ulæst besked' : `${unknownDelta} nye ulæste beskeder`
+        ...target,
+        text: delta === 1 ? 'Ny ulæst besked' : `${delta} nye ulæste beskeder`
       });
     }
+    const userDelta = separateUsers ? snapshot.userFallback - state.userFallback : 0;
+    if (separateUsers) addGeneric(userDelta, `generic:users:${snapshot.userFallback}`, { targetUsers:snapshot.userFallback });
+    const otherDelta = snapshot.total - previousTotal - userDelta - restoredKnownThreads - detailedDelta;
+    const targetOther = snapshot.total - snapshot.userFallback;
+    if (separateUsers) addGeneric(otherDelta, `generic:other:${targetOther}`, { targetOther });
+    else addGeneric(otherDelta, `generic:${snapshot.total}`, {});
 
     const historySince = snapshot.generalHistorySince || 0;
     events = events.filter(event => {
@@ -3398,31 +3512,31 @@
     for (const event of events) seen[event.eventId] = observedAt;
     seen = rememberMessageRecords(seen, snapshot.records, observedAt);
 
-    let pending = prunePendingMessageEvents(state.pending, snapshot.records, snapshot.total, snapshot.rawTotal);
-    pending = mergePendingEvents(pending, events);
+    let pending = prunePendingMessageEvents(state.pending, snapshot.records, snapshot.total, snapshot.rawTotal, snapshot.userFallback);
+    pending = mergePendingEvents(pending, bindPushChoice(events, 'tpPushEnableMsg'));
     let lastPush = clampInteger(state.lastPush, 0);
     let queued = [];
 
-    const ready = pending.filter(event => event.kind === 'generic' || isIncomingMessageRecord(snapshot.records?.[event.key]));
-    if (ready.length && Date.now() - lastPush > SUPPRESS_MS && takeChannelLock('msg')) {
-      dispatchNotification('msg', 'tpPushEnableMsg', formatMessageNotification(ready), ready.map(event => event.eventId), ready);
-      queued = ready;
-      const queuedIds = new Set(ready.map(event => event.eventId));
-      pending = pending.filter(event => !queuedIds.has(event.eventId));
-      lastPush = Date.now();
-    }
-
-    saveJson(ST_MSG_KEY, {
+    const next = {
       initialized: true,
       total: snapshot.total,
       rawTotal: clampInteger(snapshot.rawTotal, snapshot.total),
+      userFallback: snapshot.userFallback,
       records: snapshot.records,
       pending,
       seen,
       lastPush,
       genericSequence,
       generalIndex:snapshot.generalIndex, generalHistorySince:snapshot.generalHistorySince
-    });
+    };
+    const ready = pending.filter(event => event.kind === 'generic' || isIncomingMessageRecord(snapshot.records?.[event.key]));
+    if (ready.length && Date.now() - lastPush > SUPPRESS_MS && takeChannelLock('msg')) {
+      pending = dispatchPending(ST_MSG_KEY, next, 'msg', 'tpPushEnableMsg', ready, formatMessageNotification);
+      queued = ready;
+      lastPush = Date.now();
+    }
+
+    saveJson(ST_MSG_KEY, { ...next, pending, lastPush });
     updateMessageBadge(messageBadgeTotal(snapshot));
     return { baseline: false, events, queued, pending };
   }
@@ -3430,7 +3544,7 @@
   function processInterestSnapshot(snapshot) {
     const state = { ...getDefaultInterestState(), ...loadJson(ST_INT_KEY, getDefaultInterestState()) };
     state.pairs = state.pairs && typeof state.pairs === 'object' ? state.pairs : {};
-    state.pending = Array.isArray(state.pending) ? state.pending : [];
+    state.pending = recoverPendingEvents(state);
 
     if (!state.initialized) {
       saveJson(ST_INT_KEY, {
@@ -3452,28 +3566,35 @@
     const events = diffInterestPairs(state.pairs, snapshot.pairs)
       .filter(event => !interestBelongsToFailedShift(event.entry, baselinePendingShifts))
       .map(event => ({ ...event, eventId: `${event.key}:occurrence:${++eventSequence}` }));
-    let pending = prunePendingInterestEvents(state.pending, snapshot.pairs);
-    pending = mergePendingEvents(pending, events);
+    // The source only timestamps to the minute. Carry the occurrence until a confirmed withdrawal.
+    const occurrences = new Map(events.map(event => [event.key, event.eventId]));
+    const pairs = Object.fromEntries(Object.entries(snapshot.pairs).map(([key, entry]) => {
+      const occurrenceId = occurrences.get(key) || state.pairs[key]?.occurrenceId;
+      return [key, occurrenceId ? { ...entry, occurrenceId } : entry];
+    }));
+    let pending = prunePendingInterestEvents(state.pending, pairs);
+    pending = mergePendingEvents(pending, bindPushChoice(events, 'tpPushEnableInt'));
     let lastPush = clampInteger(state.lastPush, 0);
     let queued = [];
 
-    if (pending.length && Date.now() - lastPush > SUPPRESS_MS && takeChannelLock('int')) {
-      dispatchNotification('int', 'tpPushEnableInt', formatInterestNotification(pending), pending.map(event => event.eventId), pending);
-      queued = pending;
-      pending = [];
-      lastPush = Date.now();
-    }
-
-    saveJson(ST_INT_KEY, {
+    const next = {
       initialized: true,
       total: snapshot.total,
-      pairs: snapshot.pairs,
+      pairs,
       failedShifts: snapshot.failedShifts || [],
       baselinePendingShifts: baselinePendingShifts.filter(id => (snapshot.failedShifts || []).includes(id)),
       eventSequence,
       pending,
       lastPush
-    });
+    };
+    const ready = pending.filter(event => !interestBelongsToFailedShift(pairs[event.key], snapshot.failedShifts || []));
+    if (ready.length && Date.now() - lastPush > SUPPRESS_MS && takeChannelLock('int')) {
+      pending = dispatchPending(ST_INT_KEY, next, 'int', 'tpPushEnableInt', ready, formatInterestNotification);
+      queued = ready;
+      lastPush = Date.now();
+    }
+
+    saveJson(ST_INT_KEY, { ...next, pending, lastPush });
     updateInterestBadge(snapshot.total);
     return { baseline: false, events, queued, pending };
   }
@@ -3506,7 +3627,7 @@
       });
     } catch (error) {
       pollError = error;
-      console.warn('[TP][ERR][MSG]', error);
+      console.warn('[TP][ERR][MSG]', diagnostics.errorKind(error));
       if (isCurrentLeadership(generation)) setPollingHealth('msg', pollingFailureText(error));
     } finally {
       messagePollInFlight = false;
@@ -3536,7 +3657,7 @@
       });
     } catch (error) {
       pollError = error;
-      console.warn('[TP][ERR][INT]', error);
+      console.warn('[TP][ERR][INT]', diagnostics.errorKind(error));
       if (isCurrentLeadership(generation)) setPollingHealth('int', pollingFailureText(error));
     } finally {
       interestPollInFlight = false;
@@ -3783,15 +3904,21 @@
     if (userKey !== getUserKey() || hasNewerLeader()) {
       return { status: 'waiting', reason: 'Afventer korrekt version og modtager.' };
     }
+    return submitPushover(encodePushover(message,title,appToken,userKey));
+  }
+
+  function encodePushover(message, title, appToken, userKey) {
     const safeTitle = truncateText(title, 80);
     const safeMessage = truncateText(message, 850);
-    const body = [
+    return [
       'token=' + encodeURIComponent(appToken),
       'user=' + encodeURIComponent(userKey),
       'title=' + encodeURIComponent(safeTitle),
       'message=' + encodeURIComponent(safeMessage)
     ].join('&');
+  }
 
+  function submitPushover(body) {
     return new Promise(resolve => {
       let finished = false;
       const finish = result => {
@@ -3833,10 +3960,40 @@
   const OUTBOX_PREFIX = 'tpPushOutboxV1_';
   let outboxInFlight = false;
 
-  function getNotificationOutbox() {
-    return Object.keys(localStorage).filter(key => key.startsWith(OUTBOX_PREFIX))
-      .map(key => loadJson(key, null)).filter(job => job?.id && Number.isFinite(job.createdAt))
-      .sort((left, right) => left.createdAt - right.createdAt);
+  // Only immutable terminal receipts can be skipped. Never cache payloads,
+  // unresolved deliveries, or a parent whose split still needs recovery.
+  const outboxReceipts = new Map();
+  let receiptScanAt = 0;
+  globalThis.addEventListener?.('storage', event => {
+    if (event.key == null) outboxReceipts.clear();
+    else if (event.key.startsWith(OUTBOX_PREFIX)) outboxReceipts.delete(event.key);
+  });
+
+  function getNotificationOutbox(skipReceipts = false, onUnreadable) {
+    const time = now();
+    if (time < receiptScanAt || time - receiptScanAt >= 60000) {
+      // Also revalidate after missing a storage event or resuming a tab.
+      outboxReceipts.clear();
+      receiptScanAt = time;
+    }
+    const jobs = [];
+    for (const key of Object.keys(localStorage)) {
+      if (!key.startsWith(OUTBOX_PREFIX)) continue;
+      if (skipReceipts && outboxReceipts.get(key) >= time) continue;
+      const job = loadJson(key, null);
+      if (!job?.id || !Number.isFinite(job.createdAt) || key !== OUTBOX_PREFIX + job.id) {
+        // Never follow a damaged receipt's id into a different job.
+        onUnreadable?.();
+        continue;
+      }
+      const expires = job.createdAt + MESSAGE_SEEN_TTL_MS;
+      if (!job.splitJobs && (job.status === 'sent' || job.status === 'cancelled') && expires >= time) {
+        if (outboxReceipts.size < 2000) outboxReceipts.set(key, expires);
+        if (skipReceipts) continue;
+      } else outboxReceipts.delete(key);
+      jobs.push(job);
+    }
+    return jobs.sort((left, right) => left.createdAt - right.createdAt);
   }
 
   function saveOutboxJob(job) {
@@ -3847,25 +4004,35 @@
     const value = JSON.stringify(job);
     // Never skip an actual transition, a changed retry deadline, or the removal of payload data.
     if ((job.status === 'expired' || job.status === 'waiting') && localStorage.getItem(key) === value) return;
+    outboxReceipts.delete(key);
     localStorage.setItem(key, value);
     if (localStorage.getItem(key) !== value) throw new Error('Afsendelseskøen kunne ikke gemmes');
     eventJournal.delivery(job,previous);
     diagnostics.record('push','queue',{outcome:job.status,attempt:job.attempts},['unknown','blocked','retry'].includes(job.status));
+    return value;
   }
 
-  function pushRecipientId() {
-    const key = getUserKey();
+  function pushRecipientId(key = getUserKey()) {
     return key ? notificationDeliveryId('recipient', { title: key }) : '';
   }
 
-  function enqueueNotification(kind, enableKey, notification, eventIds, events = []) {
+  function enqueueNotification(kind, enableKey, notification, eventIds, events = [], recipient = pushRecipientId()) {
     const id = notificationDeliveryId(kind, notification, eventIds);
-    if (!loadJson(OUTBOX_PREFIX + id, null)) {
-      saveOutboxJob({ id, kind, enableKey, notification, events, recipient: pushRecipientId(),
-        createdAt: now(), status: 'queued', attempts: 0, nextAttemptAt: 0 });
-      diagnostics.record('push','queue',{outcome:'queued',count:events?.length || 0});
+    // A read error or a damaged receipt cannot prove that a send is new.
+    if (localStorage.getItem(OUTBOX_PREFIX + id) === null) {
+      const status = recipient && recipient !== pushRecipientId() ? 'blocked' : 'queued';
+      saveOutboxJob({ id, kind, enableKey, notification, events, recipient,
+        createdAt: now(), status, attempts: 0, nextAttemptAt: 0,
+        reason: status === 'blocked' ? 'Pushover-modtageren er ændret. Ikke sendt.' : undefined });
+      diagnostics.record('push','queue',{outcome:status,count:events?.length || 0});
     }
     void drainNotificationOutbox();
+  }
+
+  function freshOutboxSource(health) {
+    const at = health.checkedAt || health.lastSuccess;
+    const age = now() - at;
+    return (!health.error || health.partial) && Number.isSafeInteger(at) && at>0 && age>=0 && age<=60000;
   }
 
   function refreshQueuedNotification(job) {
@@ -3878,21 +4045,21 @@
     }
     if (!job.events?.length) return job;
     const health = loadJson('tpPollHealthV1_' + job.kind, {});
-    const checkedAt = health.checkedAt || health.lastSuccess;
-    if ((health.error && !health.partial) || !checkedAt || now() - checkedAt > 60000) {
+    if (!freshOutboxSource(health)) {
       return { ...job, status: 'waiting', reason: 'Afventer frisk kontrol i Temponizer' };
     }
     const state = loadJson(job.kind === 'msg' ? ST_MSG_KEY : ST_INT_KEY, {});
     if (!state.initialized) return { ...job, status: 'waiting', reason: 'Afventer initialisering' };
     const relevant = job.kind === 'msg' ? job.events.filter(event => event.kind !== 'generic'
-      || (state.rawTotal !== 0 && Math.max(state.total || 0, state.rawTotal || 0) >= clampInteger(event.targetTotal, 1))) : job.events;
+      || genericMessageStillUnread(event,state.total,state.rawTotal,state.userFallback,health.partial)) : job.events;
     if (!relevant.length) return { ...job, status:'cancelled', reason:'Hændelsen er ikke længere aktuel', notification:undefined, events:undefined };
     const uncertain = relevant.some(event => job.kind === 'int'
       ? interestBelongsToFailedShift(state.pairs?.[event.key] || event.entry, state.failedShifts || [])
-      : (event.kind === 'generic' ? !!health.error : state.records?.[event.key]?.unread > 0 && state.records[event.key].incoming == null));
+      : (event.kind === 'generic' ? !!health.error && event.targetUsers == null
+        : state.records?.[event.key]?.unread > 0 && state.records[event.key].incoming == null));
     if (uncertain) return { ...job, status: 'waiting', reason: 'Afventer kontrol af denne hændelse' };
     const events = job.kind === 'msg'
-      ? prunePendingMessageEvents(relevant, state.records, state.total, state.rawTotal)
+      ? prunePendingMessageEvents(relevant, state.records, state.total, state.rawTotal, state.userFallback)
       : prunePendingInterestEvents(relevant, state.pairs);
     if (!events.length) return { ...job, status: 'cancelled', reason: 'Hændelsen er ikke længere aktuel', notification: undefined, events: undefined };
     return { ...job, events, notification: job.kind === 'msg' ? formatMessageNotification(events)
@@ -3907,7 +4074,7 @@
     }
     for (const child of children) {
       // Existing child receipts always win, including after an interrupted recovery.
-      if (!localStorage.getItem(OUTBOX_PREFIX + child.id)) saveOutboxJob(child);
+      if (localStorage.getItem(OUTBOX_PREFIX + child.id) === null) saveOutboxJob(child);
     }
     saveOutboxJob({ ...job, splitJobs: undefined });
     return children;
@@ -3915,8 +4082,7 @@
 
   function splitUncertainInterestJob(job) {
     if (job.kind !== 'int' || job.events?.length < 2 || !Array.isArray(job.events)) return [];
-    const health = loadJson('tpPollHealthV1_int', {}), checkedAt = health.checkedAt || health.lastSuccess;
-    if ((health.error && !health.partial) || !checkedAt || now() - checkedAt > 60000) return [];
+    if (!freshOutboxSource(loadJson('tpPollHealthV1_int', {}))) return [];
     const state = loadJson(ST_INT_KEY, {});
     if (!state.initialized) return [];
     const uncertain = event => interestBelongsToFailedShift(state.pairs?.[event.key] || event.entry, state.failedShifts || []);
@@ -3933,15 +4099,21 @@
   }
 
   async function drainNotificationOutbox() {
-    if (!runtimeGuard.canNotify() || !isLeader() || outboxInFlight) return;
+    const generation = getLeadershipGeneration();
+    if (!runtimeGuard.canNotify() || !generation || outboxInFlight) return;
     outboxInFlight = true;
     try {
-      await withCrossTabProcessLock('push-outbox', async () => {
-        const jobs = getNotificationOutbox();
+      await withCrossTabProcessLock('push-outbox', async ownsLock => {
+        const current = () => runtimeGuard.canNotify() && isCurrentLeadership(generation) && ownsLock();
+        const jobs = getNotificationOutbox(true);
         for (const saved of jobs) {
-          if (!runtimeGuard.canNotify() || !isLeader()) break;
-          let job = loadJson(OUTBOX_PREFIX + saved.id, null);
-          if (!job) continue;
+          if (!current()) break;
+          const key = OUTBOX_PREFIX + saved.id;
+          const original = localStorage.getItem(key);
+          let job;
+          try { job = JSON.parse(original); }
+          catch { continue; } // The status view reports the damaged slot.
+          if (!job || job.id !== saved.id || !Number.isFinite(job.createdAt)) continue;
           if (job.splitJobs) jobs.push(...restoreInterestSplit(job));
           if (['sent', 'cancelled'].includes(job.status)) {
             if (now() - job.createdAt > MESSAGE_SEEN_TTL_MS) localStorage.removeItem(OUTBOX_PREFIX + job.id);
@@ -3957,6 +4129,7 @@
             continue;
           }
           if (!['queued', 'retry', 'waiting'].includes(job.status) || job.nextAttemptAt > now()) continue;
+          if (job.kind === 'mail' && mailPreferenceBlocked()) continue;
           const split = splitUncertainInterestJob(job);
           if (split.length) { jobs.push(...split); continue; }
           const refreshed = refreshQueuedNotification(job);
@@ -3981,14 +4154,16 @@
           let appToken;
           try { appToken = await getPushoverAppToken(); }
           catch (error) {
+            if (!current() || localStorage.getItem(key)!==original) continue;
             saveOutboxJob({ ...job, status: 'waiting', reason: error.message, nextAttemptAt: now() + 60000 });
             continue;
           }
-          if (recipient !== pushRecipientId()) {
+          if (!current() || localStorage.getItem(key)!==original) continue;
+          const userKey = getUserKey();
+          if (recipient !== pushRecipientId(userKey)) {
             saveOutboxJob({ ...job, status: 'blocked', reason: 'Pushover-modtageren blev ændret under kontrollen. Ikke sendt.' });
             continue;
           }
-          if (!runtimeGuard.canNotify() || !isLeader()) break;
           const lateSplit = splitUncertainInterestJob(job);
           if (lateSplit.length) { jobs.push(...lateSplit); continue; }
           job = refreshQueuedNotification(job);
@@ -4000,9 +4175,35 @@
             saveOutboxJob({ ...job, status: 'cancelled', notification: undefined, events: undefined });
             continue;
           }
-          const sending = { ...job, recipient, status: 'sending', attempts: job.attempts + 1 };
-          saveOutboxJob(sending);
-          const result = await sendPushover(job.notification.body, job.notification.title, appToken);
+          if (job.kind === 'mail' && mailPreferenceBlocked()) continue;
+          // A malformed legacy payload is a local error, not an ambiguous send.
+          let body;
+          try { body = encodePushover(job.notification.body,job.notification.title,appToken,userKey); }
+          catch {
+            saveOutboxJob({ ...job, status:'blocked', reason:'Teksten kunne ikke klargøres. Ikke sendt.' });
+            continue;
+          }
+          if (!current() || localStorage.getItem(key)!==original) continue;
+          const sending = { ...job, recipient, status: 'sending', attempts: job.attempts + 1,
+            attemptId:crypto.randomUUID() };
+          const marker = saveOutboxJob(sending);
+          if (!current() || localStorage.getItem(key)!==marker) continue;
+          if (job.kind === 'mail' && mailPreferenceBlocked()) {
+            saveOutboxJob(job);
+            continue;
+          }
+          if (localStorage.getItem(job.enableKey) !== 'true') {
+            saveOutboxJob({ ...job, status:'cancelled', notification:undefined, events:undefined });
+            continue;
+          }
+          if (getUserKey()!==userKey) {
+            saveOutboxJob({ ...job, status:'blocked', reason:'Pushover-modtageren er ændret. Ikke sendt.' });
+            continue;
+          }
+          const result = await submitPushover(body);
+          // A paused tab may return to a replaced lease or a newer receipt.
+          // Only the unchanged, unique attempt is eligible for this result.
+          if (!current() || localStorage.getItem(key)!==marker) continue;
           const status = result.status === 'retry' && sending.attempts >= 5 ? 'blocked' : result.status;
           saveOutboxJob({ ...sending, ...result, status,
             nextAttemptAt: status === 'retry' ? now() + Math.min(300000, 5000 * 2 ** (sending.attempts - 1)) : 0,
@@ -4012,7 +4213,7 @@
       });
     } catch (error) {
       diagnostics.record('push','error',{outcome:'failed'},true);
-      console.warn('[TP][PUSHOVER] Køen kunne ikke behandles', error?.message);
+      console.warn('[TP][PUSHOVER] Køen kunne ikke behandles', diagnostics.errorKind(error));
     } finally {
       outboxInFlight = false;
       paintPollingHealth();
@@ -4071,9 +4272,11 @@
       const row = document.createElement('p'); row.textContent = text; row.style.color = '#a12626'; dialog.appendChild(row);
     }
     let jobs = [], queueAvailable = true;
-    try { jobs = getNotificationOutbox().filter(job => !['sent', 'cancelled'].includes(job.status)); }
-    catch (_) {
-      queueAvailable = false;
+    try {
+      jobs = getNotificationOutbox(false, () => { queueAvailable = false; })
+        .filter(job => !['sent', 'cancelled'].includes(job.status));
+    } catch (_) { queueAvailable = false; }
+    if (!queueAvailable) {
       const row = document.createElement('p'); row.textContent = 'Browserlageret kunne ikke læses. Genindlæs siden.'; dialog.appendChild(row);
     }
     if (!jobs.length) {
@@ -4442,7 +4645,11 @@
         lastId: clampInteger(saved.lastId, 0),
         initializedAt: clampInteger(saved.initializedAt, now()),
         ready: saved.ready === true,
-        email: email || previousEmail
+        email: email || previousEmail,
+        timeChecks: email && saved.email === email && Array.isArray(saved.timeChecks)
+          ? saved.timeChecks.slice(0,4*TP_CALL_QUEUE.batchSize).filter(c=>Number.isSafeInteger(c?.id) && c.id>0 &&
+              Number.isInteger(c.attempts) && c.attempts>0 && c.attempts<=3 && typeof c.baseline==='boolean')
+          : []
       };
     }
     const state = { lastId: 0, initializedAt: now(), ready: false, email: email || '' };
@@ -4554,14 +4761,21 @@
     const filter = encodeURIComponent("Title eq '" + odataQuote(TP_IPNORDIC_SETUP.itemTitle) + "'");
     const url = spListBaseUrl()
       + '/items?$select=Id,Title,' + encodeURIComponent(TP_IPNORDIC_SETUP.dataField)
-      + '&$filter=' + filter + '&$top=1';
+      + '&$filter=' + filter + '&$top=2';
     const response = await gmRequest({
       url, trace:{step:'setup',checkId:diagnostics.nextCheck()},
       headers: { 'Accept': 'application/json;odata=nometadata' }
     });
     const json = readPhoneSharePointJson(response);
-    const rows = json.value || json?.d?.results || [];
-    if (!rows.length) throw new Error('IPnordicSetup blev ikke fundet i SharePoint');
+    const rows = json?.value ?? json?.d?.results;
+    if (response.status !== 200 || !Array.isArray(rows) || rows.length !== 1 || !rows[0] ||
+        (Object.hasOwn(json,'value') && Object.hasOwn(json,'d')) ||
+        (Object.hasOwn(rows[0],'Title') && rows[0].Title !== TP_IPNORDIC_SETUP.itemTitle) ||
+        [json,json.d].some(page=>page && (page.error || page['odata.error'] ||
+          ['__next','odata.nextLink','@odata.nextLink'].some(k=>page[k]) ||
+          ['__count','odata.count','@odata.count'].some(k=>Object.hasOwn(page,k) && ![1,'1'].includes(page[k]))))) {
+      throw new Error('IPnordicSetup kunne ikke bekræftes entydigt i SharePoint');
+    }
     ipnordicSetupConfigCache = validateIPnordicSetupConfig(rows[0][TP_IPNORDIC_SETUP.dataField]);
     return ipnordicSetupConfigCache;
   }
@@ -4701,9 +4915,23 @@
         id: clampInteger(row.Id, 0),
         phone: normalizePhoneNumber(row.CallerNumber),
         queueTagged: hasIncomingQueueSuffix(row.CallerNumber),
-        createdAt: Date.parse(row.Created || '') || 0
+        createdAt: phoneCreatedAt(row.Created)
       }))
       .filter(row => row.id > 0);
+  }
+
+  function phoneCreatedAt(value) {
+    // SharePoint supplies an ISO instant. Date.parse also accepts local dates,
+    // arrays, and calendar overflows, none of which identify a reliable call.
+    if (typeof value !== 'string' || !/^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(value)) return 0;
+    const instant = Date.parse(value);
+    if (!Number.isFinite(instant)) return 0;
+    const date = value.slice(0,10);
+    return new Date(date+'T00:00:00Z').toISOString().startsWith(date) ? instant : 0;
+  }
+
+  function knownPhoneTime(row, referenceTime = now()) {
+    return Number.isSafeInteger(row.createdAt) && row.createdAt > 0 && row.createdAt <= referenceTime + 60000;
   }
 
   function selectPendingIncomingCallRows(rows, state, referenceTime = now()) {
@@ -4713,7 +4941,7 @@
       .filter(row => row.phone)
       .filter(row => row.id > clampInteger(state?.lastId, 0))
       .filter(row => state?.ready === true || row.createdAt >= initialCutoff)
-      .filter(row => row.createdAt >= recentCutoff)
+      .filter(row => knownPhoneTime(row,referenceTime) && row.createdAt >= recentCutoff)
       .sort((a, b) => a.id - b.id);
   }
 
@@ -4792,7 +5020,7 @@
       const confirmed = () => current() && isIncomingCallAccountCurrent(account) && validPhoneMarker(marker,email);
       if (!confirmed()) return;
       const [row] = await fetchIncomingCallQueueItems(email, {}, marker.id, checkId);
-      if (!confirmed() || !row?.phone || row.id !== marker.id ||
+      if (!confirmed() || !row?.phone || row.id !== marker.id || !knownPhoneTime(row) ||
           row.createdAt < now() - TP_CALL_QUEUE.notificationMaxAgeMs) return;
       const matches = await fetchIncomingCallMatches(row.phone,checkId);
       if (!confirmed()) return;
@@ -4855,7 +5083,7 @@
     const time = n => Number.isSafeInteger(n) && n > 0 && n <= now() + 60000 ? n : 0;
     const verified = getIPnordicVerification();
     const handled = key && verified?.email === key && /^sharepoint:\d+$/.test(verified.eventId) ? verified.verifiedAt : 0;
-    const error = ['queue','login','lookup','busy','missing','exhausted'].includes(data?.error) ? data.error : '';
+    const error = ['queue','login','lookup','busy','missing','exhausted','time'].includes(data?.error) ? data.error : '';
     // A recovered queue can still have an outstanding number lookup.
     // Derive this for display only. Preserve the last recorded error and retry data.
     const pending = forDisplay && key && saved?.email === key &&
@@ -4886,9 +5114,12 @@
   // Read forward from its last id. Limit a single cycle even on a broken feed.
   async function phoneBatch(email, current, checkId) {
     const state = ensureIncomingCallQueueState(email);
-    const rows = await fetchIncomingCallQueueItems(email,state,0,checkId);
+    // Re-read uncertain ids within the regular bounded poll. A newer card
+    // remains the high-water mark, so re-reading it cannot replay it.
+    let after = (state.timeChecks || []).reduce((last,c)=>Math.min(last,c.id-1),state.lastId);
+    const rows = await fetchIncomingCallQueueItems(email,{...state,lastId:after},0,checkId);
     if (!state.ready) return rows;
-    let page = rows, after = state.lastId;
+    let page = rows;
     for (let i=0; current() && page.length===TP_CALL_QUEUE.batchSize && i<3; i++) {
       const highest = page.reduce((id,r)=>Math.max(id,r.id),after);
       if (highest <= after) throw new Error('TP_CALL_NO_PROGRESS');
@@ -4931,7 +5162,7 @@
     try {
       const rows=await phoneBatch(job.email,job.current,job.checkId);
       if (job === outstandingPhoneLookup && job.current() &&
-          rows.some(r=>r.phone && r.id>job.id && !job.excluded.has(r.id) &&
+          rows.some(r=>r.phone && r.id>job.id && !job.excluded.has(r.id) && knownPhoneTime(r) &&
             r.createdAt>=now()-TP_CALL_QUEUE.notificationMaxAgeMs)) {
         job.interrupt(rows,started);
       }
@@ -4959,35 +5190,67 @@
     const current = () => isCurrentLeadership(generation) && isIncomingCallAccountCurrent(account);
     if (!current()) return 'stale';
     const state = ensureIncomingCallQueueState(email);
-    const latestId = rows.reduce((id,row)=>Math.max(id,row.id),state.lastId);
+    const checks = new Map((state.timeChecks || []).map(c=>[c.id,c]));
+    const eligible = [], timeChecks = [];
+    // The first page is descending and may contain only undated rows.
+    // The next ascending read must never bring older, unseen calls to life.
+    const floor = !state.ready && rows.length === TP_CALL_QUEUE.batchSize
+      ? Math.min(...rows.map(row => row.id)) - 1 : state.lastId;
+    let latestId = Math.max(state.lastId, floor), badTime = false;
+    // At most three scheduled rechecks. Persist only id, attempt and whether
+    // the initial silent-start cutoff must still apply after correction.
+    const recheck = (id,previous) => {
+      badTime = true;
+      const attempts = (previous?.attempts || 0) + 1;
+      if (attempts <= 3) timeChecks.push({id,attempts,baseline:previous?.baseline ?? !state.ready});
+      else latestId = Math.max(latestId,id);
+    };
+    for (const row of rows) {
+      const previous = checks.get(row.id);
+      if (row.id <= state.lastId && !previous) continue;
+      checks.delete(row.id);
+      if (!knownPhoneTime(row)) {
+        recheck(row.id,previous);
+        continue;
+      }
+      if (!previous?.baseline || row.createdAt >= state.initializedAt-2000) eligible.push(row);
+      latestId = Math.max(latestId,row.id);
+    }
+    for (const c of checks.values()) recheck(c.id,c);
+    const correctedEarlier = selectPendingIncomingCallRows(eligible.filter(r=>r.id<=state.lastId),{...state,lastId:0});
     const saved = loadJson(INCOMING_CALL_QUEUE_STATE_KEY,null);
     const prior = saved?.retry;
     const excluded = new Set(Array.isArray(saved?.ignored) ? saved.ignored.filter(id=>Number.isSafeInteger(id) && id>state.lastId) : []);
     const seen = new Set();
-    const pending = selectPendingIncomingCallRows(rows,state).filter(r=>{
+    const pending = selectPendingIncomingCallRows(eligible,state).filter(r=>{
       if (excluded.has(r.id) || seen.has(r.id)) return false;
       seen.add(r.id);
       return true;
     });
     const health = readPhoneHealth(email);
-    health.checkedAt = now();
-    diagnostics.spConfirmed?.('queue',checkId);
+    if (!badTime) {
+      health.checkedAt = now();
+      diagnostics.spConfirmed?.('queue',checkId);
+    }
     delete health.delayed;
-    if (health.error === 'queue' || health.error === 'login' || health.error === 'busy') health.waiting = false;
+    if (['queue','login','busy','time'].includes(health.error)) health.waiting = false;
     const save = (lastId, retry) => {
       if (!current()) return;
       const ignored = [...excluded].filter(id=>id>lastId);
       const ready = state.ready || lastId > state.lastId || (!retry && !ignored.length && !pending.length);
-      saveJson(INCOMING_CALL_QUEUE_STATE_KEY,{...state,email,ready,lastId,health,retry,ignored:ignored.length?ignored:undefined});
+      if (badTime && !health.waiting) phoneIssue(health,'time');
+      saveJson(INCOMING_CALL_QUEUE_STATE_KEY,{...state,email,ready,lastId,health,retry,
+        timeChecks:timeChecks.length ? timeChecks : undefined,ignored:ignored.length?ignored:undefined});
     };
-    diagnostics.record('phone','snapshot',{checkId,outcome:state.ready ? 'ok' : 'baseline',count:rows.length,pending:pending.length}, pending.length > 0);
-    const missing = rows.some(row=>!row.phone && row.id > state.lastId &&
+    diagnostics.record('phone','snapshot',{checkId,outcome:badTime ? 'partial' : state.ready ? 'ok' : 'baseline',
+      count:rows.length,pending:pending.length}, pending.length > 0);
+    const missing = eligible.some(row=>!row.phone && row.id > state.lastId &&
       (state.ready || row.createdAt >= state.initializedAt - 2000) && row.createdAt >= now() - TP_CALL_QUEUE.notificationMaxAgeMs);
     if (missing && !pending.length) phoneIssue(health,'missing');
     for (const row of pending.reverse()) {
       if (!current()) return 'stale';
       const attempts = prior?.id === row.id ? clampInteger(prior.attempts,0) : 0;
-      if (row.createdAt <= now()+60000) health.receivedAt = Math.max(health.receivedAt, row.createdAt);
+      health.receivedAt = Math.max(health.receivedAt, row.createdAt);
       if (attempts && (attempts > PHONE_RETRY_DELAYS.length || prior.next > now())) {
         if (attempts > PHONE_RETRY_DELAYS.length && health.error !== 'exhausted') phoneIssue(health,'exhausted');
         save(state.lastId,prior);
@@ -5036,11 +5299,11 @@
       const verification = markIPnordicVerified(email,eventId);
       publishPhoneCard(result,row,verification);
       const earlier = pending.filter(item=>item.id<row.id && item.id !== prior?.id);
-      return { earlier };
+      return { earlier:earlier.concat(correctedEarlier) };
     }
     if (prior?.id > latestId && !pending.length) save(state.lastId,prior);
     else save(latestId);
-    return 'empty';
+    return correctedEarlier.length ? {earlier:correctedEarlier} : 'empty';
   }
 
   // Only consecutive full queue and account timeouts in one clock session qualify.
@@ -5211,12 +5474,34 @@
       + "/_api/web/lists/getbytitle('" + odataQuote(TP_MAIL_PUSH.listTitle) + "')";
   }
 
-  function setLocalMailPushEnabled(enabled) {
-    try { GM_setValue(TP_MAIL_PUSH.key, !!enabled); } catch (_) {}
-    try { localStorage.setItem(TP_MAIL_PUSH.key, enabled ? 'true' : 'false'); } catch (_) {}
+  // The local switch is shared by the reader and the delivery queue. A failed
+  // save must not silently revert to an older choice in either store.
+  const MAIL_PREFERENCE_PENDING = 'tpMailPreferencePendingV1';
+  let mailWriteFailed = false, mailRetryChoice = false;
+  // A full local store may reject even the first write. Mirror only that
+  // failure in userscript storage so a different tab also pauses the queue.
+  function mailBackupMarker() {
+    const marker = GM_getValue(MAIL_PREFERENCE_PENDING, '');
+    return typeof marker === 'string' && /:(on|off)$/.test(marker) ? marker : '';
+  }
+  function mailPreferenceBlocked() {
+    try {
+      return mailWriteFailed || localStorage.getItem(MAIL_PREFERENCE_PENDING) !== null ||
+        !!mailBackupMarker();
+    }
+    catch (_) { return true; }
+  }
+
+  function storeMailChoice(enabled) {
+    const key = TP_MAIL_PUSH.key;
+    localStorage.setItem(key, String(enabled));
+    if (localStorage.getItem(key) !== String(enabled)) throw new Error('TP_MAIL_STORAGE');
+    GM_setValue(key,enabled);
+    if (GM_getValue(key,null) !== enabled) throw new Error('TP_MAIL_STORAGE');
   }
 
   function getLocalMailPushEnabled() {
+    if (mailPreferenceBlocked()) return false;
     try {
       const value = localStorage.getItem(TP_MAIL_PUSH.key);
       if (value === 'true' || value === 'false') return value === 'true';
@@ -5227,12 +5512,26 @@
   function paintMailPushUI(enabled, statusText, color, showLogin = false) {
     const checkbox = document.getElementById('tpEnableMail');
     const status = document.getElementById('tpMailStatus');
+    const blocked = mailPreferenceBlocked();
+    if (blocked) {
+      // The next deliberate click retries exactly the failed choice.
+      let choice = mailRetryChoice;
+      try {
+        const pending = localStorage.getItem(MAIL_PREFERENCE_PENDING) || mailBackupMarker();
+        if (pending) choice = pending.endsWith(':on');
+      } catch (_) {}
+      enabled = !choice; statusText = 'ikke gemt'; color = '#a33'; showLogin = false;
+    }
+    if (checkbox) checkbox.indeterminate = blocked;
     const loginLink = document.getElementById('tpMailLoginLink');
     if (checkbox && typeof enabled === 'boolean') checkbox.checked = enabled;
     if (status) {
       status.textContent = statusText || (enabled ? 'til' : 'fra');
       status.style.color = color || (enabled ? '#0a7a35' : '#a33');
-      if (statusText === 'forsinket') {
+      if (blocked) {
+        status.removeAttribute('data-delayed');
+        status.title = 'Mail er sat på pause. Prøv at gemme dit valg igen.';
+      } else if (statusText === 'forsinket') {
         status.dataset.delayed = 'true';
         status.title = 'Forsinket · prøver igen';
       } else {
@@ -5261,7 +5560,8 @@
       statusText: issue === 'delayed' ? 'forsinket' : issue ? 'fejl' : enabled ? 'til' : 'fra',
       color: issue === 'delayed' ? '#915600' : issue ? '#a33' : enabled ? '#0a7a35' : '#a33',
       showLogin: issue === 'login', checkedAt: now(),
-      writtenAt: written ? now() : previous.writtenAt || 0
+      writtenAt: written ? now() : previous.writtenAt || 0,
+      ...(written ? {choiceId:written} : {})
     };
     saveJson(MAIL_STATUS_KEY, state);
     paintMailPushUI(enabled, state.statusText, state.color, state.showLogin);
@@ -5287,19 +5587,6 @@
     return digest;
   }
 
-  async function getSharePointListEntityType() {
-    if (tpSpEntityTypeCache) return tpSpEntityTypeCache;
-    const response = await gmRequest({
-      url: spListBaseUrl() + '?$select=ListItemEntityTypeFullName',
-      headers: { 'Accept': 'application/json;odata=verbose' }
-    });
-    const json = JSON.parse(response.responseText || '{}');
-    const type = json?.d?.ListItemEntityTypeFullName || json?.ListItemEntityTypeFullName;
-    if (!type) throw new Error('Kan ikke læse SharePoint list entity type');
-    tpSpEntityTypeCache = type;
-    return type;
-  }
-
   function parseMailFeed(data) {
     const events = JSON.parse(data);
     if (!Array.isArray(events) || events.length > 50) throw new Error('Ukendt mailoversigt');
@@ -5308,9 +5595,13 @@
       if (!event || typeof event.id !== 'string' || !event.id || event.id.length > 2048
           || typeof event.from !== 'string' || event.from.length > 256
           || typeof event.subject !== 'string' || event.subject.length > 200
-          || !Number.isFinite(Date.parse(event.receivedAt))) {
+          || typeof event.receivedAt !== 'string' || !Number.isFinite(Date.parse(event.receivedAt))
+          || Date.parse(event.receivedAt) > now()+60000) {
         throw new Error('Ukendt format på mailhændelse');
       }
+      const prior = unique.get(event.id);
+      if (prior && (prior.subject !== event.subject || prior.from !== event.from ||
+          prior.receivedAt !== event.receivedAt)) throw new Error('Modstridende mailhændelser');
       unique.set(event.id, { id: event.id, from: event.from, subject: event.subject,
         receivedAt: event.receivedAt });
     }
@@ -5329,10 +5620,10 @@
     // Never use a partial page to advance the personal mail cursor.
     const rows = json?.value ?? json?.d?.results;
     const incomplete = [json, json?.d].some(page => page && (
-      ['@odata.nextLink','odata.nextLink','__next'].some(key => Object.hasOwn(page,key)) ||
+      ['@odata.nextLink','odata.nextLink','__next','error','odata.error','@odata.error'].some(key => Object.hasOwn(page,key)) ||
       ['@odata.count','odata.count','__count'].some(key => Object.hasOwn(page,key) && ![1,'1'].includes(page[key]))
     ));
-    if (response.status !== 200 || incomplete || (Object.hasOwn(json,'value') && Object.hasOwn(json,'d'))
+    if (response.status !== 200 || /^content-range:/im.test(response.responseHeaders || '') || incomplete || (Object.hasOwn(json,'value') && Object.hasOwn(json,'d'))
         || !Array.isArray(rows) || rows.length !== 1 || rows[0]?.Enabled !== true || typeof rows[0].SetupData !== 'string') {
       throw new Error('Individuel mailoversigt er ikke klar');
     }
@@ -5343,15 +5634,47 @@
     // This preference never changes the shared mail flow or another colleague's setting.
     cancelPendingMailRead();
     tpMailRefreshGeneration += 1;
-    setLocalMailPushEnabled(enabled);
-    localStorage.removeItem(MAIL_FEED_STATE_KEY);
-    publishMailStatus(enabled, false, true);
+    const marker = TAB_ID + ':' + tpMailRefreshGeneration + (enabled ? ':on' : ':off');
+    mailRetryChoice = !!enabled;
+    let guarded = false;
+    try {
+      localStorage.setItem(MAIL_PREFERENCE_PENDING,marker);
+      if (localStorage.getItem(MAIL_PREFERENCE_PENDING) !== marker) throw new Error('TP_MAIL_STORAGE');
+      guarded = true;
+      const backup = mailBackupMarker();
+      storeMailChoice(!!enabled);
+      localStorage.removeItem(MAIL_FEED_STATE_KEY);
+      if (localStorage.getItem(MAIL_FEED_STATE_KEY) !== null ||
+          localStorage.getItem(MAIL_PREFERENCE_PENDING) !== marker) throw new Error('TP_MAIL_STORAGE');
+      publishMailStatus(enabled, null, marker);
+      const state = loadJson(MAIL_STATUS_KEY,null);
+      if (state?.choiceId !== marker || !state.writtenAt || state.statusText !== (enabled ? 'til' : 'fra') ||
+          localStorage.getItem(MAIL_PREFERENCE_PENDING) !== marker) throw new Error('TP_MAIL_STORAGE');
+      if (backup !== mailBackupMarker()) throw new Error('TP_MAIL_STORAGE');
+      if (backup) {
+        GM_setValue(MAIL_PREFERENCE_PENDING, '');
+        if (mailBackupMarker()) throw new Error('TP_MAIL_STORAGE');
+      }
+      localStorage.removeItem(MAIL_PREFERENCE_PENDING);
+      mailWriteFailed = false;
+      if (mailPreferenceBlocked()) throw new Error('TP_MAIL_STORAGE');
+      paintSharedMailStatus();
+      return true;
+    } catch (_) {
+      mailWriteFailed = true;
+      if (!guarded) {
+        try { GM_setValue(MAIL_PREFERENCE_PENDING, marker); } catch (_) {}
+      }
+      diagnostics.record('mail','error',{outcome:'failed'},true);
+      paintSharedMailStatus();
+      return false;
+    }
   }
 
   function processMailFeed(events, recipient, epoch) {
     const previous = loadJson(MAIL_FEED_STATE_KEY, {});
     const baseline = previous.recipient !== recipient || previous.epoch !== epoch
-      || !previous.checkedAt || now() - previous.checkedAt > MAIL_MAX_AGE_MS;
+      || !previous.checkedAt || previous.checkedAt > now() || now() - previous.checkedAt > MAIL_MAX_AGE_MS;
     const seen = new Set(Array.isArray(previous.ids) ? previous.ids : []);
     for (const event of events) {
       const age = now() - Date.parse(event.receivedAt);
@@ -5510,11 +5833,17 @@
   function initMailPushControls(root) {
     const checkbox = root.querySelector('#tpEnableMail');
     if (!checkbox) return;
-    setLocalMailPushEnabled(getLocalMailPushEnabled());
+    // Restore an existing private preference only when the local copy is missing.
+    try {
+      if (!mailPreferenceBlocked() && localStorage.getItem(TP_MAIL_PUSH.key) === null && getLocalMailPushEnabled()) {
+        storeMailChoice(true);
+      }
+    } catch (_) { mailWriteFailed = true; }
     checkbox.title = 'Mailnotifikationer til din Pushover';
     paintSharedMailStatus();
     window.addEventListener('storage', event => {
-      if (event.key === TP_MAIL_PUSH.key) {
+      if (event.key === MAIL_PREFERENCE_PENDING && event.newValue === null) mailWriteFailed = false;
+      if (event.key === TP_MAIL_PUSH.key || event.key === MAIL_PREFERENCE_PENDING) {
         cancelPendingMailRead();
         tpMailRefreshGeneration += 1;
         paintSharedMailStatus();
@@ -5522,8 +5851,7 @@
       } else if (event.key === MAIL_STATUS_KEY) paintSharedMailStatus();
     });
     checkbox.addEventListener('change', () => {
-      setMailPushSetting(checkbox.checked);
-      void refreshMailPushSetting(true);
+      if (setMailPushSetting(checkbox.checked)) void refreshMailPushSetting(true);
     });
     // startPolling owns automatic startup and repeats, including tab takeover.
   }
@@ -5535,6 +5863,8 @@
     if (backdrop._tpTestTimer) clearInterval(backdrop._tpTestTimer);
     backdrop._tpTestTimer = null;
     backdrop._tpTestStartedAt = 0;
+    backdrop._tpTestStartTick = 0;
+    backdrop._tpPreviousTest = null;
     backdrop._tpTestAccount = null;
     const state = backdrop.querySelector('#tpIPnordicTestState');
     state.dataset.state = 'warning';
@@ -5799,13 +6129,18 @@
       catch (_) { showDomToast('Beskrivelsen kunne ikke kopieres.'); }
     });
 
+    const remainingTestMs = () => TP_IPNORDIC_SETUP.testWaitMs - Math.max(
+      now()-backdrop._tpTestStartedAt, performance.now()-backdrop._tpTestStartTick);
     const finishTest = verification => {
-      if (backdrop.hidden || !verification || !backdrop._tpTestStartedAt
+      if (backdrop.hidden || !verification || !backdrop._tpTestTimer || remainingTestMs() <= 0
+        || !Number.isSafeInteger(verification.verifiedAt) || verification.verifiedAt > now()
+        || (verification.verifiedAt === backdrop._tpPreviousTest?.verifiedAt
+          && verification.eventId === backdrop._tpPreviousTest.eventId)
         || !isIncomingCallAccountCurrent(backdrop._tpTestAccount)
         || normalizeText(verification.email).toLocaleLowerCase('da') !== backdrop._tpTestAccount.email
         || verification.verifiedAt < backdrop._tpTestStartedAt) return false;
-      if (backdrop._tpTestTimer) diagnostics.record('phone','test',{outcome:'ok',durationMs:now()-backdrop._tpTestStartedAt},true);
-      if (backdrop._tpTestTimer) clearInterval(backdrop._tpTestTimer);
+      diagnostics.record('phone','test',{outcome:'ok',durationMs:now()-backdrop._tpTestStartedAt},true);
+      clearInterval(backdrop._tpTestTimer);
       backdrop._tpTestTimer = null;
       const testButton = backdrop.querySelector('#tpIPnordicStartTest');
       const testState = backdrop.querySelector('#tpIPnordicTestState');
@@ -5841,10 +6176,13 @@
         return;
       }
       if (backdrop._tpOpening !== opening || !isIncomingCallAccountCurrent(account)) return;
+      const previous = getIPnordicVerification();
+      backdrop._tpPreviousTest = previous?.email === account.email
+        ? {verifiedAt:previous.verifiedAt,eventId:previous.eventId} : null;
       backdrop._tpTestStartedAt = now();
+      backdrop._tpTestStartTick = performance.now();
       backdrop._tpTestAccount = account;
       diagnostics.record('phone','test',{outcome:'pending'},true);
-      const deadline = backdrop._tpTestStartedAt + TP_IPNORDIC_SETUP.testWaitMs;
       testState.dataset.state = 'warning';
       testState.textContent = 'Venter';
       if (backdrop._tpTestTimer) clearInterval(backdrop._tpTestTimer);
@@ -5855,11 +6193,13 @@
         }
         const verification = getIPnordicVerification();
         if (finishTest(verification)) return;
-        const seconds = Math.max(0, Math.ceil((deadline - now()) / 1000));
+        const seconds = Math.max(0, Math.ceil(remainingTestMs() / 1000));
         if (seconds <= 0) {
           diagnostics.record('phone','test',{outcome:'timeout',durationMs:now()-backdrop._tpTestStartedAt},true);
           clearInterval(backdrop._tpTestTimer);
           backdrop._tpTestTimer = null;
+          backdrop._tpTestStartedAt = 0;
+          backdrop._tpTestAccount = null;
           testButton.disabled = false;
           testButton.textContent = 'Prøv igen';
           testState.dataset.state = 'error';
@@ -6006,6 +6346,144 @@
       finished.add(note.id);
       return false;
     });
+  }
+
+  // A readback may already include a second writer's changes. Compare the
+  // open threads, including replies, with the version used for this mail.
+  function handoverMailIsCurrent(day,mail) {
+    if (!Array.isArray(day.notes) || !Array.isArray(mail?.noteIds)) return false;
+    const active=handoverMailNotes(day.notes);
+    const ids=new Set(mail.noteIds), edits=new Map(mail.noteEdits);
+    return ids.size===active.length && ids.size===mail.noteIds.length &&
+      active.every(note=>ids.has(note.id) && edits.get(note.id)===note.editId);
+  }
+
+  // The capacity check and the preview use the same text, UTF-16 offsets and metadata.
+  let handoverNoteDate, handoverNoteTime;
+  function handoverMailContent(day,counts) {
+    handoverNoteDate ??= new Intl.DateTimeFormat('da-DK',{timeZone:'Europe/Copenhagen',day:'numeric',month:'short'});
+    handoverNoteTime ??= new Intl.DateTimeFormat('da-DK',{timeZone:'Europe/Copenhagen',hour:'2-digit',minute:'2-digit'});
+    const lines = [], bodyFormat = [], bodyMentions = [];
+    let nextLineStart = 0;
+    function add(text, important = false, format = [], mentions = []) {
+      const line = { text, important };
+      if (format.length) {
+        line.format = format;
+        for (const [from,to,mask] of format) bodyFormat.push([nextLineStart+from,nextLineStart+to,mask]);
+      }
+      if (mentions.length) {
+        line.mentions=mentions;
+        for (const [from,to,id] of mentions) bodyMentions.push([nextLineStart+from,nextLineStart+to,id]);
+      }
+      lines.push(line);
+      nextLineStart += text.length + 1;
+    }
+    function addNote(note, carryForward) {
+      const ranges = note.format ? handoverFormatRanges(note.text, note.format) : [];
+      const links = handoverMentionRanges(note.text,note.mentions);
+      // Keep the original delimiter widths for note offsets; the mail joins lines with one LF.
+      const parts = note.text.split(/(\r\n|\r|\n)/);
+      let start = 0, firstRange = 0, nextLink = 0;
+      for (let i=0; i<parts.length; i+=2) {
+        const text = parts[i], end = start + text.length;
+        const important = !!note.important && !!text, prefix = important ? 'Vigtigt · ' : '';
+        const format = [];
+        function appendRun(from,to,mask) {
+          if (from>=to) return;
+          const previous=format.at(-1);
+          if (previous && previous[1]===from && previous[2]===mask) previous[1]=to;
+          else format.push([from,to,mask]);
+        }
+        while (firstRange < ranges.length && ranges[firstRange][1] <= start) firstRange++;
+        for (let j=firstRange; j<ranges.length && ranges[j][0]<end; j++) {
+          const [from,to,mask] = ranges[j];
+          const left = Math.max(start,from), right = Math.min(end,to);
+          if (left>=right) continue;
+          const begin=prefix.length+left-start;
+          if (carryForward) appendRun(format.at(-1)?.[1] ?? 0,begin,8);
+          appendRun(begin,prefix.length+right-start,carryForward ? mask|8 : mask);
+        }
+        if (carryForward) appendRun(format.at(-1)?.[1] ?? 0,prefix.length+text.length,8);
+        const mentions=[];
+        while (nextLink<links.length && links[nextLink][0]<end) {
+          const [from,to,id]=links[nextLink++];
+          mentions.push([prefix.length+from-start,prefix.length+to-start,id]);
+        }
+        add(prefix + text, important, format, mentions);
+        start = end + (parts[i+1]?.length || 0);
+      }
+    }
+    add('Godmorgen 😊'); add('');
+    add('Der er oprettet ' + (counts.created ?? '…') + ' ' + (counts.created === 1 ? 'vagt' : 'vagter')
+      + ' og booket ' + (counts.booked ?? '…') + (counts.booked === 1 ? ' vagt' : ' vagter') + ' i dag.');
+    // Keep later follow-ups alongside their case, including when another case was opened in between.
+    const cases = [], caseByNote = new Map();
+    for (const note of handoverMailNotes(day.notes)) {
+      let group = caseByNote.get(note.replyTo);
+      if (!group) { group = []; cases.push(group); }
+      group.push(note);
+      caseByNote.set(note.id, group);
+    }
+    const blocks=[];
+    for (const carried of [false,true]) {
+      const sorted=cases.filter(([n])=>Boolean(n.carryForward && n.carryFrom && n.carryFrom<day.date)===carried);
+      if (!sorted.length) continue;
+      if (carried) sorted.sort(([a],[b])=>Number(!!b.important)-Number(!!a.important));
+      add('');add(carried?'Videreført':'I dag');
+      for (const group of sorted) {
+        add('');
+        for (const note of group) {
+          const start=lines.length, time=new Date(note.createdAt);
+          if (note.author && Number.isFinite(+time)) {
+            const meta=(note.replyTo?'Opfølgning · ':'')+note.author.replace(/\s+/g,' ')+' · '+
+              handoverNoteDate.format(time)+' kl. '+handoverNoteTime.format(time);
+            add(meta,false,[[0,meta.length,carried?9:1]]);
+          }
+          addNote(note,carried);
+          blocks.push({id:note.id,root:group[0].id,carried,lines:lines.slice(start)});
+        }
+      }
+    }
+    add(''); add('Rigtig god vagt');
+    const body = lines.map(line => line.text).join('\n');
+    return { subject: 'Overlevering (' + day.date.split('-').reverse().join('.') + ')', body, lines, blocks,
+      ...(bodyFormat.length ? {format:bodyFormat} : {}),
+      ...(bodyMentions.length ? {mentions:bodyMentions} : {}) };
+  }
+
+  function handoverCountLine(text) {
+    return /^Der er oprettet (?:\d+|…) vagt(?:er)? og booket (?:\d+|…)(?: vagt(?:er)? i dag)?\.$/.test(text);
+  }
+
+  // The rich editor serializes the computed bold/red emphasis and the two
+  // counters as well as explicit styles. Profile links are blue and italic.
+  function handoverMailDraft(day,counts) {
+    const mail=handoverMailContent(day,counts), format=[];
+    let offset=0;
+    for (const {text,format:ranges=[],mentions=[]} of mail.lines) {
+      const important=text.startsWith('Vigtigt · ');
+      const counters=!ranges.length && !mentions.length && handoverCountLine(text);
+      if (!important && !counters && !mentions.length) {
+        for (const [a,b,mask] of ranges) format.push([offset+a,offset+b,mask]);
+      } else {
+        let run=0,link=0;
+        for (let i=0;i<text.length;i++) {
+          while (ranges[run]?.[1]<=i) run++;
+          while (mentions[link]?.[1]<=i) link++;
+          const mask=ranges[run]?.[0]<=i?ranges[run][2]:0;
+          let effective=mask;
+          if (important) effective=(mask&~4)|33;
+          if (mentions[link]?.[0]<=i) effective=(effective&~32)|6;
+          if (counters && /\d/.test(text[i])) effective|=1;
+          if (!effective) continue;
+          const prior=format.at(-1),start=offset+i;
+          if (prior && prior[1]===start && prior[2]===effective) prior[1]++;
+          else format.push([start,start+1,effective]);
+        }
+      }
+      offset+=text.length+1;
+    }
+    return {...mail,format};
   }
 
   function handoverFormatRanges(text, format, maxMask=15) {
@@ -6720,7 +7198,7 @@
       if (response.status !== (row.id ? 204 : 201)) throw failure('HANDOVER_UNCONFIRMED');
     }
 
-    async function mutate(date, equivalent, change, result = view, beforeWrite) {
+    async function mutate(date, equivalent, change, result = view, beforeWrite, checkMail=false) {
       requireValid(validDate(date));
       await ensureSchema();
       let row = await find(date);
@@ -6734,6 +7212,7 @@
           user = current;
         }
         const next = await change(row, user);
+        const visibleNotes=checkMail?next.notes.slice():null;
         if (row.storedDay && next.notes!==row.storedDay.notes) {
           // Acknowledgments hide a thread in the active view. They are never
           // delete instructions. Restore hidden stored rows in parent order.
@@ -6753,6 +7232,7 @@
           next.notes=next.notes.map(n=>n.carrySeen?.includes('Lotte')
             ? {...n,carrySeen:n.carrySeen.filter(name=>name!=='Lotte')} : n);
         }
+        if (checkMail) ensureMailFits(next,visibleNotes,row,user);
         let token;
         try { token = await digest(); } catch (error) { throw accessError(error); }
         if (beforeWrite) beforeWrite(await identity(),user);
@@ -6782,51 +7262,100 @@
       throw failure('HANDOVER_CONFLICT');
     }
 
-    function ensureMailFits(day) {
-      // The final body contains each note once, with up to two separating line breaks
-      // and the mail formatter's visible prefix on each important non-empty line.
-      // The frame budgets cover greeting, totals, fixed subject, IDs, two occurrences
-      // of a 255-character sender name (including JSON escapes), and receipt fields.
-      let bodyLength = 768;
-      let storedLength = JSON.stringify({...day,savedMail:undefined}).length + 4096;
-      const highlighted=new Set();
-      for (const note of day.notes) {
-        const content = note.text.replace(/\r\n?/g, '\n');
-        const lines=content.split('\n').filter(Boolean).length;
-        const carry=note.carryForward || highlighted.has(note.replyTo);
-        if (carry) {
-          highlighted.add(note.id);
-          storedLength+=lines * '[48000,48000,15],'.length;
-        }
-        const prefixLength = note.important ? lines * 'Vigtigt · '.length : 0;
-        bodyLength += content.length + prefixLength + 2;
-        storedLength += JSON.stringify(content).length - 2 + prefixLength + 4;
-        // A mention cannot cross a line break and therefore projects exactly once.
-        for (const [,,id] of note.mentions || []) storedLength += '[48000,48000,""],'.length + id.length;
-        // A span can split at line breaks when mapped into a mail paragraph. Both
-        // final offsets are at most five digits and the largest mask is 15.
-        for (const [start, end] of note.format || []) {
-          const breaks = note.text.slice(start, end).match(/\r\n?|\n/g);
-          storedLength += (1 + (breaks?.length || 0)) * (carry?2:1) * '[48000,48000,15],'.length;
+    const savedMailLimit=55000,mailBodyLimit=48000;
+    function withSavedMail(storedDay,notes,user,{id,subject,body,format=[],mentions=[]}) {
+      const savedMail={id,subject,body,authorId:user.id,author:user.name,savedAt:user.time,noteIds:notes.map(n=>n.id)};
+      const noteEdits=notes.filter(n=>n.editId).map(n=>[n.id,n.editId]);
+      if (noteEdits.length) savedMail.noteEdits=noteEdits;
+      if (format.length) savedMail.format=format;
+      if (mentions.length) savedMail.mentions=mentions;
+      return {...storedDay,savedMail};
+    }
+
+    function reserveReceipts(stored,notes,user) {
+      const reserved={...stored},known=new Map();
+      for (const receipt of receipts(stored)) {
+        if (!known.has(receipt.id)) known.set(receipt.id,new Set());
+        known.get(receipt.id).add(receipt.reader);
+      }
+      const roots=new Set();
+      for (const root of notes) {
+        if (!root.carryForward || root.replyTo) continue;
+        roots.add(root.id);
+        const seen=new Set([...(root.carrySeen||[]),...(known.get(root.id)||[])]);
+        for (const reader of readers) {
+          if (seen.has(reader)) continue;
+          const {key,receipt}=receiptFor(root,user,reader,seen.size);
+          if (reserved[key]===stored[key]) reserved[key]=[...(stored[key]||[])];
+          reserved[key].push(receipt);
+          seen.add(reader);
         }
       }
-      if (bodyLength > 48000 || storedLength > 60000) throw failure('HANDOVER_FULL');
+      if (roots.size) reserved.notes=stored.notes.map(n=>roots.has(n.id)?{...n,carrySeen:readers.filter(r=>r!=='Lotte')}:n);
+      return reserved;
+    }
+
+    function ensureMailFits(storedDay,visibleNotes,prior,user) {
+      // Retain hidden threads in the stored bytes. Only open, visible threads
+      // belong in the mail, with today's task updates overlaid on inherited tasks.
+      const tasks=new Map(prior.tasks);
+      for (const {id,task} of storedDay.taskChanges||[]) tasks.set(id,task);
+      const day=view({document:{...storedDay,notes:visibleNotes},tasks});
+      // Another colleague may save after the remaining Set receipts. Reserve a
+      // full title (255 JSON-escaped quotes), numeric ID, counters and a UUID.
+      const max=Number.MAX_SAFE_INTEGER;
+      const sender={id:max,name:'"'.repeat(255),time:user.time};
+      function size(stored,visible) {
+        const mail=handoverMailDraft(visible,{created:max,booked:max});
+        const notes=handoverMailNotes(visible.notes);
+        const projected=withSavedMail(reserveReceipts(stored,notes,sender),notes,sender,{...mail,id:'0'.repeat(36)});
+        return {total:JSON.stringify(projected).length,body:mail.body.length};
+      }
+      const fits=({total,body})=>total<=savedMailLimit && body<=mailBodyLimit;
+      const proposed=size(storedDay,day);
+      if (!fits(proposed)) {
+        // A legacy day can already exceed the reserve. Permit genuine reductions
+        // while keeping the hard write and actual saved-mail limits unchanged.
+        const before=size(prior.storedDay,view(prior));
+        if (proposed.total>=before.total || proposed.body>Math.max(before.body,mailBodyLimit))
+          throw failure('HANDOVER_FULL');
+      }
+      // A promotion must also fit when carried highlighting first takes effect.
+      // Do not charge tomorrow for today's completed or non-carried threads.
+      const members=new Set();
+      const notes=handoverMailNotes(day.notes).filter(n=>{
+        if (!n.carryForward && !members.has(n.replyTo)) return false;
+        members.add(n.id);
+        return true;
+      });
+      if (notes.some(n=>n.carryForward && n.carryFrom===day.date)) {
+        const date=new Date(Date.parse(day.date)+86400000).toISOString().slice(0,10);
+        const carried=notes.map(({task,...note})=>({...note,carryFrom:note.carryFrom||day.date}));
+        const tomorrow={...empty(date),notes:carried};
+        if (!fits(size(tomorrow,tomorrow))) throw failure('HANDOVER_FULL');
+      }
     }
 
     function carryFields(date,important) {
       return {carryForward:true,carryFrom:date,...(important?{}:{keepUntilRemoved:true})};
     }
 
-    function withReceipt(day,root,user,reader,priorCount=0) {
+    function receiptFor(root,user,reader,priorCount) {
       // Older clients reject new reader names and retire after five votes.
       const key=reader==='Lotte' || priorCount>=4 ? 'carryExtra':'carryAcknowledgments';
-      const next={...day},id=root.id,forEdit=root.important?root.editId:undefined;
-      for (const k of ['carryAcknowledgments','carryExtra']) {
-        if (next[k]) next[k]=next[k].filter(ack=>ack.id!==id || ack.forEdit===forEdit);
-      }
-      const receipt={id,reader,byId:user.id,at:user.time,six:true};
+      const forEdit=root.important?root.editId:undefined;
+      const receipt={id:root.id,reader,byId:user.id,at:user.time,six:true};
       if (forEdit) receipt.forEdit=forEdit;
       if (!root.important && !root.keepUntilRemoved) receipt.keepUntilRemoved=true;
+      return {key,receipt};
+    }
+
+    function withReceipt(day,root,user,reader,priorCount=0) {
+      const {key,receipt}=receiptFor(root,user,reader,priorCount);
+      const next={...day};
+      for (const k of ['carryAcknowledgments','carryExtra']) {
+        if (next[k]) next[k]=next[k].filter(ack=>ack.id!==root.id || ack.forEdit===receipt.forEdit);
+      }
       return {...next,[key]:[...(next[key] || []),receipt]};
     }
 
@@ -6835,7 +7364,6 @@
         const reader=await currentReader(user);
         if (reader) next=withReceipt(next,note,user,reader);
       }
-      ensureMailFits(next);
       return next;
     }
 
@@ -6847,6 +7375,7 @@
 
     async function addNote(date, input) {
       requireValid(input && validId(input.id) && validText(input.text, 12000)
+        && (input.expectedUserId===undefined || positiveId(input.expectedUserId))
         && (input.important == null || typeof input.important === 'boolean')
         && (input.carryForward===undefined || typeof input.carryForward==='boolean')
         && (!input.carryForward || !input.replyTo)
@@ -6856,6 +7385,7 @@
       const format = formatOf(input, text);
       const mentions = mentionsOf(input,text);
       return mutate(date, (document, user) => {
+        if (input.expectedUserId!==undefined && input.expectedUserId!==user.id) throw failure('HANDOVER_FORBIDDEN');
         const note = document.notes.find(entry => entry.id === id);
         if (!note) return false;
         if ((note.carryFrom && note.carryFrom!==date) || (input.carryForward && !note.carryForward)
@@ -6881,7 +7411,7 @@
         if (input.carryForward) Object.assign(note,carryFields(date,important));
         const next = { ...day, notes: [...day.notes, note] };
         return checkedNoteChange(next,note,user);
-      },view,verifyReceiptAccount);
+      },view,verifyReceiptAccount,true);
     }
 
     async function editNote(date,input) {
@@ -6923,7 +7453,7 @@
           }
         }
         return checkedNoteChange(next,prior.important?updated:null,user);
-      },view,verify);
+      },view,verify,true);
     }
 
     function promoteCarry(day,id,user) {
@@ -6938,7 +7468,7 @@
         const note=day.notes.find(n=>n.id===input.id);
         if (!note || note.replyTo) throw failure('HANDOVER_CONFLICT');
         return note.carryForward===true;
-      },(row,user)=>promoteCarry(row.document,input.id,user),view,verifyReceiptAccount);
+      },(row,user)=>promoteCarry(row.document,input.id,user),view,verifyReceiptAccount,true);
     }
 
     async function currentReader(user) {
@@ -7044,9 +7574,8 @@
         const next=withTask(row.document,id,task);
         if (action==='remind' && !root.carryForward && handoverWorkDate(remindAt)!==date)
           return promoteCarry(next,id,user);
-        ensureMailFits(next);
         return next;
-      },view,verify);
+      },view,verify,true);
     }
 
     async function removeNote(date, input) {
@@ -7093,7 +7622,7 @@
     // display projection in place of the underlying event ledger when saving mail.
     async function saveMail(date,input) {
       requireValid(input && validId(input.id) && validText(input.subject,255) && !/[\r\n]/.test(input.subject)
-        && validText(input.body,48000) && positiveId(input.authorId));
+        && validText(input.body,mailBodyLimit) && positiveId(input.authorId));
       const {id,subject,body,revision,authorId}=input;
       const format=handoverFormatRanges(body,input.format,63);
       const mentions=mentionsOf(input,body);
@@ -7109,13 +7638,8 @@
         if (row.document.state!=='open') throw failure('HANDOVER_CLOSED');
         if (revision!==(row.revision??row.etag)) throw failure('HANDOVER_CONFLICT');
         const notes=handoverMailNotes(view(row).notes);
-        const savedMail={id,subject,body,authorId,author:user.name,savedAt:user.time,noteIds:notes.map(n=>n.id)};
-        const noteEdits=notes.filter(n=>n.editId).map(n=>[n.id,n.editId]);
-        if (noteEdits.length) savedMail.noteEdits=noteEdits;
-        if (format.length) savedMail.format=format;
-        if (mentions.length) savedMail.mentions=mentions;
-        const next={...row.storedDay,savedMail};
-        if (JSON.stringify(next).length>55000) throw failure('HANDOVER_FULL');
+        const next=withSavedMail(row.storedDay,notes,user,{id,subject,body,format,mentions});
+        if (JSON.stringify(next).length>savedMailLimit) throw failure('HANDOVER_FULL');
         return next;
       },view,verifyReceiptAccount);
     }
@@ -7186,8 +7710,6 @@
     const danishDay = new Intl.DateTimeFormat('sv-SE', {
       timeZone: 'Europe/Copenhagen', year: 'numeric', month: '2-digit', day: '2-digit'
     });
-    const noteDate = new Intl.DateTimeFormat('da-DK',{timeZone:'Europe/Copenhagen',day:'numeric',month:'short'});
-    const noteTime = new Intl.DateTimeFormat('da-DK',{timeZone:'Europe/Copenhagen',hour:'2-digit',minute:'2-digit'});
     const today = () => handoverWorkDate(new Date());
     const index = new URL('/index.php', ORIGIN).href;
     const bookedUrl = date => index + '?page=vis_vagter_booket_idag&dato=' + date;
@@ -7195,8 +7717,7 @@
     const unknownCounts = () => ({ created: null, booked: null });
 
     async function readPage(url) {
-      const source = await fetchText(url, {redirect:'error', mode:'same-origin'});
-      return parseHtml(source);
+      return fetchDocument(url, {redirect:'error', mode:'same-origin'});
     }
 
     function dashboardCounts(doc, date) {
@@ -7273,93 +7794,9 @@
       }
       const verifiedSender = Number.isSafeInteger(user?.id) && user.id > 0 && typeof user.name === 'string'
         && !!user.name.trim() && !/[\r\n]/.test(user.name);
-      const lines = [], bodyFormat = [], bodyMentions = [];
-      let nextLineStart = 0;
-      function add(text, important = false, format = [], mentions = []) {
-        const line = { text, important };
-        if (format.length) {
-          line.format = format;
-          for (const [from,to,mask] of format) bodyFormat.push([nextLineStart+from,nextLineStart+to,mask]);
-        }
-        if (mentions.length) {
-          line.mentions=mentions;
-          for (const [from,to,id] of mentions) bodyMentions.push([nextLineStart+from,nextLineStart+to,id]);
-        }
-        lines.push(line);
-        nextLineStart += text.length + 1;
-      }
-      function addNote(note, carryForward) {
-        const ranges = note.format ? handoverFormatRanges(note.text, note.format) : [];
-        const links = handoverMentionRanges(note.text,note.mentions);
-        // Keep the original delimiter widths for note offsets; the mail joins lines with one LF.
-        const parts = note.text.split(/(\r\n|\r|\n)/);
-        let start = 0, firstRange = 0, nextLink = 0;
-        for (let i=0; i<parts.length; i+=2) {
-          const text = parts[i], end = start + text.length;
-          const important = !!note.important && !!text, prefix = important ? 'Vigtigt · ' : '';
-          const format = [];
-          function appendRun(from,to,mask) {
-            if (from>=to) return;
-            const previous=format.at(-1);
-            if (previous && previous[1]===from && previous[2]===mask) previous[1]=to;
-            else format.push([from,to,mask]);
-          }
-          while (firstRange < ranges.length && ranges[firstRange][1] <= start) firstRange++;
-          for (let j=firstRange; j<ranges.length && ranges[j][0]<end; j++) {
-            const [from,to,mask] = ranges[j];
-            const left = Math.max(start,from), right = Math.min(end,to);
-            if (left>=right) continue;
-            const begin=prefix.length+left-start;
-            if (carryForward) appendRun(format.at(-1)?.[1] ?? 0,begin,8);
-            appendRun(begin,prefix.length+right-start,carryForward ? mask|8 : mask);
-          }
-          if (carryForward) appendRun(format.at(-1)?.[1] ?? 0,prefix.length+text.length,8);
-          const mentions=[];
-          while (nextLink<links.length && links[nextLink][0]<end) {
-            const [from,to,id]=links[nextLink++];
-            mentions.push([prefix.length+from-start,prefix.length+to-start,id]);
-          }
-          add(prefix + text, important, format, mentions);
-          start = end + (parts[i+1]?.length || 0);
-        }
-      }
-      add('Godmorgen 😊'); add('');
-      add('Der er oprettet ' + (counts.created ?? '…') + ' ' + (counts.created === 1 ? 'vagt' : 'vagter')
-        + ' og booket ' + (counts.booked ?? '…') + (counts.booked === 1 ? ' vagt' : ' vagter') + ' i dag.');
-      // Keep later follow-ups alongside their case, including when another case was opened in between.
-      const cases = [], caseByNote = new Map();
-      for (const note of handoverMailNotes(day.notes)) {
-        let group = caseByNote.get(note.replyTo);
-        if (!group) { group = []; cases.push(group); }
-        group.push(note);
-        caseByNote.set(note.id, group);
-      }
-      const blocks=[];
-      for (const carried of [false,true]) {
-        const sorted=cases.filter(([n])=>Boolean(n.carryForward && n.carryFrom && n.carryFrom<day.date)===carried);
-        if (!sorted.length) continue;
-        if (carried) sorted.sort(([a],[b])=>Number(!!b.important)-Number(!!a.important));
-        add('');add(carried?'Videreført':'I dag');
-        for (const group of sorted) {
-          add('');
-          for (const note of group) {
-            const start=lines.length, time=new Date(note.createdAt);
-            if (note.author && Number.isFinite(+time)) {
-              const meta=(note.replyTo?'Opfølgning · ':'')+note.author.replace(/\s+/g,' ')+' · '+
-                noteDate.format(time)+' kl. '+noteTime.format(time);
-              add(meta,false,[[0,meta.length,carried?9:1]]);
-            }
-            addNote(note,carried);
-            blocks.push({id:note.id,root:group[0].id,carried,lines:lines.slice(start)});
-          }
-        }
-      }
-      add(''); add('Rigtig god vagt');
-      const body = lines.map(line => line.text).join('\n');
-      return { subject: 'Overlevering (' + day.date.split('-').reverse().join('.') + ')', body, lines, blocks,
-        ...(bodyFormat.length ? {format:bodyFormat} : {}),
-        ...(bodyMentions.length ? {mentions:bodyMentions} : {}),
-        complete: verifiedSender && counts.created !== null && counts.booked !== null && body.length <= 48000,
+      const content=handoverMailContent(day,counts);
+      return { ...content,
+        complete: verifiedSender && counts.created !== null && counts.booked !== null && content.body.length <= 48000,
         authorId: verifiedSender ? user.id : null, signatureName: verifiedSender ? user.name.trim() : null, counts, sourceCounts };
     }
 
@@ -7430,10 +7867,9 @@
     if (typeof term!=='string' || !/^[\p{L}\p{M}’'-]{3,64}$/u.test(term) ||
         (term.match(/\p{L}/gu)||[]).length<3) invalid();
     const url=ORIGIN+'/index.php';
-    const html=await fetchText(url,{method:'POST',redirect:'error',
+    const doc=await fetchDocument(url,{method:'POST',redirect:'error',
       headers:{'Content-Type':'application/x-www-form-urlencoded; charset=UTF-8','X-Requested-With':'XMLHttpRequest'},
       body:new URLSearchParams({page:'do_gen_search',ajax:'true',term}).toString()});
-    const doc=parseHtml(html);
     if(doc.querySelector('#login-form,form[action*="login"]')) invalid();
     const clean=n=>n.textContent.replace(/\s+/g,' ').trim();
     const tables=Array.from(doc.querySelectorAll('table')).filter(t=>{
@@ -7560,13 +7996,18 @@
         if(!token) return stopped('read');
         const current=await store.getDay(date);
         const copy=current.savedMail;
-        // A task can close after the archive write but before its acknowledgement.
-        // Even a matching fresh revision must not forward that older mail.
-        if (queueOnly && current.notes?.some(n=>n.task?.finishedAt && copy?.noteIds?.includes(n.id))) return stopped('changed');
+        if (queueOnly && (!handoverMailIsCurrent(current,copy) || !handoverMailIsCurrent(current,mail))) return stopped('changed');
         if(current.revision!==revision || current.date!==date || current.state!=='open' || copy?.id!==mail.id || copy.authorId!==mail.authorId ||
             copy.subject!==mail.subject || copy.body!==mail.body ||
             ['format','mentions'].some(k=>JSON.stringify(copy[k]||[])!==JSON.stringify(mail[k]||[]))) return stopped('changed');
         if(!(await sameOwner(mail.authorId))) return stopped('account');
+        // Reading the owner may take long enough for a second tab to edit the day.
+        // The flow still checks the editor and archived mail after the queue write.
+        if (queueOnly) {
+          const latest=await store.getDay(date);
+          if (latest.date!==date || latest.state!=='open' || latest.revision!==revision ||
+              latest.savedMail?.id!==mail.id || !handoverMailIsCurrent(latest,mail)) return stopped('changed');
+        }
         if(date!==today()) return stopped('date');
         receipt.id=crypto.randomUUID();
         const data=JSON.stringify({__metadata:{type},Title:receipt.id,Arbejdsdato:date,MailId:mail.id});
@@ -8052,11 +8493,20 @@
         if (row && !row.blocked) publish({...row,blocked:true,stamp:crypto.randomUUID(),at:0});
       } catch {}
     }
+    function sameObservation(stamp) {
+      const current=capture();
+      if (current) return current.stamp===stamp;
+      // An unreadable store is not evidence that a different tab took over.
+      verified=null;
+      paint(null,true);
+      return false;
+    }
     const identity=()=>store.getCurrentUser({badge:true});
     async function sync(checkUser=identity) {
       const ticket=version;
+      let row;
       try {
-        const row=read();
+        row=read();
         if (row?.blocked) {verified=null;paint(null,true);return;}
         if (!row?.pending.length && !row?.reminders?.length) {paint(null);return;}
         if (row.userId!==verified) {
@@ -8068,7 +8518,7 @@
         }
         paint(verified===row.userId?row:null);
       } catch(error) {
-        if (ticket!==version) return;
+        if (ticket!==version || !sameObservation(row?.stamp)) return;
         if (error?.code==='HANDOVER_ACCESS') denied();
         else paint(null,true);
       }
@@ -8082,12 +8532,13 @@
       const current=()=>ticket===version && date===today() && isCurrentLeadership(leader)
         && !document.hidden && button.getAttribute('aria-expanded')==='false';
       busy=true;
+      let previous;
       try {
-        const previous=read();
+        previous=read();
         if (!previous) paint(null);
         if (previous && start>=previous.at && start-previous.at<interval) return;
         const {id:userId}=await checkUser();
-        if (!current()) return;
+        if (!current() || previous?.stamp!==read()?.stamp) return;
         verified=userId;
         const prior=previous?.userId===userId?previous:null;
         if (!prior) paint(null);
@@ -8101,7 +8552,7 @@
             prior?snapshot.ids.filter(id=>!known.has(id)||pending.has(id)):[]});
         retryAt=backoff=0;
       } catch(error) {
-        if (!current()) return;
+        if (!current() || !sameObservation(previous?.stamp)) return;
         backoff=Math.min(300000,backoff?backoff*2:interval);
         retryAt=start+backoff;
         if (error?.code==='HANDOVER_ACCESS') denied();
@@ -8129,15 +8580,23 @@
           (!n.carryFrom || n.carryFrom===day.date) && (!known.has(n.id)||pending.has(n.id))).map(n=>n.id));
       } catch {return new Set();}
     }
-    async function displayed(day,account) {
-      if (day.date!==today() || document.hidden) return;
-      const ticket=++version;
+    // Capture before the day read. A cached render is not a new observation
+    // and may never overwrite a later reminder, receipt or access denial.
+    function capture() {
+      try { return {stamp:read()?.stamp,version}; } catch {return null;}
+    }
+    async function displayed(day,account,observation=capture()) {
+      if (!observation || observation.used || day.date!==today() || document.hidden) return;
+      observation.used=true;
+      const ticket=version;
       const date=day.date;
       const shown=day.notes.filter(n=>!n.replyTo && (!n.carryFrom || n.carryFrom===date)).map(n=>n.id);
       try {
         const previous=read();
-        const {id:userId}=account || await store.getCurrentUser();
-        if (ticket!==version || today()!==date || read()?.stamp!==previous?.stamp) return;
+        if (observation.stamp!==previous?.stamp) return;
+        const {id:userId}=account && ticket===observation.version ? account : await identity();
+        if (ticket!==version || today()!==date || document.hidden || read()?.stamp!==previous?.stamp ||
+          (account && account.id!==userId) || !Number.isSafeInteger(userId) || userId<=0) return;
         const prior=previous?.userId===userId?previous:null;
         const visible=new Set(shown);
         const pending=prior?prior.pending.filter(id=>!visible.has(id)):[];
@@ -8146,10 +8605,11 @@
         const reminders=times(day.notes.filter(n=>!n.replyTo && !n.task?.finishedAt && n.task?.remindAt).map(n=>n.task.remindAt));
         // A late rendering in a second tab must not pin stale deadlines to a newer server token.
         const token=JSON.stringify(reminders)===JSON.stringify(prior?.reminders)?prior.token:null;
+        ++version;
         publish({date,userId,ids,pending,reminders,token,at:Date.now(),stamp:crypto.randomUUID()});
         retryAt=backoff=0;
       } catch(error) {
-        if (ticket===version && error?.code==='HANDOVER_ACCESS') denied();
+        if (ticket===version && error?.code==='HANDOVER_ACCESS' && sameObservation(observation.stamp)) denied();
       }
     }
 
@@ -8178,7 +8638,7 @@
       poll();
     }
     setTimeout(()=>{tick();setInterval(tick,10000);},2000);
-    return {displayed,newIds};
+    return {displayed,newIds,capture};
   }
   function initHandoverPanel(button, {store, today, getMail, getDailyArchiveUrl, searchWorkers, sender, badge}) {
     if (!button || button.dataset.tpHandoverBound) return;
@@ -8440,7 +8900,7 @@
 
     let selectedDate, day, mail, view, editor, timer, observer, saving = false, previewOpen = false;
     let generation = 0, loading = false, manual = null;
-    let lastViewRead = null;
+    let lastViewRead = null, badgeObservation=null;
     let ownerId=null, carryUser=null, editUserId=null, archiveEvents=false, unseen=false;
     let markedDate,markedUser,dueTimer;
     const newNotes=new Set();
@@ -8516,6 +8976,12 @@
     const lockedEditor='Overleveringen er låst. Du kan stadig kopiere din tekst.';
     const changedEdit='Teksten er ændret eller fjernet. Kopiér din rettelse, og åbn hændelsen igen.';
     const accountEdit='Din konto kan ikke bekræftes som forfatter. Du kan stadig kopiere teksten.';
+    function draftBlocked(entry,record) {
+      if (entry.original) return editBlocked(entry.original,record);
+      if (record.state!=='open') return lockedEditor;
+      if (!entry.userId || entry.userId!==editUserId) return accountEdit;
+      return replyBlocked(entry.replyTo,record);
+    }
     const expiredEdit='Arbejdsdagen er skiftet. Du kan stadig kopiere din tekst.';
     function sameText(a,b) {
       return a.text===b.text && JSON.stringify(a.format||[])===JSON.stringify(b.format||[])
@@ -8604,7 +9070,7 @@
       }
     }
     function styleCounts(row) {
-      if (!/^Der er oprettet (?:\d+|…) vagt(?:er)? og booket (?:\d+|…)(?: vagt(?:er)? i dag)?\.$/.test(row.textContent) || row.children.length) return;
+      if (!handoverCountLine(row.textContent) || row.children.length) return;
       row.replaceChildren(...row.textContent.split(/(\d+)/).map((part,i)=>i%2?el('b',part):part));
     }
     function styleMail(target,blocks=[]) {
@@ -8771,12 +9237,13 @@
                 ids.some((id,i)=>(day.notes.find(n=>n.id===id)?.editId||null)!==expectedEdits[i])) {
               throw Object.assign(Error(),{code:'HANDOVER_CONFLICT'});
             }
+            const observation=badge?.capture?.();
             const updated=await store.removeNote(record.date,{id:note.id,expectedReplies,
               ...(note.task?{expectedTaskId:note.task.id}:{}),
               ...(expectedEdits.some(Boolean)?{expectedEdits}:{})});
             if (updated?.date!==record.date || !Object.hasOwn(states,updated.state) || !Array.isArray(updated.notes)
               || updated.notes.some(n=>n.id===note.id || n.replyTo===note.id || expectedReplies.includes(n.id))) throw Error();
-            day=updated;mail=null;controls(false);renderDay();
+            day=updated;mail=null;badgeObservation=observation;controls(false);renderDay();
             message=note.replyTo?'Opfølgningen er slettet.':'Hændelsen er slettet.';
           } catch(error) {
             controls(false);
@@ -9179,16 +9646,32 @@
       openDay(today());
       return true;
     }
-    function onDayVisibility() {
+    function recheckEditor() {
+      // Reopening never authorizes a save from a cached account or revision.
+      editUserId=null;
+      editor.save.disabled=true;
+      void refresh(true);
+    }
+    async function onDayVisibility() {
       if (popup.hidden || document.hidden || saving || rollToToday()) return;
-      if (badge && day && view==='day' && !previewOpen && !editor && !unseen && !loading && content.querySelector('.tpHoEvents')) {
-        if (badge.newIds) renderDay();
-        else badge.displayed(day,editUserId?{id:editUserId}:carryUser);
-      }
+      if (editor) {recheckEditor();return;}
       // Catch up immediately after a missed interval. Rapid tab switches
       // must not repeatedly load a still fresh view or bypass the 30s timer.
       const age = Date.now() - lastViewRead;
-      if (!day || lastViewRead === null || age < 0 || age >= 30000) void refresh();
+      if (!day || lastViewRead === null || age < 0 || age >= 30000) {void refresh();return;}
+      if (view!=='day' || previewOpen || loading || !content.querySelector('.tpHoEvents')) return;
+      if (editUserId || carryUser) {
+        const token=++generation,needsReader=!!carryUser;
+        editUserId=null;carryUser=null;
+        let user;
+        try {user=await store.getCurrentUser({withCarryReader:needsReader});} catch {}
+        if (!current(token) || document.hidden || rollToToday()) return;
+        if (Number.isSafeInteger(user?.id) && user.id>0) {
+          if (store.addNote || store.editNote || store.updateTask) editUserId=user.id;
+          if (needsReader && user.carryReader) carryUser=user;
+        }
+      }
+      renderDay();
     }
     function renderDay() {
       if (popup.hidden || editor || view === 'archive' || !day || rollToToday()) return;
@@ -9304,7 +9787,7 @@
             openReminder(bell,day,note,{value:saved.input.value,focus});
           else if (focus) status.textContent='Hændelsen er ændret. Kontrollér påmindelsen igen.';
         }
-        if (view==='day' && !unseen && !loading) badge?.displayed(day,editUserId?{id:editUserId}:carryUser);
+        if (view==='day' && !unseen && !loading) badge?.displayed(day,editUserId?{id:editUserId}:carryUser,badgeObservation);
         return;
       }
       if (!open && day.delivery) appendMail(content,day.delivery,true,day.state==='outlook');
@@ -9332,6 +9815,7 @@
       lastViewRead = Date.now();
       loading = true;
       try {
+        const observation=badge?.capture?.();
         const next = await store.getDay(date,{archive:view==='archiveDay' && !previewOpen});
         if (!current(token) || rollToToday()) return;
         if (next.date !== date || !Object.hasOwn(states,next.state)) throw Error();
@@ -9345,7 +9829,8 @@
           try {nextOwner=(await store.getCurrentUser()).id;} catch(error) {identityError=error;}
         }
         const needsReader=(!previewOpen || view==='day') && next.state==='open' && date===today() && next.notes.some(n=>!n.replyTo && n.carryForward);
-        const canEdit=(store.editNote || store.updateTask) && !previewOpen && view==='day' && next.state==='open' && date===today() && next.notes.length>0;
+        const canEdit=!previewOpen && next.state==='open' &&
+          (store.addNote || ((store.editNote || store.updateTask) && view==='day' && date===today()));
         let nextEditUserId=null;
         if (needsReader || canEdit) {
           try {
@@ -9366,11 +9851,12 @@
           nextMail?.sourceCounts?.created !== mail?.sourceCounts?.created || nextMail?.sourceCounts?.booked !== mail?.sourceCounts?.booked;
         if (previewOpen && changed && status.dataset.tone==='success') mailStatus('');
         day=next;mail=nextMail;ownerId=nextOwner;carryUser=nextCarryUser;editUserId=nextEditUserId;loading=false;
+        badgeObservation=observation;
         if (identityError) status.textContent=readError(identityError);
         else if (carryUserError) status.textContent=carryIdentityError;
         else if ([readError(),accessError,carryIdentityError].includes(status.textContent)) status.textContent='';
         if (editor) {
-          const blocked=editor.original?editBlocked(editor.original,day):replyBlocked(editor.replyTo,day)||(day.state!=='open'?lockedEditor:'');
+          const blocked=draftBlocked(editor,day);
           editor.save.disabled=!!blocked;
           if (!identityError && blocked) status.textContent=blocked;
           else if ([lockedEditor,missingParent,finishedParent,accountEdit,expiredEdit,changedEdit,writingError({code:'HANDOVER_CLOSED'})].includes(status.textContent)) status.textContent='';
@@ -9399,10 +9885,21 @@
     function threadCard(id) {
       return Array.from(content.querySelectorAll('.tpHoEvents > article')).find(node=>node.dataset.noteId===id);
     }
-    function startEdit(replyTo,original=null) {
+    async function startEdit(replyTo,original=null) {
       if (!day || day.state!=='open' || editor || saving || rollToToday()) return;
       closeReminder();
       if (original && (previewOpen || view!=='day' || editBlocked(original,day))) return;
+      let userId=editUserId || (previewOpen && mail?.authorId);
+      if (!userId) {
+        const token=generation;
+        try {userId=(await store.getCurrentUser()).id;} catch {}
+        if (!current(token) || editor || saving || day?.state!=='open' || rollToToday()) return;
+      }
+      if (!Number.isSafeInteger(userId) || userId<=0) {
+        status.textContent='Din konto kunne ikke bekræftes. Kontrollér din konto, og prøv igen.';
+        return;
+      }
+      editUserId=userId;
       if (previewOpen) {
         expanded=false;previewOpen=false;popup.classList.remove('tpHoWide','tpHoSplit');side.replaceChildren();
         if (rollToToday()) return;
@@ -9460,13 +9957,13 @@
       } else content.replaceChildren(form);
       const formatting=initHandoverFormatting(text,false,searchWorkers);
       if (original) formatting.loadNote(original);
-      editor={form,formatting,save,replyTo,id:crypto.randomUUID(),original};
+      editor={form,formatting,save,replyTo,id:crypto.randomUUID(),original,userId};
       controls(false);status.textContent='';position();formatting.focus();
       if (parent) form.scrollIntoView({block:'nearest'});
       form.addEventListener('submit',async e=>{
         e.preventDefault();
         if (saving || editor?.form!==form || save.disabled || day?.state!=='open') return;
-        const blocked=original ? editBlocked(original,day) : replyBlocked(replyTo,day);
+        const blocked=draftBlocked(editor,day);
         if (blocked) {save.disabled=true;status.textContent=blocked;return;}
         const note=formatting.value();
         if (!note?.text) {formatting.focus();return;}
@@ -9476,7 +9973,7 @@
         // A failed request may already have reached the store. A retry sends the same event id.
         const entry=editor, payload=original
           ? {id:original.id,expectedUserId:original.authorId,expected:original,editId:entry.id,...note}
-          : {id:entry.id,...note,important:mark.checked,replyTo};
+          : {id:entry.id,expectedUserId:entry.userId,...note,important:mark.checked,replyTo};
         if (!original && !replyTo && (mark.checked || carry?.checked)) payload.carryForward=true;
         controls(true); ++generation;loading=false;
         try {
@@ -9498,9 +9995,12 @@
           }
         } catch(error) {
           status.textContent=writingError(error);controls(false);
+          if (error?.code==='HANDOVER_FORBIDDEN') {
+            entry.save.disabled=true;
+            status.textContent=accountEdit;
+          }
           if (original) {
             if (error?.code==='HANDOVER_CONFLICT') status.textContent=changedEdit;
-            if (error?.code==='HANDOVER_FORBIDDEN') status.textContent=accountEdit;
             if (error?.code==='HANDOVER_DATE') status.textContent=expiredEdit;
           }
           if (error?.code==='HANDOVER_CLOSED' || (!original && replyTo && error?.code==='HANDOVER_CONFLICT')) {
@@ -9825,11 +10325,19 @@
       let error, accepted;
       try {accepted=await store.saveMail(date,attempt);}
       catch(e) {error=e;}
-      if (confirmed(accepted) && accepted.state==='open' && includesFinished(accepted,draft.ids)) {
+      if (confirmed(accepted) && accepted.state==='open' &&
+          (!handoverMailIsCurrent(accepted,accepted.savedMail) ||
+           !handoverMailIsCurrent(accepted,{noteIds:[...draft.ids],noteEdits:draft.edits}))) {
+        const closed=includesFinished(accepted,draft.ids);
         controls(false);draft.tools.setDisabled(false);
-        drafts.delete(date);lastDispatch=null;
+        // Keep the author's editor and the exact notes they saw. The composer
+        // offers a review, insertion or a new draft for completed tasks.
+        draft.baseId=attempt.id;
+        drafts.set(date,draft);lastDispatch=null;
         await refresh(true);
-        if (previewOpen && selectedDate===date && day) mailStatus('En opgave blev afsluttet under gemningen. Mailen blev gemt, men er ikke sendt.','warning');
+        if (previewOpen && selectedDate===date && day) mailStatus(closed
+          ? 'En opgave blev afsluttet under gemningen. Mailen blev gemt, men er ikke sendt.'
+          : 'Overleveringen blev ændret under gemningen. Mailen er ikke sendt. Kontrollér udkastet.','warning');
         return;
       }
       if (dispatch && confirmed(accepted) && accepted.state==='open') {
@@ -9848,6 +10356,8 @@
         if (dispatch && lastDispatch?.state==='NotQueued' && lastDispatch.reason==='changed') {
           // A colleague changed the day during the last check. Never expose the
           // stale copy as ready or retry the write. Fetch the new draft first.
+          draft.baseId=attempt.id;
+          drafts.set(date,draft);
           mailStatus('Henter det opdaterede udkast …');
           const currentDay=await refresh(true);
           if (currentDay && previewOpen && selectedDate===date && !popup.hidden) {
@@ -10053,7 +10563,7 @@
       window.addEventListener('focus',rollToToday);
       document.addEventListener('visibilitychange',onDayVisibility);
       if (typeof ResizeObserver==='function') {observer=new ResizeObserver(position);observer.observe(dock);}
-      if (editor) {refresh(true);editor.formatting.focus();}
+      if (editor) {recheckEditor();editor.formatting.focus();}
       else {openDay(today());dayTab.focus();}
       timer=setInterval(()=>refresh(),30000);
     });
@@ -10074,7 +10584,8 @@ async function readPilotBookingDocument(date, request=fetch) {
   const url='https://ajourcare.temponizer.dk/index.php?page=vis_vagter_booket_idag&dato='+date;
   const response=await request(url,{mode:'same-origin',credentials:'same-origin',redirect:'error',
     cache:'no-store',signal:AbortSignal.timeout(30000)});
-  requirePilotSource(response.ok && !response.redirected && response.url===url &&
+  requirePilotSource(response.ok && response.status===200 && !response.headers.has('Content-Range') &&
+    !response.redirected && response.url===url &&
     /^text\/html(?:\s*;|$)/i.test(response.headers.get('Content-Type')||''));
   const document=new DOMParser().parseFromString(await response.text(),'text/html');
   return {date,document};
@@ -10158,12 +10669,12 @@ async function readPilotRange({tab,from,through,firstPage,readComment,checkLease
 // that it reached the end of each sorted date range (including all pages).
 function createPilotWeekReader({monday,readRange,readBookingDocument}) {
   const {days}=weeklyReportPeriod(monday);
-  let ranges;
+  let loading, ranges;
   async function loadRanges(checkLease) {
     const byDate=new Map(days.map(date=>[date,{date,heldApproved:[],heldPending:[],lost:[]}]));
     // A normal approval between scans can now only duplicate a shift. The union removes it.
     for (const [tab,key] of [['afholdtikkegodkendt','heldPending'],['afholdtgodkendt','heldApproved'],['anulbesat','lost']]) {
-      requirePilotSource(await checkLease());
+      // The overview is read once. readPilotRange checks every actual page and note.
       const result=await readRange(tab,days[0],days[6],checkLease);
       requirePilotSource(result?.complete===true && result.tab===tab && result.from===monday &&
         result.through===days[6] && Array.isArray(result.rows));
@@ -10174,11 +10685,17 @@ function createPilotWeekReader({monday,readRange,readBookingDocument}) {
     }
     return byDate;
   }
-  return async function readDay(date,checkLease) {
+  return async function readDay(date,checkLease,checkStart=checkLease) {
     requirePilotSource(days.includes(date));
-    ranges ??= loadRanges(checkLease);
-    const day=(await ranges).get(date);
-    requirePilotSource(await checkLease());
+    // The worker has just checked the lease. Standalone readers check it here.
+    requirePilotSource(await checkStart());
+    if (!ranges) {
+      loading ??= loadRanges(checkLease);
+      ranges=await loading;
+      // List reads intervened since the start of this day.
+      requirePilotSource(await checkLease());
+    }
+    const day=ranges.get(date);
     const response=await readBookingDocument(date);
     requirePilotSource(response.date===date);
     return {...day,booked:parsePilotBookings(response.document),
@@ -10255,29 +10772,28 @@ function createPilotWeekReader({monday,readRange,readBookingDocument}) {
 
   async function calculateWorkerHistory(workerId, data) {
     const {historySource, ...base} = data;
-    const completed = await readWorkerCompletedRows(workerId, historySource.counts);
     const cancellations = await verifiedWorkerCancellations(workerId, historySource).catch(() => null);
+    if (!cancellations) return null;
+    const completed = await readWorkerCompletedRows(workerId, historySource.counts);
     const cutoff = workerLocalTime();
     if (!Number.isFinite(cutoff)) throw new Error('Ukendt tidspunkt');
-    let missed = 0, consistent = !!cancellations;
-    if (cancellations) {
-      for (const row of cancellations.values()) {
-        const relevant = WORKER_LOST_COLORS.has(row.color);
-        // Retired plain red is shared by customer and worker reasons.
-        if (row.color === '255,0,0' && row.end <= cutoff) consistent = false;
-        const held = completed.get(row.id);
-        if (held) {
-          // A paid customer cancellation is neutral. Conflicting outcomes must be resolved at source.
-          if (relevant || !sameWorkerShift(held, row)) consistent = false;
-          else completed.delete(row.id);
-        }
-        if (relevant && row.end <= cutoff) missed++;
+    let missed = 0;
+    for (const row of cancellations.values()) {
+      const relevant = WORKER_LOST_COLORS.has(row.color);
+      // Retired plain red is shared by customer and worker reasons.
+      if (row.color === '255,0,0' && row.end <= cutoff) return null;
+      const held = completed.get(row.id);
+      if (held) {
+        // A paid customer cancellation is neutral. Conflicting outcomes invalidate both totals.
+        if (relevant || !sameWorkerShift(held, row)) return null;
+        completed.delete(row.id);
       }
+      if (relevant && row.end <= cutoff) missed++;
     }
     const byCustomer = workerCustomerCounts(completed, cutoff);
     const totalCompletedShifts = Object.values(byCustomer).reduce((a,b) => a+b, 0);
-    const completionText = consistent ? workerCompletionText(totalCompletedShifts, missed) : null;
-    if (consistent && Object.values(base).every(value => value != null)) {
+    const completionText = workerCompletionText(totalCompletedShifts, missed);
+    if (Object.values(base).every(value => value != null)) {
       const result = {...base, totalCompletedShifts, completionText, byCustomer};
       workerOverviewMemory.set(workerId, {data:result, expires:now()+WORKER_HOVER_CACHE_MS});
       if (workerOverviewMemory.size > WORKER_HOVER_CACHE_LIMIT) {
@@ -10303,11 +10819,10 @@ function createPilotWeekReader({monday,readRange,readBookingDocument}) {
   // Only the two read operations behind the shift list and its cancellation notes.
   async function weeklyListDocument(parameters) {
     const url = ORIGIN + '/index.php';
-    const options = {mode:'same-origin', redirect:'error'};
-    const html = parameters
-      ? await fetchText(url, {...options, method:'POST', body:new URLSearchParams(parameters)})
-      : await fetchText(url + '?page=vagtlist&tab=afholdtgodkendt', options);
-    const doc = parseHtml(html);
+    const options = {mode:'same-origin', redirect:'error', requireFull:true};
+    const doc = parameters
+      ? await fetchDocument(url, {...options, method:'POST', body:new URLSearchParams(parameters)})
+      : await fetchDocument(url + '?page=vagtlist&tab=afholdtgodkendt', options);
     requirePilotSource(!doc.querySelector('#password, #login-form, input[type="password"]'));
     return doc;
   }
@@ -10443,7 +10958,11 @@ async function runWeeklyReportJob({read,compareAndSet,readDay}, eligible=()=>tru
     throw new Error('Invalid report job');
   const today=new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Copenhagen'}).format(job.serverTime);
   if (days[6]>=today) return 'waiting';
-  if (job.completedRevision===job.revision) return 'current';
+  if (job.completedRevision===job.revision) {
+    if (typeof job.publication!=='string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(job.publication) ||
+        job.lease) throw new Error('Unconfirmed weekly publication');
+    return 'current';
+  }
   if (job.lease && job.lease.until>job.serverTime) return 'busy';
   const token=crypto.randomUUID();
   function concreteTag(tag) {
@@ -10470,12 +10989,14 @@ async function runWeeklyReportJob({read,compareAndSet,readDay}, eligible=()=>tru
     const live=await owned();
     if (!live) return false;
     if (live.lease.until-live.serverTime>leaseMs/2) return true;
-    return await compareAndSet(concreteTag(live.etag),{lease:{token,until:live.serverTime+leaseMs}}) && eligible();
+    if (!await compareAndSet(concreteTag(live.etag),{lease:{token,until:live.serverTime+leaseMs}})) return false;
+    // The renewal response itself can arrive after a takeover or expiry.
+    return !!await owned();
   }
   const readings=[];
   for (const day of days) {
     if (!await checkLease()) return eligible() ? 'superseded' : 'interrupted';
-    readings.push(await readDay(day,checkLease));
+    readings.push(await readDay(day,checkLease,eligible));
   }
   const payload=weeklyReportDocument(job.monday,readings);
   const live=await owned();
@@ -10484,11 +11005,14 @@ async function runWeeklyReportJob({read,compareAndSet,readDay}, eligible=()=>tru
     if (!await compareAndSet(concreteTag(live.etag),{lease:null,completedRevision:job.revision,publication:token,payload}))
       return 'superseded';
   } catch (error) {
-    // A disconnected writer can receive no response to a successful commit.
-    if (!eligible()) return 'interrupted';
-    const saved=await read();
-    if (saved?.monday!==job.monday || saved.publication!==token || saved.completedRevision!==job.revision) throw error;
+    // Verify a lost acknowledgement exactly like a 204. Never resend the payload.
+    if (error?.status===401 || error?.status===403 || error?.preflight) throw error;
   }
+  if (!eligible()) return 'interrupted';
+  const saved=await read();
+  if (!eligible()) return 'interrupted';
+  if (saved?.monday!==job.monday || saved.revision!==job.revision || saved.publication!==token ||
+      saved.completedRevision!==job.revision || saved.lease) throw new Error('Unconfirmed weekly publication');
   return 'published';
 }
 
@@ -10516,6 +11040,27 @@ function weeklyListUrl(site) {
   return site + "/_api/web/lists(guid'1f400069-fceb-4368-880f-90a228421990')";
 }
 
+// Only complete verbose OData replies from the requested list or group are usable.
+// In particular, a partial empty page cannot establish an empty visitors group.
+async function readWeeklyListData(request,url) {
+  const response=await request({url,headers:{Accept:'application/json;odata=verbose','Cache-Control':'no-cache'}});
+  const headers=response.responseHeaders || '';
+  if (response.status!==200 || response.redirected || /^content-range:/im.test(headers) ||
+      (response.finalUrl && new URL(response.finalUrl).href!==new URL(url).href)) throw new Error('Incomplete weekly response');
+  const envelope=JSON.parse(response.responseText);
+  const data=envelope?.d;
+  if (!data || typeof data!=='object' || Array.isArray(data) || Object.hasOwn(envelope,'value') || Object.hasOwn(data,'value') || Object.hasOwn(envelope,'results')) throw new Error('Invalid weekly response');
+  for (const page of [envelope,data]) {
+    if (['error','odata.error','@odata.error','__next','odata.nextLink','@odata.nextLink'].some(k=>Object.hasOwn(page,k)) ||
+        ['__count','odata.count','@odata.count'].some(k=>Object.hasOwn(page,k) &&
+          (!Array.isArray(data.results) || ![data.results.length,String(data.results.length)].includes(page[k])))) {
+      throw new Error('Incomplete weekly list');
+    }
+  }
+  const dates=[...headers.matchAll(/^date:[ \t]*([^\r\n]+)/gim)];
+  return {data,serverTime:dates.length===1 ? Date.parse(dates[0][1]) : NaN};
+}
+
 function lastReportMonday(serverTime) {
   if (!Number.isFinite(serverTime)) throw new Error('Missing SharePoint time');
   const date = new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Copenhagen'}).format(serverTime);
@@ -10527,22 +11072,17 @@ function lastReportMonday(serverTime) {
 async function findWeeklyReportJob({site, request, digest}) {
   const list = weeklyListUrl(site);
   const accept = 'application/json;odata=verbose';
-  const headers = {Accept:accept,'Cache-Control':'no-cache'};
-  const metadata = await request({url:list+'?$select=ListItemEntityTypeFullName,HasUniqueRoleAssignments',headers});
-  const stamp = /^date:[ \t]*([^\r\n]+)/im.exec(metadata.responseHeaders||'');
-  const monday = lastReportMonday(Date.parse(stamp?.[1]));
-  const properties = JSON.parse(metadata.responseText).d;
+  const {data:properties,serverTime} = await readWeeklyListData(request,list+'?$select=ListItemEntityTypeFullName,HasUniqueRoleAssignments');
+  const monday = lastReportMonday(serverTime);
   if (properties?.HasUniqueRoleAssignments!==false) throw new Error('Review changed list permissions');
   const type = properties.ListItemEntityTypeFullName;
   if (typeof type!=='string' || !/^SP\.Data\.[A-Za-z0-9_]+$/.test(type)) throw new Error('Invalid list type');
-  const key = await request({url:list+"/fields/getbyinternalnameortitle('Title')?$select=EnforceUniqueValues,Indexed",headers});
-  const field = JSON.parse(key.responseText).d;
+  const {data:field} = await readWeeklyListData(request,list+"/fields/getbyinternalnameortitle('Title')?$select=EnforceUniqueValues,Indexed");
   if (field?.EnforceUniqueValues!==true || field.Indexed!==true) throw new Error('Missing unique week key');
   async function lookup() {
     const filter = encodeURIComponent("Title eq '"+monday+"'");
-    const response = await request({url:list+'/items?$select=Id,Title&$top=2&$filter='+filter,headers});
-    const data = JSON.parse(response.responseText).d;
-    if (!Array.isArray(data?.results) || data.__next || data.results.length>1) throw new Error('Incomplete week lookup');
+    const {data} = await readWeeklyListData(request,list+'/items?$select=Id,Title&$top=2&$filter='+filter);
+    if (!Array.isArray(data.results) || data.results.length>1) throw new Error('Incomplete week lookup');
     if (!data.results.length) return null;
     const row = data.results[0];
     if (row?.Title!==monday || !Number.isSafeInteger(row.Id) || row.Id<1) throw new Error('Invalid week lookup');
@@ -10566,25 +11106,24 @@ async function findWeeklyReportJob({site, request, digest}) {
 
 // One private pilot row per week. Use the existing gmRequest
 // and getSharePointDigest in TP; the integration test supplies isolated HTTP.
-function weeklyReportList({site, itemId, monday, request, digest}) {
+function weeklyReportList({site, itemId, monday, request, digest, checkAccess}) {
   if (!Number.isSafeInteger(itemId) || itemId<1) throw new Error('Invalid pilot item');
   const url=weeklyListUrl(site)+"/items("+itemId+")";
   const accept='application/json;odata=verbose';
   let entityType;
   async function read() {
     const fields='Title,PilotEnabled,SourceRevision,CompletedRevision,LeaseToken,LeaseUntil,Publication,HasUniqueRoleAssignments';
-    const response=await request({url:url+'?$select='+fields,headers:{Accept:accept,'Cache-Control':'no-cache'}});
-    const row=JSON.parse(response.responseText).d;
-    if (row?.Title!==monday || row.HasUniqueRoleAssignments!==false) throw new Error('Week key or access changed');
+    const {data:row,serverTime}=await readWeeklyListData(request,url+'?$select='+fields);
+    if (row.Title!==monday || lastReportMonday(serverTime)!==monday || row.HasUniqueRoleAssignments!==false)
+      throw new Error('Week key or access changed');
     if (row?.PilotEnabled===false) return null;
     if (row?.PilotEnabled!==true || !Number.isSafeInteger(row.SourceRevision) ||
       !Number.isSafeInteger(row.CompletedRevision) || row.CompletedRevision<0 ||
       row.CompletedRevision>row.SourceRevision) throw new Error('Invalid list configuration');
-    const serverTime=Date.parse(/^date:\s*(.+)$/im.exec(response.responseHeaders||'')?.[1]);
     entityType=row.__metadata?.type;
-    if (!Number.isFinite(serverTime) || !entityType) throw new Error('Missing list metadata');
+    if (typeof entityType!=='string' || !/^SP\.Data\.[A-Za-z0-9_]+$/.test(entityType)) throw new Error('Missing list metadata');
     const lease=row.LeaseToken ? {token:row.LeaseToken,until:Date.parse(row.LeaseUntil)} : null;
-    if (lease && !Number.isFinite(lease.until)) throw new Error('Invalid list lease');
+    if (lease ? !Number.isFinite(lease.until) : row.LeaseUntil!=null) throw new Error('Invalid list lease');
     return {monday:row.Title,revision:row.SourceRevision,completedRevision:row.CompletedRevision,
       publication:row.Publication,lease,serverTime,etag:row.__metadata.etag};
   }
@@ -10598,9 +11137,18 @@ function weeklyReportList({site, itemId, monday, request, digest}) {
       body.Publication=patch.publication;
       body.CompletedRevision=patch.completedRevision;
     }
+    const token=await digest();
+    if (patch.payload) {
+      try { await checkAccess(); }
+      catch { throw Object.assign(new Error('Unconfirmed weekly access'),{preflight:true}); }
+      // Digest and access checks may outlive this reservation, even without an ETag change.
+      const current=await read();
+      if (!current || current.etag!==etag || current.revision!==patch.completedRevision ||
+          !current.lease || current.lease.token!==patch.publication || current.serverTime>=current.lease.until) return false;
+    }
     try {
       const response=await request({method:'POST',url,headers:{Accept:accept,'Content-Type':accept,
-        'X-RequestDigest':await digest(),'X-HTTP-Method':'MERGE','IF-MATCH':etag},data:JSON.stringify(body)});
+        'X-RequestDigest':token,'X-HTTP-Method':'MERGE','IF-MATCH':etag},data:JSON.stringify(body)});
       if (response.status!==204) throw new Error('Unconfirmed list update');
       return true;
     } catch (error) {
@@ -10612,9 +11160,9 @@ function weeklyReportList({site, itemId, monday, request, digest}) {
 }
 
 // Called once per polling attempt. A later source revision gets fresh range data.
-async function weeklyReportDependencies({site,request,digest,readRange,readBookingDocument=readPilotBookingDocument}) {
+async function weeklyReportDependencies({site,request,digest,checkAccess,readRange,readBookingDocument=readPilotBookingDocument}) {
   const job = await findWeeklyReportJob({site,request,digest});
-  const list = weeklyReportList({site,request,digest,...job});
+  const list = weeklyReportList({site,request,digest,checkAccess,...job});
   const readDay = createPilotWeekReader({monday:job.monday,readRange,readBookingDocument});
   return {...list,readDay};
 }
@@ -10639,12 +11187,9 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
   async function checkWeeklyAccess(site, request) {
     const web = site+'/_api/web';
     const list = weeklyListUrl(site);
-    const read = async url => {
-      const response = await request({url,headers:{Accept:'application/json;odata=verbose','Cache-Control':'no-cache'}});
-      return JSON.parse(response.responseText).d;
-    };
+    const read = async url => (await readWeeklyListData(request,url)).data;
     const visitors = await read(web+"/sitegroups/getbyname('Bes%C3%B8gende%20p%C3%A5%20Vikarkonsulenter')/users?$select=Id&$top=1");
-    requirePilotSource(Array.isArray(visitors?.results) && visitors.results.length===0 && !visitors.__next);
+    requirePilotSource(Array.isArray(visitors.results) && visitors.results.length===0);
     const field = await read(list+"/fields/getbyinternalnameortitle('WeekJson')?$select=TypeAsString,RichText,AppendOnly");
     requirePilotSource(field?.TypeAsString==='Note' && field.RichText===false && field.AppendOnly===false);
     const permissions = await read(list+'?$select=HasUniqueRoleAssignments');
@@ -10680,19 +11225,14 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
         if (!active()) throw new Error('Report client unavailable');
         return gmRequest({...options,spStep:'weekly',spAuto:!options.method || options.method==='GET'});
       };
-      await checkWeeklyAccess(site,guardedRequest);
+      const checkAccess = () => checkWeeklyAccess(site,guardedRequest);
+      await checkAccess();
       if (!active()) return null;
-      const request = async options => {
-        if (options.method==='POST' && Object.hasOwn(JSON.parse(options.data),'WeekJson')) {
-          await checkWeeklyAccess(site,guardedRequest);
-        }
-        return guardedRequest(options);
-      };
       const digest = () => {
         if (!active()) throw new Error('Report client unavailable');
         return getSharePointDigest();
       };
-      return weeklyReportDependencies({site,request,digest,readRange:weeklyRangeSource()});
+      return weeklyReportDependencies({site,request:guardedRequest,digest,checkAccess,readRange:weeklyRangeSource()});
     }
     function onState(state) {
       showWeeklyStatus(state);
@@ -11468,7 +12008,7 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
     }
     const issue = {
       queue:'Køen kunne ikke læses',login:'Log ind på SharePoint',lookup:'Nummeropslag mislykkedes',
-      busy:'Flerfanelåsen var optaget',missing:'Nummer mangler',exhausted:'Ingen flere forsøg'
+      busy:'Flerfanelåsen var optaget',missing:'Nummer mangler',time:'Opkaldstidspunkt mangler eller er ugyldigt',exhausted:'Ingen flere forsøg'
     };
     const line = (label,at) => {
       const row = document.createElement('div'), title = document.createElement('span');
@@ -11499,7 +12039,7 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
     const mail = loadJson(MAIL_STATUS_KEY,{}) || {}, enabled = getLocalMailPushEnabled();
     const recent = mail.checkedAt>0 && mail.checkedAt<=now() && now()-mail.checkedAt<=TP_MAIL_PUSH.pollMs*3;
     const flag = line.querySelector('span'), detail = line.querySelector('small');
-    const status = !enabled ? 'Fra' : !recent ? 'Afventer' : mail.issue === 'login' ? 'Log ind på SharePoint'
+    const status = mailPreferenceBlocked() ? 'Valg ikke gemt' : !enabled ? 'Fra' : !recent ? 'Afventer' : mail.issue === 'login' ? 'Log ind på SharePoint'
       : mail.issue === 'delayed' ? 'Forsinket · prøver igen'
       : mail.issue || mail.showLogin || mail.statusText === 'fejl' ? 'Kontrol fejlede'
       : mail.statusText === 'til' && mail.confirmed !== false ? 'Til' : 'Afventer';
@@ -11937,7 +12477,7 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
         '<span id="tpIntCountBadge" style="display:flex;align-items:center;justify-content:center;margin-left:auto;min-width:18px;text-align:center;padding:1px 6px;border-radius:999px;background:#f0f0f0;border:1px solid #e3e3e3;font-size:11px">0</span>' +
       '</div>' +
       '<div style="display:flex;align-items:center;gap:6px;margin:2px 0 6px;white-space:nowrap">' +
-        '<label title="Dine mailnotifikationer" style="display:flex;align-items:center;gap:6px;min-width:0"><input type="checkbox" id="tpEnableMail"> <span>Mail</span></label>' +
+        '<label title="Dine mailnotifikationer" style="display:flex;align-items:center;gap:6px;min-width:0"><input type="checkbox" id="tpEnableMail" aria-describedby="tpMailStatus"> <span>Mail</span></label>' +
         '<span id="tpMailStatus" style="margin-left:auto;font-size:10px;color:#888">…</span>' +
         '<a id="tpMailLoginLink" href="' + TP_MAIL_PUSH.loginUrl + '" target="_blank" rel="noopener noreferrer" style="display:none;font-size:10px;color:#1769aa;text-decoration:underline">Log ind</a>' +
       '</div>' +
@@ -12290,7 +12830,6 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
     updater.start();
     initPanelAppearance(panel);
   }
-  // SMS-blokken er bevidst bevaret tæt på den fungerende 7.11.9-version.
   function hasDisplayBlock(element) {
     if (!element) return false;
     const style = (element.getAttribute('style') || '').replace(/\s+/g, '').toLowerCase();
@@ -12304,26 +12843,18 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
     const inactiveElement = doc.getElementById('sms_notifikation_ikke_aktiv');
     const activeShown = hasDisplayBlock(activeElement);
     const inactiveShown = hasDisplayBlock(inactiveElement);
-    const hasDeactivateLink = !!(
-      doc.querySelector('#sms_notifikation_aktiv a[onclick*="deactivate_cell_sms_notifikationer"]')
-      || doc.querySelector('#sms_notifikation_aktiv a[href*="deactivate_cell_sms_notifikationer"]')
-    );
-    const hasActivateLink = !!(
-      doc.querySelector('#sms_notifikation_ikke_aktiv a[onclick*="activate_cell_sms_notifikationer"]')
-      || doc.querySelector('#sms_notifikation_ikke_aktiv a[href*="activate_cell_sms_notifikationer"]')
-    );
-    if ((activeShown && inactiveShown) || doc.querySelectorAll('#sms_notifikation_aktiv').length > 1 ||
-        doc.querySelectorAll('#sms_notifikation_ikke_aktiv').length > 1) return {state:'unknown',phone:''};
-    let state = 'unknown';
-    let phone = '';
-    if (activeShown || (!inactiveShown && hasDeactivateLink && !hasActivateLink)) state = 'active';
-    else if (inactiveShown || (!activeShown && hasActivateLink && !hasDeactivateLink)) state = 'inactive';
-    const referenceText = state === 'active'
-      ? (activeElement?.textContent || '')
-      : (inactiveElement?.textContent || '');
-    const match = referenceText.replace(/\u00a0/g, ' ').match(/\+?\d[\d\s]{5,}/);
-    if (match) phone = match[0].replace(/\s+/g, '');
-    return { state, phone };
+    const account = annualAccountIdentity(doc);
+    if (activeShown === inactiveShown || doc.querySelectorAll('#sms_notifikation_aktiv').length > 1 ||
+        doc.querySelectorAll('#sms_notifikation_ikke_aktiv').length > 1 ||
+        doc.querySelector('#login-form, #password') || annualSourceHidden(activeShown ? activeElement : inactiveElement)) {
+      return {state:'unknown',phone:''};
+    }
+    const state = activeShown ? 'active' : 'inactive';
+    const reference = normalizeText((activeShown ? activeElement : inactiveElement).textContent);
+    const candidates = reference.match(/\+?\d(?:[ .()-]*\d){5,}/g) || [];
+    const phone = candidates.length === 1 ? normalizePhoneNumber(candidates[0]) : '';
+    if (!phone || !account) return {state:'unknown',phone:''};
+    return { state, phone, account };
   }
 
   function parseSmsStatusFromHTML(html) {
@@ -12331,12 +12862,17 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
   }
 
   async function fetchSmsStatusHTML(timeoutMs = FETCH_TIMEOUT_MS) {
-    return gmGET(SMS_SETTINGS_URL + '&t=' + Date.now(), timeoutMs);
+    const url = SMS_SETTINGS_URL + '&t=' + Date.now();
+    const response = await gmRequest({url, timeout:timeoutMs, headers:{'Cache-Control':'no-cache',Pragma:'no-cache'}});
+    if (response.status !== 200 || response.redirected || response.finalUrl !== url ||
+        /^content-range:/im.test(response.responseHeaders || '')) throw new Error('TP_SMS_UNCONFIRMED');
+    return response.responseText;
   }
 
   async function getSmsStatus(timeoutMs = FETCH_TIMEOUT_MS) {
     try {
-      return parseSmsStatusFromHTML(await fetchSmsStatusHTML(timeoutMs));
+      const status = parseSmsStatusFromHTML(await fetchSmsStatusHTML(timeoutMs));
+      return status.account && status.account === annualAccountIdentity() ? status : {state:'unknown'};
     } catch (_) {
       return { state: 'unknown' };
     }
@@ -12400,20 +12936,18 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
       });
       document.body.appendChild(iframe);
     }
-    const wantUrl = SMS_SETTINGS_URL;
-    if (iframe.src !== wantUrl) {
-      await loadSmsFrame(iframe, wantUrl, timeoutMs);
-    } else if (!iframe.contentWindow || !iframe.contentDocument || !iframe.contentDocument.body) {
-      await loadSmsFrame(iframe, wantUrl, timeoutMs);
-    } else {
-      hardenSmsIframe(iframe);
-    }
+    // A previous frame can belong to a different account, number or choice.
+    await loadSmsFrame(iframe, SMS_SETTINGS_URL + '&ts=' + Date.now(), timeoutMs);
     return iframe;
   }
 
   function getIframeStatus(iframe) {
     try {
-      return parseSmsStatusFromDoc(iframe.contentDocument);
+      const doc = iframe.contentDocument;
+      const url = new URL(doc.URL);
+      if (url.origin !== ORIGIN || url.pathname !== '/index.php' || url.searchParams.get('page') !== 'showmy_settings' ||
+          url.searchParams.getAll('page').length !== 1) return {state:'unknown'};
+      return parseSmsStatusFromDoc(doc);
     } catch (_) {
       return { state: 'unknown' };
     }
@@ -12433,7 +12967,12 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
     return false;
   }
 
-  async function toggleSmsInIframe(wantOn, timeoutMs = 30000, pollMs = 500) {
+  function sameSmsAccount(expected, status) {
+    return !!expected?.account && expected.account === annualAccountIdentity() &&
+      status?.account === expected.account && !!expected.phone && expected.phone === status.phone;
+  }
+
+  async function toggleSmsInIframe(wantOn, timeoutMs = 30000, pollMs = 500, expected = sms._last) {
     const deadline = now() + timeoutMs;
     const remaining = () => {
       const time = deadline - now();
@@ -12443,10 +12982,8 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
     const iframe = await ensureSmsFrameLoaded(Math.min(FETCH_TIMEOUT_MS, remaining()));
     remaining();
     const initialStatus = getIframeStatus(iframe);
-    if (!['active','inactive'].includes(initialStatus.state)) return {state:'unknown'};
-    if ((wantOn && initialStatus.state === 'active') || (!wantOn && initialStatus.state === 'inactive')) {
-      return initialStatus;
-    }
+    if (!sameSmsAccount(expected, initialStatus) || initialStatus.state !== expected.state ||
+        initialStatus.state !== (wantOn ? 'inactive' : 'active')) return {state:'unknown'};
     if (!invokeIframeAction(iframe, wantOn)) {
       throw new Error('Kan ikke udløse aktivering/deaktivering i iframe.');
     }
@@ -12463,6 +13000,7 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
     const pollDeadline = Math.min(now() + 15000, deadline - 1200);
     while (now() < pollDeadline) {
       const status = getIframeStatus(iframe);
+      if (!sameSmsAccount(expected, status)) return {state:'unknown'};
       if (wantOn && status.state === 'active') return status;
       if (!wantOn && status.state === 'inactive') return status;
       await sleep(Math.min(pollMs, Math.max(1, pollDeadline - now())));
@@ -12485,15 +13023,20 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
       this._busy = true;
       if (uiBusy) uiBusy(true, wantOn ? 'aktiverer…' : 'deaktiverer…');
       try {
-        const status = await toggleSmsInIframe(wantOn, Math.max(1, deadline - now()), 500);
-        this._last = status;
-        if (callback) callback(status);
-      } catch (error) {
-        console.warn('[TP][SMS] setEnabled error', error);
+        const expected = this._last;
+        let result;
+        try {
+          result = await toggleSmsInIframe(wantOn, Math.max(1, deadline - now()), 500, expected);
+        } catch (_) {
+          // A native handler may have run before an error. Read back once, never repeat it.
+        }
         const remaining = deadline - now();
-        const status = remaining > 0 ? await getSmsStatus(Math.min(FETCH_TIMEOUT_MS, remaining)) : { state: 'unknown' };
-        this._last = status;
-        if (callback) callback(status);
+        const current = remaining > 0 && (!result || sameSmsAccount(expected,result))
+          ? await getSmsStatus(Math.min(FETCH_TIMEOUT_MS, remaining)) : null;
+        const confirmed = sameSmsAccount(expected, current) &&
+          current.state === (wantOn ? 'active' : 'inactive');
+        this._last = confirmed ? current : {state:'unknown'};
+        if (callback) callback(this._last);
       } finally {
         this._busy = false;
         if (uiBusy) uiBusy(false);
@@ -12939,7 +13482,7 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
   function renderWorkerHoverData(popover, context, data) {
     const completed = createWorkerCompletedRow({
       recentValue: data.completedShifts,
-      totalValue: data.totalCompletedShifts,
+      totalValue: data.historySource ? '…' : data.totalCompletedShifts,
       href: buildWorkerProfileURL(context.workerId, '#vagter')
     });
     const completion = createWorkerHoverRow({
@@ -13099,25 +13642,30 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
       try {
         const context = activeContext;
         const isCurrent = () => generation === requestGeneration && hasCurrentIdentity();
-        const data = await getWorkerHoverData(context.workerId, isCurrent);
+        let shown = false;
+        const showBase = data => {
+          if (shown || !isCurrent()) return;
+          renderWorkerHoverData(popover, context, {...data, customerPending:!!context.customerNumber && data.historySource !== null});
+          positionWorkerHover(popover, activeImage);
+          shown = true;
+        };
+        const data = await getWorkerHoverData(context.workerId, isCurrent, showBase);
         if (!isCurrent() || !data) return;
-        renderWorkerHoverData(popover, context, {...data, customerPending:!!context.customerNumber});
-        positionWorkerHover(popover, activeImage);
+        showBase(data);
         // Update numbers in place to keep focus on the existing profile links.
         let customerShifts = null;
         if (data.historySource) {
           const history = await getWorkerCompletionHistory(context.workerId, data).catch(() => null);
           if (!isCurrent()) return;
           popover.querySelector('[data-worker-completion] strong').textContent = history?.completionText ?? '–';
-          if (history?.totalCompletedShifts != null) {
-            popover.querySelector('.tp-worker-hover-count:last-child strong').textContent = String(history.totalCompletedShifts);
-          }
+          popover.querySelector('.tp-worker-hover-count:last-child strong').textContent = history?.totalCompletedShifts ?? '–';
           if (history?.byCustomer && context.customerNumber) {
             customerShifts = history.byCustomer[context.customerNumber] ?? 0;
           }
         } else if (data.byCustomer) {
           if (context.customerNumber) customerShifts = data.byCustomer[context.customerNumber] ?? 0;
-        } else {
+        } else if (data.historySource === undefined) {
+          // Legacy cached summaries use the separate customer cache. An incomplete fresh profile must not.
           customerShifts = await getWorkerCustomerHistory(context.workerId, context.customerNumber).catch(() => null);
           if (!isCurrent()) return;
           if (customerShifts != null && data.totalCompletedShifts != null && customerShifts > data.totalCompletedShifts) {
@@ -13276,12 +13824,9 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
     // A separate profession badge must not hide a different or longer name.
     const nameParts = [...anchor.childNodes].filter(n=>!n.matches?.('small,button,svg,[aria-hidden="true"]'));
     const titleName = normalizeAuthorizationName(nameParts.map(n=>n.textContent).join(' '));
-    if (!fullName || !(' '+titleName+' ').includes(' '+fullName+' ')) return null;
-    if (anchor.querySelector(':scope > small') && titleName !== fullName) return null;
+    if (!fullName || titleName !== fullName) return null;
     // The personnel number is not vikar_id. Use it only to detect changes.
-    for (const id of main.querySelectorAll('input[name="vikar_id"],input#vikar_id')) {
-      if (id.value !== workerId) return null;
-    }
+    if (!workerProfileIdsMatch(main, workerId)) return null;
     return {workerId, main, anchor, label, name, number};
   }
 
@@ -13518,34 +14063,24 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
       .trim();
   }
 
-  function getAuthorizationLookupMatches(payload, profile, allowNameVariant = false) {
-    if (!Array.isArray(payload?.GetHealthProfessionalsResult)) throw new Error('Autorisationsregisteret returnerede et ukendt svarformat');
-    const records = payload.GetHealthProfessionalsResult;
+  function getAuthorizationLookupMatches(payload, profile) {
+    const records = payload?.GetHealthProfessionalsResult;
+    if (!Array.isArray(records) || records.some(record => typeof record?.AuthorizationID !== 'string')) {
+      throw new Error('Autorisationsregisteret returnerede et ukendt svarformat');
+    }
     const expectedName = normalizeAuthorizationName(profile.name);
     const matches = records.filter(record => {
       const birthDate = String(record?.BirthDate || '').slice(0, 10);
       const professionCode = String(record?.ProfessionCode || '');
       const returnedName = normalizeAuthorizationName([record?.FirstName, record?.LastName].filter(Boolean).join(' '));
-      const nameMatches = returnedName && (
-        returnedName === expectedName ||
-        (allowNameVariant && expectedName && (
-          returnedName.includes(expectedName) || expectedName.includes(returnedName) ||
-          expectedName.split(' ').filter(Boolean).every(part => returnedName.split(' ').includes(part))
-        ))
-      );
+      const nameMatches = returnedName && returnedName === expectedName;
       return birthDate === profile.birthDate && professionCode === profile.professionCode && nameMatches && normalizeText(record?.AuthorizationID);
     });
     const uniqueMatches = new Map(matches.map(record => [
-      String(record?.AuthorizationID || JSON.stringify(record)),
+      String(record.AuthorizationID),
       record
     ]));
     return [...uniqueMatches.values()];
-  }
-
-  function parseAuthorizationLookupResponse(payload, profile) {
-    const matches = getAuthorizationLookupMatches(payload, profile);
-    return matches.length === 1 ? 'found' : matches.length > 1 ? 'multiple'
-      : getAuthorizationLookupMatches(payload, profile, true).length ? 'possible' : 'not-found';
   }
 
   function authorizationRecordState(record) {
@@ -13937,7 +14472,6 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
           closeAuthorizationLookupPopup(button, popup);
           return;
         }
-        showAuthorizationRecord(button, record, options.profile);
         button.disabled = true;
         try { await recordSingleAuthorizationCheck(button,record,options.noteContext,true); }
         finally { button.disabled = false; }
@@ -14020,16 +14554,24 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
         showAuthorizationLookupPopup(button, {state:'warning', title:'Oplysninger ændret', subtitle:'Start et nyt opslag', profile});
         return;
       }
-      if (result.exact) {
-        showAuthorizationRecord(button, result.exact, profile);
+      const alternateMatch = result.exact && normalizeAuthorizationName(profile.name) !== normalizeAuthorizationName(originalProfile.name);
+      if (result.exact && !alternateMatch) {
         await recordSingleAuthorizationCheck(button,result.exact,noteContext);
-      } else if (result.candidates.length) {
+      } else if (alternateMatch || result.candidates.length) {
         showAuthorizationLookupPopup(button, {
           state: 'warning',
           title: 'Bekræft den rigtige person',
           subtitle: 'Fødselsdato og faggruppe stemmer; kontrollér navnet',
-          profile, originalProfile, noteContext, candidates:result.candidates, allowSearch:true
+          profile, originalProfile, noteContext, candidates:alternateMatch ? [result.exact] : result.candidates, allowSearch:true
         });
+        if (alternateMatch) {
+          const popup=document.getElementById('tpAuthorizationLookupPopup');
+          const warning=document.createElement('p');
+          warning.dataset.checkNote='';warning.setAttribute('role','status');
+          warning.textContent='Kontrolnotat ikke gemt. Søgenavnet afviger fra profilen.';
+          popup.insertBefore(warning,popup.querySelector('footer'));
+          positionAuthorizationLookupPopup(button,popup);
+        }
       } else {
         noteContext?.dispose();
         showAuthorizationLookupPopup(button, {
@@ -14913,16 +15455,20 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
     ].join('\n')+'\n[/TP-AUTH-LINK]';
   }
 
-  async function buildAnnualConfirmationComment(certificate,row,profile,record,account,at) {
+  async function buildAnnualConfirmationComment(certificate,row,profile,record,account,at,checkedDay = at.slice(0,10)) {
     const verified = validateAnnualAuthorizationRecord({GetHealthProfessionalResult:record},
-      {...profile,authorizationId:record.AuthorizationID},at.slice(0,10));
+      {...profile,authorizationId:record.AuthorizationID},checkedDay);
     if (verified.identity === 'conflict' || !annualAuthorizationNameComplete(record.FirstName+' '+record.LastName) ||
       profile.professionCodes.length !== 1 || !annualAuthorizationText(account) || !/^[1-9]\d*$/.test(certificate.courseId)) throw new Error('TP_ANNUAL_IDENTITY');
     const {base} = splitAnnualConfirmation(certificate.comment);
     const link = {workerId:row.id,workerNumber:row.number,courseId:certificate.courseId,profileName:profile.name,
       authorizationId:record.AuthorizationID,registerName:record.FirstName+' '+record.LastName,professionCode:record.ProfessionCode,
       confirmedAt:at,confirmedBy:account,contextHash:await annualConfirmationHash(base)};
-    const comment = await readableAnnualConfirmation(base,link) + splitAuthorizationCheckedNote(certificate.comment).footer;
+    const footer = splitAuthorizationCheckedNote(certificate.comment).footer;
+    // A fresh unknown status cannot replace the old footer. Never attach that
+    // historical approval to a newly selected identity, even for legacy notes without an ID.
+    if (verified.status === 'unknown' && footer) throw new Error('TP_ANNUAL_PRIOR_CHECK');
+    const comment = await readableAnnualConfirmation(base,link) + footer;
     if (comment.length > 10000 || (await readAnnualConfirmation(comment,row,profile,certificate.courseId,at.slice(0,10))).status !== 'valid') throw new Error('TP_ANNUAL_NOTE');
     return comment;
   }
@@ -15004,7 +15550,11 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
       if (!candidate) throw new Error('TP_ANNUAL_IDENTITY');
       const freshProfile = readAnnualProfileHTML(await get('profile',row.id),row,snapshot.listValue,snapshot.account);
       if (JSON.stringify(profile) !== JSON.stringify(freshProfile)) throw new Error('TP_ANNUAL_CHANGED');
-      const verified = validateAnnualAuthorizationRecord(await get('register',id),{...freshProfile,authorizationId:id},formatIsoDate());
+      const payload = await get('register',id);
+      // Reuse the same civil day for the displayed status and the prior-note guard.
+      // The UTC timestamp written into the link can still be on yesterday's date.
+      const checkedDay = formatIsoDate();
+      const verified = validateAnnualAuthorizationRecord(payload,{...freshProfile,authorizationId:id},checkedDay);
       if (verified.identity === 'conflict' || verified.record.FirstName !== candidate.FirstName ||
         verified.record.LastName !== candidate.LastName) throw new Error('TP_ANNUAL_CHANGED');
       const record = verified.record;
@@ -15023,7 +15573,8 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
       const fresh = parseAnnualCertificateHTML(await get('certificate',row.id),row.id,true);
       if (fresh.courseId !== certificate.courseId || fresh.comment !== certificate.comment) throw new Error('TP_ANNUAL_CHANGED');
       const at = new Date().toISOString();
-      const linked = await buildAnnualConfirmationComment(fresh,row,freshProfile,record,snapshot.account,at);
+      if (formatIsoDate() !== checkedDay) throw new Error('TP_ANNUAL_CHANGED');
+      const linked = await buildAnnualConfirmationComment(fresh,row,freshProfile,record,snapshot.account,at,checkedDay);
       const comment = await buildAuthorizationCheckedComment({...fresh,comment:linked},row,freshProfile,result,snapshot.account,at);
       if (!check()) throw new Error('TP_ANNUAL_SCOPE');
       get.beforeWrite?.();
@@ -15056,7 +15607,7 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
     if (!comment.includes('Autorisationskontrol (Temponizer)')) return {base:comment,footer:''};
     const index = comment.indexOf(marker), footer = comment.slice(index);
     if (index < 0 || comment.indexOf(marker,index+1) !== -1 ||
-      !/^\n\nAutorisationskontrol \(Temponizer\):\nResultat: (Gyldig|Midlertidig|Ikke gyldig)\nOffentligt tilsyn og begrænsninger: (Ikke kontrolleret|Ingen bemærkninger i det offentlige register|Oplysninger fundet - kræver gennemgang|Kunne ikke bekræftes)\nAutorisation senest kontrolleret \d{2}\.\d{2}\.\d{4} kl\. \d{2}\.\d{2} af [^\r\n]+$/.test(footer)) throw new Error('TP_ANNUAL_NOTE');
+      !/^\n\nAutorisationskontrol \(Temponizer\):\nResultat: (Gyldig|Midlertidig|Ikke gyldig)\nOffentligt tilsyn og begrænsninger: (Ikke kontrolleret|Ingen bemærkninger i det offentlige register|Oplysninger fundet - kræver gennemgang(?: \(ufuldstændig kontrol\))?|Kunne ikke bekræftes)\nAutorisation senest kontrolleret \d{2}\.\d{2}\.\d{4} kl\. \d{2}\.\d{2} af [^\r\n]+$/.test(footer)) throw new Error('TP_ANNUAL_NOTE');
     return {base:comment.slice(0,index),footer};
   }
 
@@ -15073,9 +15624,11 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
     } else {
       const ids = parseAnnualAuthorizationIds(base);
       if (['invalid','multiple'].includes(ids.status) || (ids.status === 'unique' && ids.ids[0] !== result.authorizationId)) throw new Error('TP_ANNUAL_CHANGED');
-      if (!base.trim()) base += (base ? '\n' : '')+'Autorisationsnummer: '+result.authorizationId+'\n';
+      if (ids.status === 'missing') base += (base ? '\n' : '')+'Autorisationsnummer: '+result.authorizationId+'\n';
     }
-    const supervision = {excluded:'Ikke kontrolleret','none-published':'Ingen bemærkninger i det offentlige register',
+    const supervision = result.supervision === 'unknown' && result.items?.length
+      ? 'Oplysninger fundet - kræver gennemgang (ufuldstændig kontrol)'
+      : {excluded:'Ikke kontrolleret','none-published':'Ingen bemærkninger i det offentlige register',
       published:'Oplysninger fundet - kræver gennemgang',unknown:'Kunne ikke bekræftes'}[result.supervision];
     if (!supervision) throw new Error('TP_ANNUAL_NOTE');
     const comment = base+'\n\nAutorisationskontrol (Temponizer):\nResultat: '+
@@ -15204,17 +15757,23 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
 
   async function recordSingleAuthorizationCheck(button,record,context,confirmed = false) {
     const popup=document.getElementById('tpAuthorizationLookupPopup');
-    if (!popup) { context?.dispose(); return; }
+    if (!popup || popup.hidden) { context?.dispose(); return; }
+    const profile=context?.initial.profile;
+    // A search result is only a candidate, even after a manual choice.
+    showAuthorizationLookupPopup(button,{state:'loading',title:'Kontrollerer autorisation',profile});
+    let verified=false;
     const status=document.createElement('p');status.setAttribute('role','status');
     status.style.cssText='margin:0;padding:8px 12px;font-size:12px;line-height:1.4';
-    status.textContent='Gemmer kontrolnotat i Autorisationsbevis...';
+    status.textContent='Kontrollerer person og gyldighed i registeret…';
     popup.querySelector('[data-check-note]')?.remove();status.dataset.checkNote='';
     popup.insertBefore(status,popup.querySelector('footer'));
     try {
       const saved=await persistSingleAuthorizationNote(record,context,confirmed,(fresh,state)=>{
         // Register validity remains visible even if the subsequent save is uncertain.
         if (context.check() && popup.isConnected && !popup.hidden) {
-          showAuthorizationRecord(button,fresh,context.initial.profile,state);
+          verified=true;
+          showAuthorizationRecord(button,fresh,profile,state);
+          status.textContent='Gemmer kontrolnotat i Autorisationsbevis…';
           popup.insertBefore(status,popup.querySelector('footer'));
         }
       });
@@ -15223,6 +15782,10 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
       if (context?.priorSupervisionFinding) status.textContent += ' Et tidligere tilsynsfund kræver stadig gennemgang.';
       status.dataset.outcome=context?.priorSupervisionFinding?'warning':saved?'saved':'unchanged';
     } catch (error) {
+      if (!verified && status.isConnected && !popup.hidden) {
+        showAuthorizationLookupPopup(button,{state:'warning',title:'Gyldighed kunne ikke bekræftes',profile});
+        popup.insertBefore(status,popup.querySelector('footer'));
+      }
       status.dataset.outcome='warning';
       status.textContent=error.message==='TP_ANNUAL_SAVE_UNKNOWN'?'Gemning uafklaret. Kontrollér Autorisationsbevis før et nyt forsøg.':
         error.message==='TP_ANNUAL_BUSY'?'Kontrolnotat ikke gemt: en anden kontrol er i gang.':'Kontrolnotat ikke gemt. Kontrollér Autorisationsbevis og profiloplysninger.';
@@ -15267,6 +15830,7 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
         if(!closed){
           session=null;choices.replaceChildren();selected='';
           const messages={TP_ANNUAL_BUSY:'En anden fane arbejder med autorisationskontrol.',TP_ANNUAL_CHANGED:'Profilen, attesten eller registerpersonen er ændret. Start årskontrollen igen; intet er gemt herfra.',TP_ANNUAL_NOTE:'Attestkommentaren kræver kontrol på profilen før gemning.',TP_ANNUAL_SAVE_UNKNOWN:'Gemningen kunne ikke bekræftes. Kontrollér attesten på profilen og start kontrollen igen.'};
+          messages.TP_ANNUAL_PRIOR_CHECK='Gyldigheden er uafklaret. Personkoblingen er ikke gemt. Gennemgå det tidligere kontrolnotat i Autorisationsbevis.';
           status.textContent=messages[error.message] || 'Kontrollen kunne ikke afsluttes. Kontrollér attesten på profilen, og åbn match igen.';
         }
       } finally {clearTimeout(timer);pending=false;if(!closed){save.disabled=!session || !selected;for(const input of choices.querySelectorAll('input'))input.disabled=false;}}
@@ -15438,10 +16002,15 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
             await annualAuthorizationDelay(delay,signal);
           }
           if (++publicCalls > 1500) throw new Error('TP_ANNUAL_LIMIT');
-          lastPublicAt = performance.now();
         }
-        try { result = await annualAuthorizationRequest(kind,key,signal); break; }
-        catch (error) {
+        try {
+          // The public transport starts synchronously. Count from dispatch, after
+          // request preparation but before waiting for a potentially slow reply.
+          const pending = annualAuthorizationRequest(kind,key,signal);
+          if (publicRead) lastPublicAt = performance.now();
+          result = await pending;
+          break;
+        } catch (error) {
           if (!publicRead || error?.message !== 'TP_ANNUAL_HTTP' || ![429,503].includes(error.status) ||
             !Number.isSafeInteger(error.retryAfterMs) || error.retryAfterMs < 0) throw error;
           intervalMs = Math.min(8000, intervalMs * 2);
@@ -16088,6 +16657,12 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
     return !!after && ['link','row','rowId','phone','vikarId','vagtId'].every(k => before[k] === after[k]);
   }
 
+  // A list refresh can replace the whole menu before the server replies.
+  const pendingQuickCalls = new Map();
+  function quickCallKey({vikarId, vagtId}) {
+    return String(vikarId).replace(/^0+(?=\d)/, '') + ':' + String(vagtId).replace(/^0+(?=\d)/, '');
+  }
+
   async function submitQuickCallRegistration(target, button, registrationText) {
     const { vikarId, vagtId } = target;
     const text = String(registrationText || '').trim();
@@ -16105,9 +16680,11 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
     }
 
     const phoneDiv = document.getElementById('phonediv_' + vikarId);
-    if (!phoneDiv || button.disabled) return;
+    const key = quickCallKey(target);
+    if (!phoneDiv || button.disabled || pendingQuickCalls.has(key)) return;
 
     const menuButtons = Array.from(button.closest('.tp-quick-no-answer-menu')?.querySelectorAll('button') || [button]);
+    pendingQuickCalls.set(key, menuButtons);
     for (const menuButton of menuButtons) menuButton.disabled = true;
     button.textContent = 'Gemmer...';
 
@@ -16117,7 +16694,7 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
         vagt_avail_id: String(vagtId), vikar_id: String(vikarId) });
       const csrfToken = document.querySelector('meta[name="csrf-token"]')?.content;
       const response = await fetchText(ORIGIN + '/index.php', {
-        method: 'POST', headers: {
+        method: 'POST', requireFull: true, redirect: 'error', headers: {
           'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
           'X-Requested-With': 'XMLHttpRequest',
           ...(csrfToken ? { 'X-CSRF-Token': csrfToken } : {})
@@ -16137,6 +16714,7 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
     } catch (_) {
       showToast('Registreringen kunne ikke bekræftes. Kontrollér via telefonikonet før du prøver igen.');
     } finally {
+      pendingQuickCalls.delete(key);
       for (const menuButton of menuButtons) menuButton.disabled = false;
       button.textContent = text;
     }
@@ -16203,11 +16781,16 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
       menu.setAttribute('aria-label', 'Hurtig telefonregistrering');
 
       let openedFor = quickCallSnapshot(cell);
+      const pending = pendingQuickCalls.get(quickCallKey(target));
       for (const registrationText of QUICK_CALL_REGISTRATION_OPTIONS) {
         const button = document.createElement('button');
         button.type = 'button';
         button.className = 'tp-quick-no-answer-button';
         button.textContent = registrationText;
+        if (pending) {
+          button.disabled = true;
+          pending.push(button);
+        }
         button.setAttribute('role', 'menuitem');
         button.addEventListener('mousedown', event => event.stopPropagation());
         button.addEventListener('click', event => {
@@ -16526,7 +17109,6 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
     selectGeneralHistoryRecords,
     enrichGeneralMessageHistories,
     parseSidebarPreviews,
-    parseOpenThreadPreview,
     enrichMessageRecords,
     buildMessageRecordMap,
     messageRecordSignature,
@@ -16603,7 +17185,6 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
     getAuthorizationProfession,
     buildAuthorizationLookupURL,
     getAuthorizationLookupMatches,
-    parseAuthorizationLookupResponse,
     isMeaningfulAuthorizationDate,
     formatAuthorizationDate,
     getAuthorizationSpecialities,
