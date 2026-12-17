@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Temponizer -> Pushover + Toast + Mail + SMS + Quick "Intet Svar" (AjourCare)
 // @namespace    ajourcare.dk
-// @version      7.14.56
+// @version      8.0.12
 // @description  Notifikation ved nye indgaaende vikarbeskeder, interesse og IPnordic-opkald, Pushover/Toast, Mail-status, SMS, hurtig telefonregistrering, vikaroverblik og autorisationskontrol.
 // @match        https://ajourcare.temponizer.dk/*
 // @grant        GM_xmlhttpRequest
@@ -24,7 +24,7 @@
 
 (() => {
   'use strict';
-  const TP_VERSION = '7.14.56';
+  const TP_VERSION = '8.0.12';
   const IS_TEST = globalThis.__TP_TEST_MODE__ === true;
 
   const PUSHOVER_CONFIG_KEY = 'tpPushoverAppConfigV1';
@@ -247,6 +247,7 @@
     function observe(scope,event,data={}) {
       try {
         if(!ready||!kinds.has(scope))return;
+        if(data.measurement==='request' && ['mail','phone'].includes(scope))return;
         if(scope==='runtime'){if(event==='start')record(scope,'start','ok');return;}
         if(event==='snapshot'&&data.count>0&&['messages','interest'].includes(scope)) {
           record(scope,'detected',data.outcome==='partial'?'partial':'ok',{count:data.count});
@@ -307,10 +308,12 @@
       const dialog=document.createElement('dialog');dialog.id='tpEventJournalDialog';dialog.setAttribute('aria-label','Hændelser - seneste 7 dage');
       dialog.style.cssText='box-sizing:border-box;width:660px;max-width:calc(100vw - 24px);max-height:80vh;overflow:auto;padding:14px;border:1px solid #bcc4ca;border-radius:4px;background:#fff;color:#20272b;font:12px/1.5 Arial,sans-serif;letter-spacing:0';
       dialog.innerHTML='<button type="button" data-close aria-label="Luk" style="float:right;width:28px;height:28px">&times;</button>'
-        +'<strong>Hændelser - seneste 7 dage</strong><div style="clear:both;display:flex;gap:8px;flex-wrap:wrap;margin:12px 0">'
+        +'<strong>Hændelser - seneste 7 dage</strong><div class="tpFilters">'
         +'<select aria-label="Dato" data-date><option value="">Alle datoer</option></select>'
-        +'<select aria-label="Område" data-kind><option value="">Alle områder</option></select></div>'
-        +'<div role="status" data-status>Indlæser…</div><div data-rows></div>';
+        +'<select aria-label="Område" data-kind><option value="">Alle områder</option></select>'
+        +'<div role="status" data-status>Indlæser…</div></div><div data-rows role="table" aria-label="Hændelser"></div>'
+        +'<footer>Kontrollér telefonen for at se, om notifikationen blev vist.</footer>';
+      settingsHeader(dialog,'history');
       dialog.querySelector('[data-close]').onclick=()=>dialog.close();
       dialog.addEventListener('close',()=>dialog.remove(),{once:true});document.body.appendChild(dialog);dialog.showModal();
       const data=await report();if(!dialog.isConnected)return;
@@ -323,13 +326,15 @@
         dialog.querySelector('[data-status]').textContent=(data.storageAvailable?'':'Kun denne fane: lagring utilgængelig. ')
           +(data.truncated?'Loggrænsen er nået. ':'')+(rows.length?Math.min(200,rows.length)+' af '+rows.length+' hændelser':'Ingen hændelser');
         const list=dialog.querySelector('[data-rows]');list.replaceChildren();
+        if (rows.length) settingsRow(list,['Tid','Trin','Status','Reference'],true);
         for(const row of rows.slice(0,200)) {
-          const line=document.createElement('div');line.style.cssText='padding:7px 0;border-bottom:1px solid #ddd;overflow-wrap:anywhere';
-          line.textContent=new Date(row.at).toLocaleString('da-DK',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit'})
-            +' · '+kindLabels[row.kind]+' · '+stageLabels[row.stage]+' · '+statusLabels[row.status]
-            +(row.count!=null?' · antal '+row.count:'')+(row.attempt!=null?' · forsøg '+row.attempt:'')+(row.trace?' · #'+row.trace.slice(0,8):'');
+          const line=settingsRow(list,[
+            new Date(row.at).toLocaleString('da-DK',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit'}),
+            kindLabels[row.kind]+' · '+stageLabels[row.stage],
+            statusLabels[row.status]+(row.count!=null?' · antal '+row.count:'')+(row.attempt!=null?' · forsøg '+row.attempt:''),
+            row.trace?'#'+row.trace.slice(0,8):'–'
+          ]);
           if(row.trace)line.title=row.trace;
-          list.appendChild(line);
         }
       };
       dates.onchange=kind.onchange=render;render();
@@ -409,8 +414,16 @@
     }
     async function body(id) {
       const report = diagnostics.report();
-      const history = await eventJournal.report(100);
-      const entries = report.runtimes.flatMap(runtime => runtime.entries.map(entry=>({...entry,runtime:runtime.runtime,version:runtime.version})))
+      // Only the original public fields of a sanitized event may leave this tab.
+      // A new local measurement must never become shared by default.
+      const pick = (row,keys) => Object.fromEntries(keys.filter(key=>Object.hasOwn(row,key) &&
+        ['number','string','boolean'].includes(typeof row[key])).map(key=>[key,row[key]]));
+      const journal = await eventJournal.report(100);
+      const history = pick(journal,['schema','retentionDays','maxEntries','maxEntryBytes','storageAvailable','truncated','count']);
+      history.entries = journal.entries.map(row=>pick(row,['id','at','version','kind','stage','status','trace','cause','count','attempt','durationMs']));
+      const sharedFields = ['at','sequence','scope','event','annualStop','outcome','measurement','durationMs','count','pending','attempt','httpStatus','operation'];
+      const entries = report.runtimes.flatMap(runtime => runtime.entries.map(row=>
+        ({...pick(row,sharedFields),runtime:runtime.runtime,version:runtime.version})))
         .sort((a,b)=>b.at-a.at).slice(0,200);
       const payload = {
         schema:1,version:TP_VERSION,generatedAt:report.generatedAt,detailed:report.detailed,
@@ -496,10 +509,12 @@
       const dialog=document.createElement('dialog');dialog.id='tpDiagSharingDialog';dialog.setAttribute('aria-label','Privat diagnosedeling');
       dialog.style.cssText='box-sizing:border-box;width:380px;max-width:calc(100vw - 24px);max-height:75vh;overflow:auto;padding:14px;border:1px solid #bcc4ca;border-radius:4px;background:#fff;color:#20272b;font:12px/1.5 Arial,sans-serif;letter-spacing:0';
       dialog.innerHTML='<strong>Privat diagnosedeling</strong><button type="button" data-close aria-label="Luk" style="float:right;width:28px;height:28px">&times;</button>'
-        + '<div style="margin:12px 0;overflow-wrap:anywhere">'+repository+'</div>'
+        + '<div>Privat projekt på GitHub · '+repository+'</div>'
+        + '<div class="tpAboutSharing"><b>Hvad bliver delt?</b>Et teknisk udsnit af log og hændelser. Når du vælger Gem og test, kontrolleres adgangen, og scriptet forsøger at dele den første rapport.</div>'
         + '<label>GitHub-adgangsnøgle<input type="password" autocomplete="off" data-token style="display:block;box-sizing:border-box;width:100%;margin:4px 0 10px;padding:6px" placeholder="'+(config()?'Gemt nøgle bevares':'github_pat_…')+'"></label>'
-        + '<div style="display:flex;gap:6px;flex-wrap:wrap"><button type="button" class="tp-diagnostic-button" data-enable>Gem og test</button><button type="button" class="tp-diagnostic-button" data-disable>Slå deling fra</button></div>'
-        + '<div role="status" data-status style="margin-top:8px"></div>';
+        + '<div role="status" data-status></div>'
+        + '<footer><button type="button" class="tp-diagnostic-button" data-enable>Gem og test</button><button type="button" class="tp-diagnostic-button" data-disable>Slå deling fra</button></footer>';
+      settingsHeader(dialog,'lock');
       const output=dialog.querySelector('[data-status]');
       output.textContent=config()?.enabled?'Deling aktiv':'Deling slået fra';
       dialog.querySelector('[data-close]').onclick=()=>dialog.close();
@@ -534,6 +549,16 @@
     const outcomes = new Set(['ok', 'failed', 'timeout', 'login', 'network', 'http', 'unknown', 'leader', 'follower', 'visible', 'hidden', 'inflight', 'duplicate', 'ignored', 'handled', 'baseline', 'pending', 'queued', 'sending', 'sent', 'retry', 'waiting', 'blocked', 'cancelled', 'expired', 'enabled', 'disabled', 'missing', 'partial', 'fallback']);
     const numbers = ['durationMs', 'count', 'pending', 'attempt', 'httpStatus', 'operation'];
     const measurementLabels = {request:'Netværkskald', operation:'Samlet kontrol', processing:'Lokal behandling', wait:'Ventetid på lås'};
+    const steps = {account:'Telefonkonto', queue:'Telefonkø', lookup:'Nummeropslag', mail:'Mailoversigt',
+      setup:'Telefonopsætning', drift:'Driftskonto', pushSetup:'Pushover-opsætning', badge:'Overleveringsmærke',
+      handover:'Overlevering', handoverAccount:'Overleveringskonto', handoverMail:'Overleveringsmail',
+      weekly:'Ugerapport', context:'SharePoint-skriveadgang', settings:'Indstillinger', other:'Øvrige SharePoint-kald'};
+    const timeoutSources = {timer:'Scriptets tidsgrænse',transport:'Tampermonkeys tidsgrænse'};
+    let checkSequence = 0;
+    const nextCheck = () => checkSequence = checkSequence % 3600000 + 1;
+    const annualStops = {manual:'Manuelt stop',deadline:'Tidsgrænse på én time',account:'Kontoskift eller ukendt konto',list:'Liste ændret',
+      profile:'Profil ikke bekræftet',limit:'Opslagsgrænse',timeout:'Svartid overskredet',network:'Netværksfejl',pressure:'Serverbelastning',
+      server:'Serverfejl',scope:'Grundlag ændret',changed:'Profil eller attest ændret',source:'Ukendt svar',save:'Gemning uafklaret'};
     const labels = { runtime:'Script', messages:'Beskeder', interest:'Interesser', phone:'Telefon', mail:'Mail', sms:'SMS', worker:'Vikaroverblik', authorization:'Autorisation', update:'Opdatering', network:'Netværk', html:'HTML', lock:'Flerfanelås', push:'Pushover' };
     const eventLabels = {start:'Start',finish:'Afsluttet',error:'Fejl',slow:'Langsomt',leader:'Faneansvar',visibility:'Synlighed',skip:'Sprunget over',snapshot:'Kontrol',queue:'Afsendelse',call:'Opkald',test:'Telefontest',detail:'Detaljelog',lag:'Forsinkelse',storage:'Lagring'};
     const outcomeLabels = {ok:'OK',failed:'mislykket',timeout:'tidsgrænse nået',login:'login/adgang',network:'netværk',http:'serversvar',unknown:'uafklaret',leader:'ansvarlig fane',follower:'anden fane har ansvaret',visible:'synlig',hidden:'i baggrunden',inflight:'allerede i gang',duplicate:'dublet',ignored:'ignoreret',handled:'vist',baseline:'startniveau',pending:'afventer',queued:'i kø',sending:'sender',sent:'sendt',retry:'nyt forsøg',waiting:'venter',blocked:'stoppet',cancelled:'annulleret',expired:'udløbet',enabled:'slået til',disabled:'slået fra',missing:'mangler',partial:'ufuldstændig',fallback:'reserveløsning'};
@@ -543,12 +568,310 @@
     const tick = () => { try { return performance.now(); } catch (_) { return Date.now(); } };
     const active = () => ready && detailedUntil > Date.now();
     const safeCount = value => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 3600000;
+
+    // Local to this runtime. No additional storage writes, external sharing or raw request data.
+    const spFrom = Date.now(), spSources = new Map(), spRecent = [], spPauses = new Map();
+    const spLimit = 96, spMax = 2147483647;
+    let spActive = 0, spPeak = 0;
+    const spKnown = step => typeof step === 'string' && step !== 'lookup' && Object.hasOwn(steps,step);
+    const spCount = (row,key) => row[key] = Math.min(spMax,(row[key] || 0) + 1);
+    const spElapsed = since => Math.min(spMax,Math.max(0,Math.round(tick() - since)));
+
+    // Same-tab passive observations only. No additional timers, storage access, requests or event journal entries.
+    const ticks = [], waits = [], delays = [], references = [], states = [];
+    const pollTotals = {}, lockTotals = {}, referenceTotals = {}, delayTotals = {};
+    let observedLeader = null;
+    const leaderHint = () => observedLeader;
+    const hiddenNow = () => globalThis.document?.hidden === true;
+    const moment = () => ({at:Date.now(),hidden:hiddenNow(),leader:leaderHint()});
+    const statusCode = value => Number.isInteger(value) && value>=100 && value<=599 ? value : null;
+    function keep(series,row) {
+      series.push(row);
+      if (series.length>spLimit) series.shift();
+    }
+    // A tab can become leader on wake before the next heartbeat. Keep this observation
+    // separate from the persisted heartbeat history, without rereading localStorage.
+    function observeLeader(value) {
+      if (typeof value!=='boolean' || value===observedLeader) return;
+      observedLeader = value;
+      keep(states,{...moment(),event:'leader'});
+    }
+    function tally(totals,channel,sample) {
+      const row = totals[channel] ??= {count:0,hidden:0,leader:0,follower:0};
+      spCount(row,'count');
+      if (sample.hidden) spCount(row,'hidden');
+      if (sample.leader!==null) spCount(row,sample.leader?'leader':'follower');
+      return row;
+    }
+    function pollTick(channel,dueAt,reason,leader) {
+      if (!['phone','mail','messages','interest','push'].includes(channel) ||
+          !['timer','startup','online','visible','takeover','resume','worker','recovery'].includes(reason)) return;
+      observeLeader(leader);
+      const sample = {...moment(),channel,reason,plannedAt:null,lagMs:null};
+      const row = tally(pollTotals,channel,sample);
+      spCount(row,reason);
+      // dueAt is a monotonic timestamp. Convert only at invocation, avoiding wall clock drift.
+      const delta = Number.isFinite(dueAt) && dueAt>=0 ? Math.round(tick()-dueAt) : null;
+      if (delta!==null && delta>=-60000 && delta<=spMax) {
+        sample.plannedAt = sample.at-delta;
+        sample.lagMs = Math.max(0,delta);
+        spCount(row,'scheduled');
+        row.maxLagMs = Math.max(row.maxLagMs || 0,sample.lagMs);
+        if (sample.lagMs>=1000) spCount(row,'late1000');
+      }
+      keep(ticks,sample);
+    }
+    function lockTiming(name) {
+      const channel = name==='incoming-call-queue' ? 'queue' : name==='mail-state' ? 'mail' : null;
+      if (!channel) return;
+      const sample = {...moment(),channel}, start = tick();
+      let done = false;
+      return outcome => {
+        if (done || !['acquired','fallback','failed'].includes(outcome)) return;
+        done = true;
+        const row = tally(lockTotals,channel,sample);
+        spCount(row,outcome);
+        sample.durationMs = spElapsed(start);
+        row.maxWaitMs = Math.max(row.maxWaitMs || 0,sample.durationMs);
+        keep(waits,{...sample,outcome,end:Date.now(),endHidden:hiddenNow(),endLeader:leaderHint()});
+      };
+    }
+    function mailDelay(reason,elapsedMs) {
+      if (!['normal','released','limit','overdue','resume'].includes(reason) || !safeCount(elapsedMs) || !Number.isInteger(elapsedMs)) return;
+      spCount(delayTotals,reason);
+      keep(delays,{...moment(),reason,elapsedMs});
+    }
+    function timingReport() {
+      const copy = items => items.map(row=>({...row}));
+      const totals = rows => Object.fromEntries(Object.entries(rows).map(([name,value])=>[name,{...value}]));
+      return {scope:'currentTab',from:spFrom,until:Date.now(),limit:spLimit,
+        polls:totals(pollTotals),locks:totals(lockTotals),references:totals(referenceTotals),mailDelays:{...delayTotals},
+        ticks:copy(ticks),waits:copy(waits),delays:copy(delays),requests:copy(references),states:copy(states)};
+    }
+    function tpPage(url) {
+      try {
+        const target = new URL(url,ORIGIN);
+        return target.origin===ORIGIN && target.pathname==='/index.php' ? target.searchParams.get('page') : null;
+      } catch (_) { return null; }
+    }
+    function observeTransport(sample,timeoutMs) {
+      const start = tick();
+      sample.timeoutMs = safeCount(timeoutMs) && timeoutMs>0 ? Math.round(timeoutMs) : null;
+      sample.firstSignalMs = sample.firstMs = sample.headersMs = sample.progressMs = sample.headerStatus = null;
+      sample.last = 'none';
+      let done = false;
+      function signal() {
+        if (!done && sample.firstSignalMs===null) sample.firstSignalMs = spElapsed(start);
+      }
+      function mark(phase) {
+        if (done || sample[phase+'Ms']!==null) return;
+        signal();
+        sample[phase+'Ms'] = spElapsed(start);
+        sample.last = phase;
+      }
+      function headers(status) {
+        if (done || sample.headersMs!==null) return;
+        mark('headers');
+        sample.headerStatus = statusCode(status);
+      }
+      return {headers,events:{
+        onloadstart:()=>mark('first'),
+        onreadystatechange:e=>{
+          if (done) return;
+          signal();
+          try { if (e?.readyState===2) headers(e.status); } catch (_) {}
+        },
+        onprogress:()=>mark('progress')
+      }, finish(error,status,source) {
+        if (done) return false;
+        done = true;
+        sample.end = Date.now();
+        sample.endHidden = hiddenNow();
+        sample.endLeader = leaderHint();
+        sample.durationMs = spElapsed(start);
+        sample.overshootMs = sample.timeoutMs===null ? null : Math.max(0,sample.durationMs-sample.timeoutMs);
+        sample.httpStatus = statusCode(status);
+        sample.outcome = source==='timer'||source==='transport' ? source : error ? errorKind(error) : 'ok';
+        return true;
+      }};
+    }
+    function referenceRead(channel,timeoutMs) {
+      const sample = {...moment(),channel,transport:channel==='sms'?'gm':'fetch'};
+      const probe = observeTransport(sample,timeoutMs);
+      function complete(error,status,source) {
+        if (!probe.finish(error,status,source)) return;
+        const row = tally(referenceTotals,channel,sample);
+        spCount(row,sample.outcome);
+        row.maxDurationMs = Math.max(row.maxDurationMs || 0,sample.durationMs);
+        keep(references,sample);
+      }
+      if (channel==='sms') return {events:probe.events,finish:(error,response,source)=>complete(error,response?.status ?? error?.status,source)};
+      return {headers:probe.headers,finish:(error,source)=>complete(error,sample.headerStatus,source)};
+    }
+    function nativeRead(url,timeoutMs) {
+      const page = tpPage(url);
+      if (['get_comcenter_counters','get_comcenter_contents','get_kommunikation_log'].includes(page)) return referenceRead('messages',timeoutMs);
+      if (['freevagter','update_vikar_synlighed_from_list'].includes(page)) return referenceRead('interest',timeoutMs);
+    }
+    function spSource(step) {
+      if (!spSources.has(step)) spSources.set(step,{
+        started:0, finished:0, ok:0, errors:0, timer:0, transport:0, hidden:0, hiddenErrors:0,
+        hiddenTimeouts:0, post:0, peak:0,
+        confirmed:0, lastConfirmedAt:null, maxConfirmedGapMs:null, lastOkAt:null, maxOkGapMs:null,
+        skipped:{}, durations:[]
+      });
+      return spSources.get(step);
+    }
+    function spSkip(step,reason) {
+      if (spKnown(step) && ['inflight','follower','pending','retryAfter'].includes(reason)) spCount(spSource(step).skipped,reason);
+    }
+    function spGap(row,key,maxKey) {
+      const at = Date.now();
+      if (row[key] !== null && at >= row[key]) row[maxKey] = Math.min(spMax,Math.max(row[maxKey] || 0,at-row[key]));
+      row[key] = at;
+    }
+    function spConfirmed(step,checkId) {
+      if (!spKnown(step)) return;
+      const row = spSource(step);
+      spCount(row,'confirmed');
+      spGap(row,'lastConfirmedAt','maxConfirmedGapMs');
+      if (!Number.isInteger(checkId) || checkId<=0) return;
+      // Only link validated work to the specific local check, never to an unrelated later response.
+      for (let i=spRecent.length-1;i>=0;i--) {
+        const reply = spRecent[i];
+        if (reply.step!==step || reply.checkId!==checkId) continue;
+        if (reply.outcome==='ok' && reply.confirmedAt==null && row.lastConfirmedAt>=reply.end) {
+          reply.confirmedAt = row.lastConfirmedAt;
+          reply.afterResponseMs = Math.min(spMax,reply.confirmedAt-reply.end);
+        }
+        break;
+      }
+    }
+    function spWait(step) {
+      const pause = spPauses.get(step);
+      return pause ? Math.max(0,pause.until-Date.now()) : 0;
+    }
+    function spReport() {
+      const sources = {};
+      for (const [step,{durations,skipped,...counts}] of spSources) {
+        const sorted = durations.slice().sort((a,b)=>a-b);
+        const percentile = p => sorted[Math.ceil(sorted.length*p)-1] ?? null;
+        sources[step] = {...counts, skipped:{...skipped}, waitMs:spWait(step), samples:sorted.length,
+          medianMs:percentile(0.5), p95Ms:percentile(0.95)};
+      }
+      return {scope:'currentTab', from:spFrom, until:Date.now(), active:spActive, peak:spPeak, limit:spLimit,
+        sources, recent:spRecent.map(row=>({...row}))};
+    }
+    function spStep(url,options) {
+      if (spKnown(options.trace?.step)) return options.trace.step;
+      if (spKnown(options.spStep)) return options.spStep;
+      const path = url.pathname;
+      if (path.includes('TemponizerCalls')) return 'queue';
+      if (path.includes('TemponizerOverlevering')) return 'handover';
+      if (path.endsWith('/currentuser')) return url.searchParams.get('$select') === 'Email' ? 'account' : 'handoverAccount';
+      if (path.endsWith('/contextinfo')) return 'context';
+      if (path.includes('/lists(guid') || path.includes('/sitegroups/')) return 'weekly';
+      if (path.includes('TemponizerSettings')) {
+        switch (url.searchParams.get('$filter')) {
+          case "Title eq 'PushoverMailFeedV1'": return 'mail';
+          case "Title eq 'PushoverSetup'": return 'pushSetup';
+          case "Title eq 'IPnordicSetup'": return 'setup';
+          case "Title eq 'OverleveringArkivV1'": return 'handoverMail';
+          default: return 'settings';
+        }
+      }
+      return 'other';
+    }
+    function spHeader(headers,name) {
+      if (typeof headers !== 'string' || headers.length>32768) return null;
+      const rows = headers.split(/\r?\n/).filter(h=>h.toLowerCase().startsWith(name+':'));
+      if (rows.length!==1) return null;
+      const value = rows[0].slice(name.length+1).trim();
+      return /^\d{1,7}$/.test(value) && safeCount(+value) ? +value : null;
+    }
+    function spRequest(options) {
+      let url;
+      try { url = new URL(options.url); } catch (_) { return; }
+      const timeout = options.timeout || (typeof FETCH_TIMEOUT_MS==='number' ? FETCH_TIMEOUT_MS : null);
+      if ((!options.method || options.method==='GET') && tpPage(url)==='showmy_settings') return referenceRead('sms',timeout);
+      if (url.origin !== 'https://vipvikaraps.sharepoint.com' || !url.pathname.includes('/_api/')) return;
+      const step = spStep(url,options);
+      const method = !options.method || options.method === 'GET' ? 'GET' : options.method === 'POST' ? 'POST' : 'other';
+      const automatic = method === 'GET' && options.spAuto === true;
+      const wait = automatic && spWait(step);
+      if (wait) {
+        spSkip(step,'retryAfter');
+        return {deferred:Object.assign(new Error('SP_RETRY_AFTER'),{
+          status:spPauses.get(step).status,spDeferred:true,retryAfterMs:wait
+        })};
+      }
+      const row = spSource(step);
+      const sample = {...moment(),step,method,automatic,concurrent:spActive,serverMs:null,retrySeconds:null,
+        transport:'gm', dispatchMs:null};
+      const probe = observeTransport(sample,timeout);
+      const checkId = options.trace?.checkId;
+      if (safeCount(checkId) && Number.isInteger(checkId) && checkId>0) sample.checkId = checkId;
+      spCount(row,'started');
+      if (sample.hidden) spCount(row,'hidden');
+      if (method === 'POST') spCount(row,'post');
+      spPeak = Math.max(spPeak,++spActive);
+      row.peak = Math.max(row.peak,row.started-row.finished);
+      let dispatchAt;
+      return {step, events:probe.events,
+        dispatch(alternate) {
+          sample.transport = alternate===true ? 'gm-fetch' : 'gm';
+          dispatchAt = tick();
+        },
+        dispatched() {
+          if (sample.end===undefined && dispatchAt!==undefined) sample.dispatchMs = spElapsed(dispatchAt);
+        },
+        finish(error,response,source) {
+        const status = response?.status ?? error?.status;
+        if (!probe.finish(error,status,source)) return;
+        spActive--;
+        spCount(row,'finished');
+        const timedOut = source==='timer' || source==='transport';
+        if (timedOut) spCount(row,source);
+        if (error) {
+          spCount(row,'errors');
+          if (sample.hidden) spCount(row,'hiddenErrors');
+          if (sample.hidden && timedOut) spCount(row,'hiddenTimeouts');
+        }
+        else {
+          spCount(row,'ok');
+          spGap(row,'lastOkAt','maxOkGapMs');
+          row.durations.push(sample.durationMs);
+          if (row.durations.length>spLimit) row.durations.shift();
+        }
+        if ([401,403,429,503].includes(status)) spCount(row,'http'+status);
+        try {
+          const headers = response?.responseHeaders;
+          sample.serverMs = spHeader(headers,'sprequestduration');
+          if (status===429 || status===503) {
+            sample.retrySeconds = spHeader(headers,'retry-after');
+            if (automatic && sample.retrySeconds && sample.retrySeconds*1000>spWait(step)) {
+              spPauses.set(step,{status,until:Date.now()+sample.retrySeconds*1000});
+            }
+          }
+        } catch (_) {}
+        keep(spRecent,sample);
+      }};
+    }
     function sanitize(value) {
       if (!value || !scopes.has(value.scope) || !events.has(value.event) || !safeCount(value.sequence)) return null;
       if (!Number.isFinite(value.at) || value.at < Date.now() - maxAge || value.at > Date.now() + 60000) return null;
       const clean = { at: value.at, sequence: value.sequence, scope: value.scope, event: value.event };
+      if (value.scope === 'authorization' && typeof value.annualStop === 'string' && Object.hasOwn(annualStops,value.annualStop)) clean.annualStop = value.annualStop;
       if (outcomes.has(value.outcome)) clean.outcome = value.outcome;
       if (typeof value.measurement === 'string' && Object.prototype.hasOwnProperty.call(measurementLabels, value.measurement)) clean.measurement = value.measurement;
+      if (['phone','mail','network','worker'].includes(value.scope)) {
+        if (typeof value.step === 'string' && Object.hasOwn(steps,value.step)) clean.step = value.step;
+        if (safeCount(value.checkId) && Number.isInteger(value.checkId) && value.checkId > 0) clean.checkId = value.checkId;
+        if (clean.step && clean.outcome === 'timeout' && typeof value.timeoutSource === 'string' && Object.hasOwn(timeoutSources,value.timeoutSource)) {
+          clean.timeoutSource = value.timeoutSource;
+          if (value.timeoutSource === 'timer' && safeCount(value.timerLagMs)) clean.timerLagMs = Math.round(value.timerLagMs);
+        }
+      }
       for (const key of numbers) if (safeCount(value[key])) clean[key] = Math.round(value[key]);
       return clean;
     }
@@ -607,6 +930,7 @@
       const logs = readLogs().filter(log => log.key !== prefix + TAB_ID).slice(0, maxLogs - 1);
       logs.unshift({ version:TP_VERSION, entries:entries.filter(row => row.at >= Date.now() - maxAge), writtenAt:Date.now() });
       return { schema:1, version:TP_VERSION, generatedAt:new Date().toISOString(), detailed:active(), storageAvailable:!storageFailed,
+        sharePoint:spReport(),timing:timingReport(),
         limits:{ maxEntriesPerRuntime:maxEntries, maxRuntimes:maxLogs, retentionHours:24 },
         runtimes:logs.map((log,index) => ({ runtime:index + 1, version:log.version, entries:log.entries.map(sanitize).filter(Boolean) })) };
     }
@@ -649,20 +973,23 @@
       if (error?.name === 'TypeError') return 'network';
       return 'failed';
     }
-    function begin(scope, slowMs = 1000, measurement = 'operation') {
+    function begin(scope, slowMs = 1000, measurement = 'operation', trace) {
       const started = tick();
       const id = ++operation;
-      record(scope,'start',{operation:id, measurement});
+      record(scope,'start',{operation:id, measurement, step:trace?.step, checkId:trace?.checkId});
       let finished = false;
       return (error = null, data = {}) => {
         if (finished) return;
         finished = true;
         const durationMs = tick() - started;
+        if (trace?.step && data.timeoutSource === 'timer') {
+          data = {...data,timerLagMs:Math.min(3600000,Math.max(0,durationMs-trace.timeoutMs))};
+        }
         const sampleKey = scope + ':' + (typeof measurement === 'string' && Object.prototype.hasOwnProperty.call(measurementLabels, measurement) ? measurement : 'unknown');
         const sample = ['messages','interest','phone','mail','push'].includes(scope) && Date.now() - (sampledAt.get(sampleKey) || 0) >= 60000;
         if (sample) sampledAt.set(sampleKey,Date.now());
         record(scope,error ? 'error' : durationMs >= slowMs ? 'slow' : 'finish',
-          { ...data, operation:id, durationMs, measurement, outcome:error ? errorKind(error) : 'ok' }, !!error || durationMs >= slowMs || sample);
+          { ...data, step:trace?.step, checkId:trace?.checkId, operation:id, durationMs, measurement, outcome:error ? errorKind(error) : 'ok' }, !!error || durationMs >= slowMs || sample);
       };
     }
     function requestScope(url) {
@@ -670,10 +997,11 @@
         const parsed = new URL(url, ORIGIN);
         if (parsed.hostname === 'api.pushover.net') return 'push';
         if (parsed.hostname === 'autregwebservice.stps.dk') return 'authorization';
-        if (parsed.hostname === 'raw.githubusercontent.com') return 'update';
         if (parsed.hostname === 'vipvikaraps.sharepoint.com') {
           if (parsed.pathname.includes('TemponizerCalls')) return 'phone';
-          return 'mail';
+          if (parsed.pathname.includes('TemponizerSettings')) return 'mail';
+          // The shared site hosts several independent lists. A response alone confirms no mail check.
+          return 'network';
         }
         const page = parsed.searchParams.get('page') || '';
         if (/^get_comcenter_/.test(page) || page === 'get_kommunikation_log') return 'messages';
@@ -684,6 +1012,7 @@
       return 'network';
     }
     function leadership(value) {
+      observeLeader(value);
       if (value === lastLeader) return;
       lastLeader = value;
       record('runtime','leader',{outcome:value ? 'leader' : 'follower'},true);
@@ -698,16 +1027,26 @@
       const close = document.createElement('button'); close.textContent = '\u00d7'; close.type = 'button'; close.setAttribute('aria-label','Luk');
       close.style.cssText = 'float:right;width:28px;height:28px'; close.addEventListener('click',()=>dialog.close());
       dialog.append(close,heading);
+      settingsHeader(dialog,'pulse');
       const rows = report().runtimes.flatMap(log => log.entries.map(row => ({...row,runtime:log.runtime}))).sort((a,b)=>b.at - a.at).slice(0,30);
-      const list = document.createElement('div'); list.style.cssText = 'clear:both;margin-top:12px';
-      if (!rows.length) list.textContent = 'Ingen registrerede hændelser';
+      const list = document.createElement('div');
+      list.setAttribute('role','table');
+      list.setAttribute('aria-label','Seneste målinger');
+      settingsRow(list,['Tid','Fane','Område','Måling','Resultat','Varighed'],true);
       for (const row of rows) {
-        const line = document.createElement('div');
-        line.style.cssText = 'padding:6px 0;border-top:1px solid #ddd;overflow-wrap:anywhere';
-        line.textContent = new Date(row.at).toLocaleTimeString('da-DK') + ' · #' + row.runtime + ' · ' + labels[row.scope] + (row.measurement ? ' · ' + measurementLabels[row.measurement] : '') + ' · ' + eventLabels[row.event] + (row.outcome ? ' / ' + outcomeLabels[row.outcome] : '') + (row.durationMs != null ? ' · ' + row.durationMs + ' ms' : '') + (row.count != null ? ' · antal: ' + row.count : '');
-        list.appendChild(line);
+        settingsRow(list,[
+          new Date(row.at).toLocaleTimeString('da-DK'),'#'+row.runtime,labels[row.scope],
+          (row.step ? steps[row.step] : row.measurement ? measurementLabels[row.measurement] : '–') +
+            (row.checkId ? ' · #' + row.checkId : ''),
+          row.annualStop ? annualStops[row.annualStop] : eventLabels[row.event] + (row.outcome ? ' / ' + outcomeLabels[row.outcome] : '') + (row.count != null ? ' · antal: ' + row.count : '') +
+            (row.timeoutSource ? ' · ' + timeoutSources[row.timeoutSource] : '') +
+            (row.timerLagMs != null ? ' · timer +' + row.timerLagMs + ' ms' : ''),
+          row.durationMs != null ? row.durationMs + ' ms' : '–'
+        ]);
       }
-      dialog.appendChild(list); document.body.appendChild(dialog); dialog.addEventListener('close',()=>dialog.remove(),{once:true}); dialog.showModal();
+      const footer=document.createElement('footer');
+      footer.textContent=rows.length?'Seneste målinger i denne browserprofil':'Ingen registrerede hændelser';
+      dialog.append(list,footer); document.body.appendChild(dialog); dialog.addEventListener('close',()=>dialog.remove(),{once:true}); dialog.showModal();
     }
     async function download() {
       const history = await eventJournal.report();
@@ -725,11 +1064,15 @@
       (document.head || document.documentElement).appendChild(style);
       try { configure(Number(localStorage.getItem(controlKey))); } catch (_) { storageFailed = true; }
       record('runtime','start',{},true);
-      document.addEventListener('visibilitychange',()=>record('runtime','visibility',{outcome:document.hidden?'hidden':'visible'},true));
+      document.addEventListener('visibilitychange',()=>{
+        keep(states,{...moment(),event:'visibility'});
+        record('runtime','visibility',{outcome:document.hidden?'hidden':'visible'},true);
+      });
       window.addEventListener('pagehide',flush);
       window.addEventListener('storage',event=>{if(event.key===controlKey) configure(Number(event.newValue));});
     }
-    return { init, record, begin, detail, active, report, show, download, paint, leadership, requestScope, errorKind, flush };
+    return { init, record, begin, nextCheck, detail, active, report, show, download, paint, leadership, requestScope, errorKind, flush,
+      spRequest, spSkip, spWait, spConfirmed, pollTick, lockTiming, mailDelay, nativeRead };
   }
   /** @typedef {{label: string, blocked: boolean}} RuntimeFailure */
   /** @typedef {{record: function(string): void, changed: function(): void}} RuntimeHooks */
@@ -737,7 +1080,7 @@
     weeklyReport:'Ugerapport',
     diagnostics:'Diagnose', receiver:'Opkaldsmodtagelse', migration:'Personlige indstillinger',
     broadcast:'Notifikationsvisning', outgoing:'Udgaaende opkald', panel:'Notifikationspanel',
-    links:'Profilgenveje', authorization:'Autorisation', annualAuthorization:'Autorisation, aarskontrol', cpr:'CPR-kontrol', hover:'Vikaroverblik',
+    links:'Profilgenveje', authorization:'Autorisation', annualAuthorization:'Autorisation, aarskontrol', cpr:'CPR-kontrol', hover:'Vikaroverblik', profileCompletion:'Show-up score',
     quick:'Telefonregistrering', sharing:'Diagnosedeling',
     storage:'Browserlager', leadership:'Faneansvar', messages:'Beskedkontrol',
     interest:'Interessekontrol', phone:'Opkaldskontrol', mail:'Mailkontrol', push:'Pushover'
@@ -1231,8 +1574,14 @@
     return '';
   }
 
-  function readUnreadValue(row) {
+  function readUnreadValue(row, type) {
     const input = row.querySelector('input[id*="unread_count"], input[name*="unread_count"]');
+    if (input) {
+      for (const field of [input.id, input.name]) {
+        const source = field.match(/^(vagt|generel)_unread_count(?:_|$)/i);
+        if (source && source[1].toLowerCase() !== type) return null;
+      }
+    }
     const value = normalizeText(input ? input.value : getFirstText(row, ['[id^="new_count_"]', '[class*="unread"]']));
     // Unlike the native aggregate badge, an absent/empty row counter is not a known zero.
     const count = /^\d+$/.test(value) ? Number(value) : null;
@@ -1276,12 +1625,14 @@
       seenNodes.add(row);
 
       const identity = parseMessageRowIdentity(row, typeHint);
-      if (!identity) {
+      // The visible count cannot certify a list returned for the wrong channel.
+      // Use the parsed identity, since general conversations can also use .vikarsms.
+      if (!identity || identity.type !== typeHint) {
         complete = false;
         continue;
       }
 
-      const unread = readUnreadValue(row);
+      const unread = readUnreadValue(row, identity.type);
       const name = getFirstText(row, [
         '.vikar_navn', '.generel_navn', '[class*="_navn"]', '[class*="name"]'
       ]).replace(/\s*\(\d+\)\s*$/, '').trim();
@@ -1309,12 +1660,15 @@
     }
 
     complete = complete && records.every(record => record.unread !== null);
+    const list = doc.querySelector('#vikar_sms_list');
+    const empty = candidates.length === 0 && (
+      (!!list && !list.childElementCount && !normalizeText(list.textContent))
+      || /^(?:Endnu ikke aktiveret|ingen beskeder)[.!]?$/i.test(normalizeText(doc.body?.textContent))
+    );
     return {
       records,
       unread: complete ? records.reduce((sum, record) => sum + record.unread, 0) : null,
-      recognized: complete && (records.length > 0
-        || (candidates.length === 0 && !!doc.querySelector('#vikar_sms_list'))
-        || /Endnu ikke aktiveret|ingen beskeder/i.test(doc.body?.textContent || ''))
+      recognized: complete && (records.length > 0 || empty)
     };
   }
 
@@ -1756,7 +2110,10 @@
   function parseInterestOverviewHTML(html) {
     const doc = parseHtml(html);
     const shifts = [];
-    const seen = new Set();
+    const seen = new Map();
+    const countedRows = new Set();
+    const missing = new Set();
+    const shiftRow = /^vagtrow_(single|multi)(\d+)$/i;
     const boxes = Array.from(doc.querySelectorAll('[id^="vagtlist_synlig_interesse_display_number_"], [id*="interesse"][id*="display_number"]'));
     let invalid = false;
 
@@ -1765,13 +2122,24 @@
       if (!match) { invalid = true; continue; }
       const id = match[1];
       const type = match[2].toLowerCase();
+      const row = box.closest('tr');
+      const expected = row?.id.match(shiftRow);
+      if (expected && (expected[2] !== id || expected[1].toLowerCase() !== type)) {
+        invalid = true;
+        continue;
+      }
+      if (row) countedRows.add(row);
       const countText = normalizeText(box.textContent);
       if (countText && !/^\d+$/.test(countText)) { invalid = true; continue; }
       const count = countText ? clampInteger(countText, 0) : 0;
-      if (count <= 0 || seen.has(`${id}:${type}`)) continue;
-      seen.add(`${id}:${type}`);
+      const key = id + ':' + type;
+      if (seen.has(key)) {
+        if (seen.get(key) !== count) invalid = true;
+        continue;
+      }
+      seen.set(key, count);
+      if (count <= 0) continue;
 
-      const row = box.closest('tr');
       const cells = row ? Array.from(row.children).filter(child => child.tagName === 'TD') : [];
       const header = row?.closest('table')?.querySelector('tr:has(th)');
       const column = (label, fallback) => {
@@ -1787,14 +2155,27 @@
     }
 
     const list = doc.querySelector('#freeVagt table.vagtlist');
+    // A neighbouring, readable counter does not establish zero for a missing one.
+    for (const row of doc.querySelectorAll('tr[id^="vagtrow_" i], #freeVagt table.vagtlist tr')) {
+      if (countedRows.has(row)) continue;
+      const identity = row.id.match(shiftRow);
+      if (identity) {
+        missing.add(identity[2]);
+      } else if (row.closest('table') === list && row.cells.length > 1
+        && !row.querySelector('th') && normalizeText(row.textContent)
+        && normalizeText(row.textContent) !== '{GroupName}') {
+        invalid = true;
+      }
+    }
     const headers = Array.from(list?.querySelectorAll('th') || []).map(cell => normalizeText(cell.textContent));
     const emptyList = !!list && ['Dato', 'Tidsrum', 'Kunde'].every(label => headers.includes(label))
       && Array.from(list.querySelectorAll('tr')).every(row => row.querySelector('th')
         || !normalizeText(row.textContent) || normalizeText(row.textContent) === '{GroupName}');
     return {
       shifts,
+      missingShifts: [...missing],
       total: shifts.reduce((sum, shift) => sum + shift.count, 0),
-      recognized: !invalid && (boxes.length > 0 || emptyList)
+      recognized: !invalid && (boxes.length > 0 || (!missing.size && emptyList))
     };
   }
 
@@ -1974,15 +2355,18 @@
     }
   }
 
-  async function fetchWithTimeout(url, options = {}, timeoutMs = FETCH_TIMEOUT_MS, responseType = 'text') {
-    const finish = diagnostics.begin(diagnostics.requestScope(url), 3000, 'request');
+  async function fetchWithTimeout(url, options = {}, timeoutMs = FETCH_TIMEOUT_MS, responseType = 'text', trace) {
+    const finish = diagnostics.begin(diagnostics.requestScope(url), 3000, 'request', trace && {...trace, timeoutMs});
+    const probe = diagnostics.nativeRead?.(url,timeoutMs);
+    let timeoutSource;
     let requestError = null;
     const controller = new AbortController();
     let timer;
     const deadline = new Promise((_, reject) => {
       timer = setTimeout(() => {
-        controller.abort();
+        timeoutSource = 'timer';
         reject(new Error('TP_FETCH_TIMEOUT'));
+        controller.abort();
       }, timeoutMs);
     });
     try {
@@ -1998,6 +2382,7 @@
             ...(options.headers || {})
           }
         });
+        probe?.headers(response.status);
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         return await response[responseType]();
       })()]);
@@ -2006,12 +2391,13 @@
       throw error;
     } finally {
       clearTimeout(timer);
-      finish(requestError);
+      finish(requestError,{timeoutSource});
+      probe?.finish(requestError,timeoutSource);
     }
   }
 
-  async function fetchText(url, options) {
-    const html = await fetchWithTimeout(url, options);
+  async function fetchText(url, options, trace) {
+    const html = await fetchWithTimeout(url, options, FETCH_TIMEOUT_MS, 'text', trace);
     if (parseHtml(html).querySelector('#login-form, form[action*="login"]')) {
       throw new Error('TP_LOGIN_REQUIRED');
     }
@@ -2021,7 +2407,7 @@
   async function fetchJson(url, options) {
     return fetchWithTimeout(url, options, FETCH_TIMEOUT_MS, 'json');
   }
-  async function fetchIncomingCallMatches(phone) {
+  async function fetchIncomingCallMatches(phone, checkId = diagnostics.nextCheck()) {
     const normalized = normalizePhoneNumber(phone);
     if (!normalized) return [];
     const body = new URLSearchParams({
@@ -2036,7 +2422,7 @@
         'X-Requested-With': 'XMLHttpRequest'
       },
       body
-    });
+    }, {step:'lookup',checkId});
     return parseIncomingCallSearchHTML(html, normalized);
   }
 
@@ -2114,9 +2500,11 @@
     return { withdrawnShifts: pendingOffsets.length ? null : withdrawnShifts };
   }
 
-  async function fetchWorkerHoverData(workerId) {
-    const cached = cachedWorkerOverview(workerId);
-    if (cached) return cached;
+  async function fetchWorkerHoverData(workerId, cacheChecked = false) {
+    if (!cacheChecked) {
+      const cached = cachedWorkerOverview(workerId);
+      if (cached) return cached;
+    }
 
     const range = getWorkerHoverDateRange();
     const profileUrl = buildWorkerProfileURL(workerId);
@@ -2140,13 +2528,16 @@
     const profile = profileResult.status === 'fulfilled' ? profileResult.value : {};
     const stats = statsResult.status === 'fulfilled' ? statsResult.value : {};
     const cancellations = cancellationResult.status === 'fulfilled' ? cancellationResult.value : null;
+    const counts = profile.historyCounts;
+    // An unnumbered tab is not evidence for zero. The customer lookup can
+    // subsequently see a nonempty list while the original total is uncertain.
+    const hasCompletedCounts = counts && WORKER_COMPLETED_TYPES.every(type => Number.isSafeInteger(counts[type]));
     const data = {
       completedShifts: stats.completedShifts ?? null,
-      totalCompletedShifts: profile.totalCompletedShifts ?? null,
+      totalCompletedShifts: hasCompletedCounts ? (profile.totalCompletedShifts ?? null) : null,
       complaints: profile.complaints ?? null,
       blockings: blockingsResult.status === 'fulfilled' ? blockingsResult.value : null
     };
-    const counts = profile.historyCounts;
     if (counts && Object.values(counts).every(Number.isSafeInteger)) {
       data.historySource = {counts, cancellations};
     }
@@ -2156,7 +2547,7 @@
   let workerHoverActive = 0;
   const workerHoverQueue = new Map();
 
-  function drainWorkerHoverQueue() {
+  function drainWorkerHoverQueue(justChecked = null) {
     for (const [key, job] of workerHoverQueue) {
       if (job.consumers.some(isCurrent => isCurrent())) continue;
       workerHoverQueue.delete(key);
@@ -2167,7 +2558,9 @@
       const [key, job] = workerHoverQueue.entries().next().value;
       workerHoverQueue.delete(key);
       workerHoverActive++;
-      fetchWorkerHoverData(key).then(job.resolve, job.reject).finally(() => {
+      // Only a job started in this same synchronous lookup can skip a second
+      // storage read. Delayed jobs must check for newly available data again.
+      fetchWorkerHoverData(key, key === justChecked).then(job.resolve, job.reject).finally(() => {
         workerHoverRequests.delete(key);
         workerHoverActive--;
         drainWorkerHoverQueue();
@@ -2192,7 +2585,7 @@
     }
     const promise = workerHoverRequests.get(key);
     // Only queued obsolete work is dropped; shared in-flight reads can finish and populate the cache.
-    drainWorkerHoverQueue();
+    drainWorkerHoverQueue(key);
     return promise;
   }
 
@@ -2299,9 +2692,9 @@
       && (vagtIndex.recognized || counters.vagt === 0);
     const generalAvailable = generalResult.status === 'fulfilled' && generalIndex.unread !== null
       && (generalIndex.recognized || counters.generel === 0);
+    // Hidden conversations are independent of the visible unread counter.
     const allGeneralAvailable = allGeneralResult.status === 'fulfilled'
-      && allGeneralIndex.unread !== null
-      && (allGeneralIndex.recognized || (counters.generel === 0 && !generalIndex.records.length));
+      && allGeneralIndex.unread !== null && allGeneralIndex.recognized;
     if (!vagtAvailable || !generalAvailable || !allGeneralAvailable) {
       throw new Error('Beskedoversigten er ufuldstændig. Seneste kendte status bevares.');
     }
@@ -2445,7 +2838,7 @@
       return parseInterestOverviewHTML(html);
     };
     let members = await readMembers();
-    const complete = value => value.recognized && value.total === shift.count
+    const complete = value => value.recognized && !value.missingShifts.length && value.total === shift.count
       && value.shifts.every(member => member.type === 'single');
     if (!complete(members)) { await sleep(650); members = await readMembers(); }
     if (!complete(members)) throw new Error('Multivagtens interesser kunne ikke kontrolleres fuldstændigt');
@@ -2463,7 +2856,7 @@
       throw new Error('Kunne ikke genkende interessetællerne på siden');
     }
     const previous = loadJson(ST_INT_KEY, getDefaultInterestState());
-    const failedShifts = [];
+    const failedShifts = [...overview.missingShifts];
     const expanded = await mapLimit(overview.shifts, INTEREST_DETAIL_CONCURRENCY, async shift => {
       try { return await expandInterestShift(shift); }
       catch (error) {
@@ -2493,13 +2886,13 @@
         return [];
       }
     });
-    const entries = [
-      ...Object.values(previous.pairs || {}).filter(entry => interestBelongsToFailedShift(entry, failedShifts)),
-      ...nested.flat()
-    ];
+    const retained = Object.values(previous.pairs || {}).filter(entry => interestBelongsToFailedShift(entry, failedShifts));
+    // Only missing counters need a fallback. Failed details already have a count in overview.total.
+    const carried = retained.filter(entry => interestBelongsToFailedShift(entry, overview.missingShifts)
+      && !shifts.has(String(entry.vagtId)));
     return {
-      total: overview.total,
-      pairs: entriesToMap(entries),
+      total: overview.total + carried.length,
+      pairs: entriesToMap([...retained, ...nested.flat()]),
       failedShifts,
       observedAt: Date.now()
     };
@@ -2521,6 +2914,10 @@
     } catch (_) {}
   }
 
+  function hasNewerLeader(leader = getLeader(), time = now()) {
+    return !!leader && leader.until > time && compareVersions(TP_VERSION, leader.version || '0') < 0;
+  }
+
   function isLeader() {
     const leader = getLeader();
     return !!(leader && leader.id === TAB_ID && leader.until > now());
@@ -2538,6 +2935,8 @@
 
   function writeLeadership(time = now()) {
     const previous = getLeader();
+    // A newer tab may have taken responsibility since the previous lease check.
+    if (hasNewerLeader(previous, time)) return;
     // Heartbeats retain the fence; reacquisition and legacy leases must create a new one.
     const generation = previous?.id === TAB_ID && previous.until > time
       && typeof previous.generation === 'string' && previous.generation
@@ -2571,6 +2970,7 @@
   function heartbeatLeadership() {
     if (isLeader()) {
       writeLeadership();
+      if (!isLeader()) return false;
       diagnostics.leadership(true);
       return true;
     }
@@ -2620,6 +3020,7 @@
 
   async function withCrossTabProcessLock(name, task) {
     let started = false;
+    const timing = diagnostics.lockTiming?.(name);
     const finishWait = diagnostics.begin('lock', 1000, 'wait');
     try {
       if (globalThis.navigator?.locks?.request) {
@@ -2628,6 +3029,7 @@
           { mode: 'exclusive' },
           () => {
             started = true;
+            timing?.('acquired');
             finishWait();
             return task();
           }
@@ -2641,6 +3043,7 @@
     try {
       const result = await withLocalStorageMutex(name, () => {
         started = true;
+        timing?.('fallback');
         finishWait();
         return task();
       });
@@ -2649,6 +3052,8 @@
     } catch (error) {
       if (!started) finishWait(error);
       throw error;
+    } finally {
+      if (!started) timing?.('failed');
     }
   }
 
@@ -3138,24 +3543,111 @@
       finish(pollError);
     }
   }
+  // Only transient reads are labelled as retrying. Writes keep their own error policy.
+  function temporaryReadError(error) {
+    return !isIncomingCallLoginError(error) && (diagnostics.errorKind(error) === 'timeout' ||
+      error?.transportUnavailable === true || [408,425,429].includes(error?.status) ||
+      (error?.status >= 500 && error?.status < 600));
+  }
+
+  // One ordinary poll may request GM's fetch transport after a silent timeout.
+  // Phone identity and queue form one channel. No cross-tab state or replay.
+  const phoneReadRoute = {active:0, eligibleUntil:0, blockedUntil:0};
+  const mailReadRoute = {active:0, eligibleUntil:0, blockedUntil:0};
+  function automaticReadRoute(options,step) {
+    if (options.spAuto!==true || options.spManual || (options.method && options.method!=='GET') || options.data!=null ||
+        !step || step!==options.trace?.step) return;
+    try {
+      if (typeof annualTransportSupported!=='function' || !annualTransportSupported()) return;
+      const url = new URL(options.url);
+      if (url.username || url.password || url.hash || url.origin!=='https://vipvikaraps.sharepoint.com') return;
+      const path = url.origin+url.pathname;
+      const params = url.searchParams;
+      if (step==='account' && path===TP_CALL_QUEUE.spSite+'/_api/web/currentuser' &&
+          url.search==='?$select=Email') return phoneReadRoute;
+      const filter = params.get('$filter');
+      if (params.getAll('$filter').length!==1) return;
+      if (step==='queue' && path===incomingCallQueueListBaseUrl()+'/items' &&
+          params.get('$top')===String(TP_CALL_QUEUE.batchSize) &&
+          /^RecipientEmail eq '(?:[^']|'')+'(?: and Id gt \d+)?$/.test(filter)) return phoneReadRoute;
+      if (step==='mail' && path===spListBaseUrl()+'/items' && filter==="Title eq '"+TP_MAIL_PUSH.itemTitle+"'") return mailReadRoute;
+    } catch (_) { /* Unsupported manager or different source: keep normal GM. */ }
+  }
+  function readResponseStarted(event) {
+    try {
+      return !!(event?.readyState===2 || event?.readyState===3 || event?.status>0 ||
+        event?.loaded>0 || event?.responseHeaders);
+    } catch (_) { return true; }
+  }
+  function reserveReadError(response,url) {
+    try {
+      if (isSharePointLoginRedirect(response)) return new Error('SP_LOGIN_REQUIRED');
+      if (response.status===200 && !response.redirected && typeof response.finalUrl==='string' &&
+          new URL(response.finalUrl).href===new URL(url).href) return null;
+    } catch (_) { /* Missing or ambiguous destination. */ }
+    return Object.assign(new Error('SP_UNVERIFIED_RESPONSE'),{transportUnavailable:true});
+  }
+
   function gmRequest(options) {
     return new Promise((resolve, reject) => {
-      const finishDiagnostic = diagnostics.begin(diagnostics.requestScope(options.url), 3000, 'request');
-      let request;
-      let settled = false;
       const timeout = options.timeout || FETCH_TIMEOUT_MS;
-      const finish = (error, response) => {
+      const sp = diagnostics.spRequest?.(options);
+      if (sp?.deferred) return reject(sp.deferred);
+      const route = automaticReadRoute(options,sp?.step);
+      const began = Date.now();
+      const alternate = !!route && !route.active && route.eligibleUntil>began && route.blockedUntil<=began;
+      const started = alternate ? globalThis.performance?.now() : 0;
+      const expired = () => Date.now()-began>=timeout || globalThis.performance?.now()-started>=timeout;
+      if (route) {
+        route.eligibleUntil = 0;
+        route.overlapped = route.active>0;
+        route.active++;
+      }
+      const events = {...sp?.events};
+      let received = false;
+      if (route && !alternate) {
+        // A missing event alone does not prove a missing response. Also rule
+        // out a visible status, body progress or headers supplied at timeout.
+        const state = events.onreadystatechange, progress = events.onprogress;
+        events.onreadystatechange = e => {
+          if (readResponseStarted(e)) received=true;
+          state?.(e);
+        };
+        events.onprogress = e => { received=true; progress?.(e); };
+      }
+      const trace = (options.trace || sp) && {step:sp?.step || options.trace?.step,checkId:options.trace?.checkId,timeoutMs:timeout};
+      const finishDiagnostic = diagnostics.begin(diagnostics.requestScope(options.url), 3000, 'request', trace);
+      let request;
+      let settled = false, abortOnReturn = false;
+      const finish = (error, response, timeoutSource) => {
         if (settled) return;
+        // A stopped redirect can surface as an error or as a 3xx reply.
+        // Leave genuine HTTP errors and Retry-After intact.
+        if (alternate && error && !timeoutSource && response &&
+            (!response.status || (response.status>=300 && response.status<400)) &&
+            isSharePointLoginRedirect(response)) error=new Error('SP_LOGIN_REQUIRED');
         settled = true;
         clearTimeout(timer);
-        finishDiagnostic(error, {httpStatus:response?.status || error?.status});
+        if (route) {
+          route.active--;
+          const end = Date.now();
+          if (alternate && error) route.blockedUntil = end+300000;
+          if (timeoutSource && !alternate && !received && !route.overlapped && route.blockedUntil<=end) {
+            route.eligibleUntil = end+60000;
+          }
+        }
+        try { sp?.finish(error,response,timeoutSource); } catch (_) {}
+        finishDiagnostic(error, {timeoutSource,httpStatus:response?.status || error?.status});
         if (error) reject(error); else resolve(response);
       };
-      const timer = setTimeout(() => {
-        finish(new Error('Timeout'));
+      const expire = () => {
+        if (settled) return;
+        finish(new Error('Timeout'), null, 'timer');
+        abortOnReturn = !request;
         try { request?.abort(); } catch (_) {}
-      }, timeout);
-      try { request = GM_xmlhttpRequest({
+      };
+      const timer = setTimeout(expire,timeout);
+      const details = {
         method: options.method || 'GET',
         url: options.url,
         headers: options.headers || {},
@@ -3163,16 +3655,37 @@
         anonymous: false,
         withCredentials: true,
         timeout,
+        ...events,
+        ...(alternate ? {fetch:true,redirect:'error'} : {}),
         onload: response => {
+          if (settled) return;
+          if (alternate && response?.status>=200 && response.status<300) {
+            if (expired()) return expire();
+            const error = reserveReadError(response,options.url);
+            if (error) return finish(error,response);
+          }
+          if (alternate && !response?.status) return finish(Object.assign(new TypeError('Netværksfejl'),{transportUnavailable:true}),response);
           if (response.status >= 200 && response.status < 300) return finish(null, response);
           const error = new Error('HTTP ' + response.status);
           error.status = response.status;
-          finish(error);
+          finish(error,response);
         },
-        onerror: error => finish(error || new Error('Netværksfejl')),
-        ontimeout: () => finish(new Error('Timeout')),
+        onerror: error => finish(options.trace && !error?.status
+          ? Object.assign(new TypeError('Netværksfejl'),{transportUnavailable:true})
+          : error || new Error('Netværksfejl'),error),
+        ontimeout: e => {
+          if (readResponseStarted(e)) received=true;
+          finish(new Error('Timeout'), null, 'transport');
+        },
         onabort: () => finish(new Error('Afbrudt'))
-      }); } catch (error) { finish(error); }
+      };
+      try {
+        sp?.dispatch?.(alternate);
+        request = GM_xmlhttpRequest(details);
+        sp?.dispatched?.();
+        if (abortOnReturn) request?.abort();
+        else if (alternate && !settled && expired()) expire();
+      } catch (error) { finish(error); }
     });
   }
 
@@ -3201,39 +3714,61 @@
 
   let pushoverConfigInFlight = null;
   let pushoverConfigRetryAt = 0;
+  let pushoverConfigFailure = '';
+  let pushoverConfigTransient = false;
 
   async function getPushoverAppToken() {
     const cached = GM_getValue(PUSHOVER_CONFIG_KEY, null);
     const validCached = cached && /^[a-zA-Z0-9]{30}$/.test(cached.appToken || '');
     if (validCached && now() - cached.checkedAt < 300000) return cached.appToken;
     if (pushoverConfigRetryAt > now()) {
-      if (validCached) return cached.appToken;
-      throw new Error('Pushover-opsætning mangler. Log ind på SharePoint i samme browser.');
+      if (validCached && pushoverConfigTransient) return cached.appToken;
+      throw new Error(pushoverConfigFailure);
     }
     if (pushoverConfigInFlight) return pushoverConfigInFlight;
     pushoverConfigInFlight = (async () => {
+      let received = false;
       try {
         const filter = encodeURIComponent("Title eq '" + odataQuote(PUSHOVER_CONFIG_TITLE) + "'");
-        const response = await gmRequest({ url: spListBaseUrl() + '/items?$select=Title,Enabled,SetupData&$filter=' + filter + '&$top=2',
+        const response = await gmRequest({ spStep:'pushSetup', url: spListBaseUrl() + '/items?$select=Title,Enabled,SetupData&$filter=' + filter + '&$top=2',
           headers: { Accept: 'application/json;odata=nometadata' } });
-        const json = JSON.parse(response.responseText || '{}');
-        const rows = json.value || json?.d?.results;
-        if (!Array.isArray(rows)) throw new Error('SharePoint-svaret kunne ikke læses');
+        received = true;
+        const json = readPhoneSharePointJson(response);
+        const rows = json?.value ?? json?.d?.results;
+        const incomplete = [json,json?.d].some(page => page && (
+          ['@odata.nextLink','odata.nextLink','__next'].some(key => Object.hasOwn(page,key)) ||
+          ['@odata.count','odata.count','__count'].some(key => Object.hasOwn(page,key) && ![1,'1'].includes(page[key]))
+        ));
+        if (response.status !== 200 || !Array.isArray(rows) || incomplete ||
+            (Object.hasOwn(json,'value') && Object.hasOwn(json,'d')) ||
+            rows.some(row => !row || typeof row !== 'object' || Array.isArray(row))) {
+          throw new Error('SharePoint-svaret kunne ikke læses');
+        }
         let config;
         try { config = JSON.parse(rows[0]?.SetupData || '{}'); } catch (_) {}
-        if (rows.length !== 1 || rows[0].Enabled !== true || config?.version !== 1 || !/^[a-zA-Z0-9]{30}$/.test(config?.appToken || '')) {
-          GM_setValue(PUSHOVER_CONFIG_KEY, null);
+        if (rows.length !== 1 || rows[0].Enabled !== true || config?.version !== 1 ||
+            typeof config.appToken !== 'string' || !/^[a-zA-Z0-9]{30}$/.test(config.appToken)) {
+          if (!rows.length || (rows.length===1 && rows[0].Enabled===false)) GM_setValue(PUSHOVER_CONFIG_KEY, null);
           const error = new Error('PushoverSetup mangler, er deaktiveret eller har ugyldige data. Kontrollér SharePoint.');
           error.invalidConfig = true;
           throw error;
         }
         GM_setValue(PUSHOVER_CONFIG_KEY, { appToken: config.appToken, checkedAt: now() });
         pushoverConfigRetryAt = 0;
+        pushoverConfigFailure = '';
+        pushoverConfigTransient = false;
         return config.appToken;
       } catch (error) {
         pushoverConfigRetryAt = now() + 60000;
-        if (validCached && !error.invalidConfig) return cached.appToken;
-        throw new Error(error.invalidConfig ? error.message : 'Pushover-opsætning kunne ikke hentes. Log ind på SharePoint i samme browser.');
+        pushoverConfigTransient = !received && (temporaryReadError(error) || error?.status===0 ||
+          error?.message==='Netværksfejl' || (error?.name==='TypeError' && !error?.status));
+        pushoverConfigFailure = error.invalidConfig ? error.message
+          : isIncomingCallLoginError(error) ? 'Pushover-opsætning kunne ikke hentes. Log ind på SharePoint i samme browser.'
+          : pushoverConfigTransient
+            ? 'SharePoint er midlertidigt forsinket. Pushover-opsætningen kunne ikke hentes.'
+            : 'Pushover-opsætningen kunne ikke læses. Kontrollér SharePoint.';
+        if (validCached && pushoverConfigTransient) return cached.appToken;
+        throw new Error(pushoverConfigFailure);
       } finally { pushoverConfigInFlight = null; }
     })();
     return pushoverConfigInFlight;
@@ -3245,6 +3780,9 @@
     let appToken = preparedAppToken;
     try { appToken ||= await getPushoverAppToken(); }
     catch (error) { return { status: 'waiting', reason: error.message }; }
+    if (userKey !== getUserKey() || hasNewerLeader()) {
+      return { status: 'waiting', reason: 'Afventer korrekt version og modtager.' };
+    }
     const safeTitle = truncateText(title, 80);
     const safeMessage = truncateText(message, 850);
     const body = [
@@ -3307,6 +3845,8 @@
     const trace = eventJournal.validTrace(previous?.diagnosticTrace) ? previous.diagnosticTrace : eventJournal.newTrace();
     job = { ...job, diagnosticTrace:trace };
     const value = JSON.stringify(job);
+    // Never skip an actual transition, a changed retry deadline, or the removal of payload data.
+    if ((job.status === 'expired' || job.status === 'waiting') && localStorage.getItem(key) === value) return;
     localStorage.setItem(key, value);
     if (localStorage.getItem(key) !== value) throw new Error('Afsendelseskøen kunne ikke gemmes');
     eventJournal.delivery(job,previous);
@@ -3480,17 +4020,52 @@
   }
 
   function showNotificationDeliveryStatus() {
-    document.getElementById('tpDeliveryStatus')?.remove();
+    const previous = document.getElementById('tpDeliveryStatus');
+    previous?.close(); previous?.remove();
     const dialog = document.createElement('dialog');
     dialog.id = 'tpDeliveryStatus';
     dialog.style.cssText = 'box-sizing:border-box;width:420px;max-width:calc(100vw - 24px);max-height:70vh;overflow:auto;padding:14px;border:1px solid #bcc4ca;border-radius:4px;background:#fff;color:#20272b;font:12px Arial,sans-serif';
     const heading = document.createElement('strong');
     heading.textContent = 'Pushover-afsendelser';
     dialog.appendChild(heading);
+    settingsHeader(dialog,'pulse');
+    // A snapshot of source freshness at open time, independent of the delivery queue.
+    let waitingForSource = false;
     const sourceWarnings = [['msg','Beskeder'],['int','Interesser']].map(([kind,label]) => {
-      const health = loadJson('tpPollHealthV1_' + kind, {});
+      const health = loadJson('tpPollHealthV1_' + kind, {}) || {};
+      const checkedAt = health.checkedAt || health.lastSuccess;
+      const valid = Number.isFinite(checkedAt) && checkedAt > 0 && checkedAt <= now();
+      const stale = !valid || now() - checkedAt > 60000;
+      // partial permits verified events through even after a partial read. It is also set on success.
+      const partial = !!health.error && !!health.partial;
+      const state = partial ? 'Delvist svar' : health.error ? 'Fejl' : stale ? 'Afventer frisk kontrol' : 'Opdateret';
+      const row = document.createElement('div'), item = document.createElement('div');
+      row.className = 'tpSourceState';
+      const title = document.createElement('strong'), time = document.createElement('small'), flag = document.createElement('span');
+      title.textContent = label;
+      time.textContent = valid ? 'Seneste kontrol kl. ' + new Date(checkedAt).toLocaleTimeString('da-DK') : 'Intet bekræftet kontroltidspunkt';
+      flag.textContent = state;
+      flag.dataset.current = String(!stale && !health.error);
+      waitingForSource ||= stale || partial;
+      item.append(title,time);
+      if (health.error || stale) {
+        const last = document.createElement('small');
+        const success = health.lastSuccess;
+        last.textContent = Number.isFinite(success) && success > 0 && success <= now()
+          ? 'Seneste fulde svar ' + new Date(success).toLocaleString('da-DK')
+          : 'Seneste fulde svar er ukendt';
+        item.append(last);
+      }
+      row.append(item,flag);
+      dialog.append(row);
       return health.error ? label + ': ' + health.error : '';
     }).filter(Boolean);
+    if (waitingForSource) {
+      const note = document.createElement('p');
+      note.dataset.sourceNote = 'true';
+      note.textContent = 'Afsendelse kræver en kontrol inden for 60 sekunder. Panelet advarer om gamle data efter 120 sekunder.';
+      dialog.append(note);
+    }
     sourceWarnings.push(...runtimeGuard.failures().map(item => item.label + ': fejl. Genindlæs siden.'));
     for (const text of sourceWarnings) {
       const row = document.createElement('p'); row.textContent = text; row.style.color = '#a12626'; dialog.appendChild(row);
@@ -3504,7 +4079,7 @@
     if (!jobs.length) {
       const text = document.createElement('p');
       text.textContent = !queueAvailable ? 'Afsendelsernes status er ukendt.'
-        : sourceWarnings.length ? 'Ingen kendte afsendelser i kø. Kontrollen ovenfor skal afklares.' : 'Ingen afsendelser afventer.';
+        : sourceWarnings.length || waitingForSource ? 'Ingen kendte afsendelser i kø. Kontrollen ovenfor skal afklares.' : 'Ingen afsendelser afventer.';
       dialog.appendChild(text);
     }
     for (const job of jobs.slice(-20).reverse()) {
@@ -3514,7 +4089,8 @@
       text.style.margin = '0 0 6px';
       text.textContent = (job.notification?.title || 'Udløbet afsendelse') + ': ' + (job.reason || 'Afventer kvittering');
       row.appendChild(text);
-      if (job.reason?.includes('SharePoint')) {
+      driftHistory(row,job);
+      if (job.reason?.includes('Log ind på SharePoint')) {
         const login = document.createElement('a');
         login.textContent = 'Log ind på SharePoint';
         login.href = TP_MAIL_PUSH.loginUrl;
@@ -3524,8 +4100,12 @@
         row.appendChild(login);
       }
       if (['blocked', 'unknown'].includes(job.status) && job.notification) {
+        const note = document.createElement('p');
+        note.className = 'tpRetryNote';
+        note.innerHTML = '<strong>Kontrollér Pushover først</strong>Et nyt forsøg kan give en dublet, hvis du allerede har modtaget notifikationen.';
+        row.appendChild(note);
         const retry = document.createElement('button');
-        retry.textContent = '\u21bb';
+        retry.textContent = 'Forsøg igen';
         retry.title = 'Forsøg afsendelse igen';
         retry.setAttribute('aria-label', retry.title);
         retry.addEventListener('click', async () => {
@@ -3543,7 +4123,7 @@
       }
       if (job.status !== 'sending') {
         const dismiss = document.createElement('button');
-        dismiss.textContent = '\u00d7';
+        dismiss.textContent = 'Fjern fra køen';
         dismiss.title = 'Fjern fra afsendelseskøen';
         dismiss.setAttribute('aria-label', dismiss.title);
         dismiss.style.marginLeft = '6px';
@@ -3559,14 +4139,11 @@
       }
       dialog.appendChild(row);
     }
-    const close = document.createElement('button');
-    close.textContent = 'Luk';
-    close.style.marginTop = '12px';
-    close.addEventListener('click', () => dialog.close());
-    dialog.appendChild(close);
+    const checkAccount = driftLayout(dialog,jobs,queueAvailable,waitingForSource || sourceWarnings.length > 0);
     dialog.addEventListener('close', () => dialog.remove());
     document.body.appendChild(dialog);
     dialog.showModal();
+    void checkAccount();
   }
   function showOsNotification(message, duration = 4500) {
     const safeMessage = truncateText(message, 260);
@@ -3659,7 +4236,10 @@
     close.setAttribute('aria-label', 'Luk');
     close.textContent = '×';
     close.style.cssText = 'margin-left:auto;width:22px;height:22px;padding:0;border:0;background:transparent;color:#666;font:18px/20px Arial;cursor:pointer';
-    close.addEventListener('click', removeIncomingCallCard);
+    close.addEventListener('click', () => {
+      dismissPhoneCard(card);
+      removeIncomingCallCard();
+    });
     head.append(icon, title, close);
 
     const content = document.createElement('div');
@@ -3706,7 +4286,7 @@
         name.textContent = match.name;
         name.style.cssText = 'min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;font-weight:600';
         const action = document.createElement('span');
-        action.textContent = 'Åbn profil ›';
+        action.textContent = matches.length === 1 ? '› Åbn profil' : 'Åbn profil ›';
         action.style.cssText = 'margin-left:auto;color:#276f91;white-space:nowrap;font-size:11px';
         link.append(name, action);
         content.appendChild(link);
@@ -3779,13 +4359,14 @@
 
   async function handleIncomingCall(phone, eventId = phone, options = {}) {
     const account = options.account || (incomingCallUserEmail ? getIncomingCallAccount() : null);
-    const isCurrent = () => !account || isIncomingCallAccountCurrent(account);
+    const isCurrent = () => (!account || isIncomingCallAccountCurrent(account))
+      && (!options.current || options.current());
     if (!isCurrent()) return { status: 'stale' };
     const outgoing = options.queueTagged !== true && await consumeRecentOutgoingCall(phone);
     if (!isCurrent()) return { status: 'stale' };
+    if (outgoing === undefined) return { status: 'busy' };
     if (outgoing) {
       diagnostics.record('phone','call',{outcome:'ignored'},true);
-      console.info('[TP][CALL] Ignorerer callback fra et nyligt udgående opkald', formatPhoneNumber(phone));
       return { status: 'ignored' };
     }
     const claimed = await claimIncomingCall(phone, eventId, account);
@@ -3793,35 +4374,45 @@
       if (claimed) await releaseIncomingCallClaim(eventId);
       return { status: 'stale' };
     }
+    if (claimed === undefined) return { status: 'busy' };
     if (!claimed) {
       diagnostics.record('phone','call',{outcome:'duplicate'},true);
       return { status: 'duplicate' };
     }
-    const finishDiagnostic = diagnostics.begin('phone', 3000, 'operation');
+    const checkId = options.checkId || diagnostics.nextCheck();
+    const finishDiagnostic = diagnostics.begin('phone', 3000, 'operation',{checkId});
     let lookupError = null;
-    const loadingCard = showIncomingCallCard({ phone, state: 'loading' });
+    const loadingCard = options.retry ? null : showIncomingCallCard({ phone, state: 'loading' });
     try {
-      const matches = await fetchIncomingCallMatches(phone);
+      const request = fetchIncomingCallMatches(phone,checkId);
+      const matches = await (options.interrupted ? Promise.race([request,options.interrupted]) : request);
+      if (matches === null) return {status:'stale'};
       if (!isCurrent()) return { status: 'stale' };
-      showIncomingCallCard({ phone, matches });
+      const card = showIncomingCallCard({ phone, matches });
       diagnostics.record('phone','call',{outcome:'handled',count:matches.length},true);
       if (shouldShowIncomingCallOsNotification()) {
         const match = matches.length === 1 ? matches[0] : {
           name: matches.length ? matches.length + ' mulige vikarer' : 'Nummeret blev ikke fundet'
         };
-        showIncomingCallOsNotification(match, phone);
+        if (options.current && anotherPhoneWindowFocused()) {
+          // A background app may have crashed without a blur event.
+          setTimeout(()=>{
+            if (isCurrent() && card.isConnected && shouldShowIncomingCallOsNotification() &&
+                loadJson(PHONE_CARD_KEY,null)?.owner === TAB_ID) showIncomingCallOsNotification(match,phone);
+          },2000);
+        } else showIncomingCallOsNotification(match,phone);
       }
-      return { status: 'handled', matches: matches.length };
+      return { status: 'handled', matches: matches.length, card };
     } catch (error) {
       if (!isCurrent()) return { status: 'stale' };
       lookupError = error;
-      console.warn('[TP][CALL] Nummeropslag fejlede', error);
-      showIncomingCallCard({ phone, state: error?.message === 'TP_LOGIN_REQUIRED' ? 'login' : 'error' });
+      console.warn('[TP][CALL] Nummeropslag fejlede', diagnostics.errorKind(error));
+      if (!options.retry) showIncomingCallCard({ phone, state: error?.message === 'TP_LOGIN_REQUIRED' ? 'login' : 'error' });
       await releaseIncomingCallClaim(eventId);
       return { status: 'failed', reason: error?.message };
     } finally {
       if (!isCurrent()) {
-        if (loadingCard.isConnected) removeIncomingCallCard();
+        if (loadingCard?.isConnected) removeIncomingCallCard();
         await releaseIncomingCallClaim(eventId);
       }
       finishDiagnostic(lookupError);
@@ -3864,10 +4455,14 @@
   }
 
   function readPhoneSharePointJson(response) {
-    if (/^https:\/\/(?:login\.(?:microsoftonline\.com|windows\.net)|[^/]*\.sharepoint\.com\/.*Authenticate)/i.test(response.finalUrl || '')) {
+    if (isSharePointLoginRedirect(response)) {
       throw new Error('SP_LOGIN_REQUIRED');
     }
     return JSON.parse(response.responseText || '{}');
+  }
+
+  function isSharePointLoginRedirect(response) {
+    return /^https:\/\/(?:login\.(?:microsoftonline\.com|windows\.net)|[^/]*\.sharepoint\.com\/.*Authenticate)/i.test(response.finalUrl || '');
   }
 
   function clearIncomingCallAccess(requestId) {
@@ -3880,17 +4475,19 @@
     paintIPnordicSetupStatus('login');
   }
 
-  async function getIncomingCallUserEmail(force = false) {
+  async function getIncomingCallUserEmail(force = false, checkId) {
     if (!force && incomingCallUserEmail && now() - incomingCallUserEmailCheckedAt < 60000) return incomingCallUserEmail;
     const started = getIncomingCallAccount();
     const requestId = ++incomingCallIdentityRequest;
     let email;
     try {
       const response = await gmRequest({
+        spAuto:!force, trace:{step:'account',checkId:checkId || diagnostics.nextCheck()},
         url: TP_CALL_QUEUE.spSite.replace(/\/$/, '') + '/_api/web/currentuser?$select=Email',
         headers: { 'Accept': 'application/json;odata=nometadata', 'Cache-Control': 'no-cache' }
       });
       const json = readPhoneSharePointJson(response);
+      if (response.status !== 200) throw new Error('TP_CALL_INCOMPLETE');
       email = normalizeText(json.Email || json?.d?.Email).toLocaleLowerCase('da');
       if (!email || !email.includes('@')) throw new Error('SharePoint-brugerens e-mail mangler');
     } catch (error) {
@@ -3959,7 +4556,7 @@
       + '/items?$select=Id,Title,' + encodeURIComponent(TP_IPNORDIC_SETUP.dataField)
       + '&$filter=' + filter + '&$top=1';
     const response = await gmRequest({
-      url,
+      url, trace:{step:'setup',checkId:diagnostics.nextCheck()},
       headers: { 'Accept': 'application/json;odata=nometadata' }
     });
     const json = readPhoneSharePointJson(response);
@@ -3979,14 +4576,47 @@
     };
   }
 
+  // A fresh SharePoint read does not prove that the PC forwarded a call.
+  function phoneStatusFresh(at, current = now()) {
+    return Number.isSafeInteger(at) && at > 0 && at <= current && current - at <= TP_CALL_QUEUE.pollMs * 3;
+  }
+
   function paintIPnordicSetupStatus(state = 'idle') {
     const status = document.getElementById('tpIPnordicStatus');
     const button = document.getElementById('tpIPnordicSetupBtn');
     if (!status) return;
     const verified = getIPnordicVerification();
-    if (verified && incomingCallUserEmail && verified.email === incomingCallUserEmail && state !== 'login' && state !== 'error') {
-      status.textContent = 'klar';
-      status.style.color = '#0a7a35';
+    status.removeAttribute('title');
+    clearTimeout(status._tpExpiry);
+    status.dataset.current = 'false';
+    const own = !!(verified && verified.verifiedAt <= now() && incomingCallUserEmail && verified.email === incomingCallUserEmail);
+    const health = own && getPhoneHealth(incomingCallUserEmail);
+    status.removeAttribute('data-delayed');
+    if (state === 'delayed' || (state !== 'login' && state !== 'error' && health?.delayed)) {
+      status.dataset.delayed = 'true';
+      status.textContent = 'forsinket';
+      status.title = 'Forsinket · prøver igen';
+      status.style.color = '#915600';
+      if (button) button.textContent = own ? 'Tjek' : 'Opsæt';
+      return;
+    }
+    if (own && state !== 'login' && state !== 'error') {
+      const current = now();
+      const checked = phoneStatusFresh(health.checkedAt,current);
+      const recent = phoneStatusFresh(verified.verifiedAt,current);
+      const ready = recent && (checked || !health.checkedAt);
+      const ok = !health.waiting && checked;
+      status.textContent = health.waiting ? 'tjek drift' : ready ? 'klar' : ok ? 'OK' : 'afventer';
+      status.title = (ok ? 'Forbindelse til SharePoint OK. ' : '') +
+        'Sidst behandlet ' + new Date(verified.verifiedAt).toLocaleString('da-DK') + '. Se Drift for detaljer.';
+      status.dataset.current = String(ok);
+      status.style.color = health.waiting ? '#9a6a0d' : ok ? '#126957' : '#505f75';
+      if (ok || (ready && !health.waiting)) {
+        const last = ready ? Math.min(verified.verifiedAt, health.checkedAt || Infinity) : health.checkedAt;
+        status._tpExpiry = setTimeout(() => {
+          if (status.isConnected) paintIPnordicSetupStatus('ready');
+        }, Math.max(1, last + TP_CALL_QUEUE.pollMs * 3 + 1 - current));
+      }
       if (button) button.textContent = 'Tjek';
       return;
     }
@@ -4017,20 +4647,55 @@
     return verification;
   }
 
-  async function fetchIncomingCallQueueItems(email, state = ensureIncomingCallQueueState(email)) {
+  // Track only the automatic queue GET. A profile lookup, an account refresh
+  // or a manual lookup of one id must never extend the routine mail delay.
+  let activePhoneQueueRead = null;
+  function getPhoneQueueStartedAt() { return activePhoneQueueRead?.at || 0; }
+
+  async function fetchIncomingCallQueueItems(email, state = ensureIncomingCallQueueState(email), exactId = 0, checkId = diagnostics.nextCheck()) {
     const filter = encodeURIComponent("RecipientEmail eq '" + odataQuote(email) + "'"
-      + (state.ready ? ' and Id gt ' + clampInteger(state.lastId, 0) : ''));
+      + (exactId ? ' and Id eq ' + exactId : state.ready ? ' and Id gt ' + clampInteger(state.lastId, 0) : ''));
     const url = incomingCallQueueListBaseUrl()
       + '/items?$select=Id,CallerNumber,RecipientEmail,Created'
       + '&$filter=' + filter
-      + '&$orderby=Id%20' + (state.ready ? 'asc' : 'desc') + '&$top=' + TP_CALL_QUEUE.batchSize;
-    const response = await gmRequest({
-      url,
-      headers: { 'Accept': 'application/json;odata=nometadata' }
-    });
+      + '&$orderby=Id%20' + (state.ready ? 'asc' : 'desc') + '&$top=' + (exactId ? 2 : TP_CALL_QUEUE.batchSize);
+    const read = exactId ? null : {at:now()};
+    if (read) activePhoneQueueRead = read;
+    let response;
+    try {
+      response = await gmRequest({
+        url, spAuto:!exactId, trace:{step:'queue',checkId},
+        headers: { 'Accept': 'application/json;odata=nometadata' }
+      });
+    } finally {
+      if (read && activePhoneQueueRead === read) {
+        activePhoneQueueRead = null;
+        phoneQueueReadFinished();
+      }
+    }
     const json = readPhoneSharePointJson(response);
-    const rows = json.value || json?.d?.results;
-    if (!Array.isArray(rows)) throw new Error('SharePoint-opkaldslisten kunne ikke laeses');
+    const rows = json?.value ?? json?.d?.results;
+    const limit = exactId ? 2 : TP_CALL_QUEUE.batchSize;
+    // A continuation is usable only on a full page, where phoneBatch advances by Id.
+    // A partial response must never move the cursor or count as a successful poll.
+    if (response.status !== 200 || !Array.isArray(rows) || rows.length > limit ||
+        (Object.hasOwn(json,'value') && Object.hasOwn(json,'d')) ||
+        [json,json.d].some(page => page && (page.error || page['odata.error'] ||
+          (rows.length < limit && ['__next','odata.nextLink','@odata.nextLink'].some(k=>page[k])) ||
+          ['__count','odata.count','@odata.count'].some(k=>Object.hasOwn(page,k) &&
+            (!/^\d+$/.test(String(page[k])) || !Number.isSafeInteger(Number(page[k])) ||
+              (rows.length===limit ? Number(page[k])<limit : Number(page[k])!==rows.length))))) ||
+        rows.some(r=>!Number.isSafeInteger(r?.Id) || r.Id<=0) || new Set(rows.map(r=>r.Id)).size!==rows.length) {
+      throw new Error('TP_CALL_INCOMPLETE');
+    }
+    // Validate the entire batch before computing its cursor. Filtering individual
+    // rows could silently skip an earlier event on the next poll.
+    const recipient = normalizeText(email).toLocaleLowerCase('da');
+    if (!recipient || rows.some(row => typeof row?.RecipientEmail !== 'string'
+        || normalizeText(row.RecipientEmail).toLocaleLowerCase('da') !== recipient)) {
+      throw new Error('TP_CALL_RECIPIENT_MISMATCH');
+    }
+    if (exactId && (rows.length !== 1 || rows[0].Id !== exactId)) throw new Error('TP_CALL_EVENT_MISMATCH');
     return rows
       .map(row => ({
         id: clampInteger(row.Id, 0),
@@ -4056,65 +4721,406 @@
     const time = now();
     if (time - incomingCallQueueErrorNotifiedAt < 60 * 60 * 1000) return;
     incomingCallQueueErrorNotifiedAt = time;
-    console.warn('[TP][CALL] SharePoint-opkald kunne ikke hentes', error);
+    console.warn('[TP][CALL] SharePoint-opkald kunne ikke hentes', diagnostics.errorKind(error));
     showToast('IPnordic-opkald er midlertidigt afbrudt. Log ind paa SharePoint.');
   }
 
-  async function pollIncomingCalls() {
-    if (!isLeader() || incomingCallPollInFlight) {
+  // Card transfer is separate from polling. A focused tab re-reads exactly one
+  // row under its own confirmed account. No link, number or name is broadcast.
+  const PHONE_HEALTH_KEY = INCOMING_CALL_QUEUE_STATE_KEY;
+  const PHONE_CARD_KEY = 'tpCallCardV8';
+  const PHONE_FOCUS_KEY = 'tpCallFocusV8';
+  let phoneFocusReady = false, phoneTransfer = null;
+  const phoneHasFocus = () => !document.hidden && document.hasFocus();
+  function anotherPhoneWindowFocused() {
+    const active = loadJson(PHONE_FOCUS_KEY, null);
+    return !phoneHasFocus() && active?.owner && active.owner !== TAB_ID &&
+      Number.isSafeInteger(active.at) && now()-active.at < 15000 && active.at <= now()+1000;
+  }
+
+  function dismissPhoneCard(card) {
+    const token = card?._tpCallToken;
+    if (token && token === loadJson(PHONE_CARD_KEY, null)?.token) localStorage.removeItem(PHONE_CARD_KEY);
+  }
+
+  function bindPhoneCard(card, marker) {
+    card._tpCallToken = marker.token;
+    clearTimeout(card._tpTimer);
+    card._tpTimer = setTimeout(() => {
+      if (!card.isConnected) return;
+      dismissPhoneCard(card);
+      removeIncomingCallCard();
+    }, Math.max(0, marker.until - now()));
+    saveJson(PHONE_CARD_KEY, marker);
+  }
+
+  function publishPhoneCard(result, row, verification) {
+    if (!phoneFocusReady || !result.card?.isConnected) return;
+    const token = TAB_ID + ':' + row.id + ':' + verification.verifiedAt;
+    bindPhoneCard(result.card, {
+      token, id:row.id, at:verification.verifiedAt, owner:TAB_ID, initial:true,
+      until:verification.verifiedAt + (result.matches ? INCOMING_CALL_CARD_MS : 8000)
+    });
+  }
+
+  function validPhoneMarker(marker, email) {
+    if (!marker || !Number.isSafeInteger(marker.id) || marker.id < 1 ||
+        typeof marker.token !== 'string' || typeof marker.owner !== 'string' ||
+        !Number.isSafeInteger(marker.at) || !Number.isSafeInteger(marker.until) ||
+        marker.until <= now() || marker.until > marker.at + INCOMING_CALL_CARD_MS ||
+        marker.at > now() + 1000) return false;
+    const verified = getIPnordicVerification();
+    const queue = loadJson(INCOMING_CALL_QUEUE_STATE_KEY,null);
+    return !!email && verified?.email === email && verified.verifiedAt === marker.at &&
+      verified.eventId === 'sharepoint:' + marker.id && queue?.email === email &&
+      queue.lastId >= marker.id && !queue.retry;
+  }
+
+  async function takePhoneCard(marker) {
+    const current = () => {
+      const latest = loadJson(PHONE_CARD_KEY, null);
+      return phoneHasFocus() && latest?.token === marker.token && latest.owner === marker.owner &&
+        marker.until > now() && !hasNewerLeader();
+    };
+    if (!current() || marker.owner === TAB_ID || !validPhoneMarker(marker, getIPnordicVerification()?.email)) return;
+    if (phoneTransfer === marker.token) return;
+    phoneTransfer = marker.token;
+    const checkId = diagnostics.nextCheck();
+    try {
+      const email = await getIncomingCallUserEmail(true,checkId);
+      const account = getIncomingCallAccount();
+      const confirmed = () => current() && isIncomingCallAccountCurrent(account) && validPhoneMarker(marker,email);
+      if (!confirmed()) return;
+      const [row] = await fetchIncomingCallQueueItems(email, {}, marker.id, checkId);
+      if (!confirmed() || !row?.phone || row.id !== marker.id ||
+          row.createdAt < now() - TP_CALL_QUEUE.notificationMaxAgeMs) return;
+      const matches = await fetchIncomingCallMatches(row.phone,checkId);
+      if (!confirmed()) return;
+      const card = showIncomingCallCard({phone:row.phone,matches});
+      bindPhoneCard(card, {...marker, owner:TAB_ID, initial:false});
+    } catch (error) {
+      // No new event, claim, OS notification or verification on a focus change.
+      if (current()) diagnostics.record('phone','error',{checkId,outcome:diagnostics.errorKind(error)},true);
+    } finally { if (phoneTransfer === marker.token) phoneTransfer = null; }
+  }
+
+  function refreshPhoneFocus() {
+    if (!phoneFocusReady || !phoneHasFocus() || hasNewerLeader()) return;
+    const active = loadJson(PHONE_FOCUS_KEY,null);
+    if (active?.owner !== TAB_ID || now()-active.at >= 9000) saveJson(PHONE_FOCUS_KEY,{owner:TAB_ID,at:now()});
+  }
+
+  function initIncomingCallFocus() {
+    if (phoneFocusReady) return;
+    phoneFocusReady = true;
+    const leave = () => {
+      if (loadJson(PHONE_FOCUS_KEY,null)?.owner === TAB_ID) localStorage.removeItem(PHONE_FOCUS_KEY);
+    };
+    const sync = (allowTransfer = true) => {
+      const marker = loadJson(PHONE_CARD_KEY,null);
+      const card = document.getElementById('tpIncomingCallCard');
+      if (card?._tpCallToken && (marker?.owner !== TAB_ID || marker.token !== card._tpCallToken ||
+          !validPhoneMarker(marker,incomingCallUserEmail))) removeIncomingCallCard();
+      if (marker && allowTransfer && phoneHasFocus()) void takePhoneCard(marker);
+    };
+    const focus = () => {
+      if (!phoneHasFocus() || hasNewerLeader()) { leave(); return; }
+      saveJson(PHONE_FOCUS_KEY,{owner:TAB_ID,at:now()});
+      sync();
+    };
+    // Lease renewal runs on the existing polling heartbeat, not another timer.
+    globalThis.addEventListener('focus',focus);
+    globalThis.addEventListener('pageshow',focus);
+    globalThis.addEventListener('blur',leave);
+    globalThis.addEventListener('pagehide',leave);
+    document.addEventListener('visibilitychange',focus);
+    globalThis.addEventListener('storage',e=>{
+      if (e.key === PHONE_CARD_KEY) sync(loadJson(PHONE_CARD_KEY,null)?.initial === true);
+      else if (e.key === TP_IPNORDIC_SETUP.verifiedKey || e.key === null) sync(false);
+      else if (e.key === PHONE_HEALTH_KEY && document.getElementById('tpIncomingCallCard')?._tpCallToken) sync(false);
+    });
+    focus();
+  }
+
+  // Health belongs to the existing per-account cursor. Never copy account data
+  // into diagnostics or infer that the PBX is healthy from an empty queue.
+  function getPhoneHealth(email) {
+    return readPhoneHealth(email, true);
+  }
+
+  function readPhoneHealth(email, forDisplay = false) {
+    const saved = loadJson(PHONE_HEALTH_KEY,null);
+    const key = normalizeText(email).toLocaleLowerCase('da');
+    const data = key && saved?.email === key ? saved.health : null;
+    const time = n => Number.isSafeInteger(n) && n > 0 && n <= now() + 60000 ? n : 0;
+    const verified = getIPnordicVerification();
+    const handled = key && verified?.email === key && /^sharepoint:\d+$/.test(verified.eventId) ? verified.verifiedAt : 0;
+    const error = ['queue','login','lookup','busy','missing','exhausted'].includes(data?.error) ? data.error : '';
+    // A recovered queue can still have an outstanding number lookup.
+    // Derive this for display only. Preserve the last recorded error and retry data.
+    const pending = forDisplay && key && saved?.email === key &&
+      Number.isSafeInteger(saved.retry?.id) && saved.retry.id > saved.lastId;
+    return {checkedAt:time(data?.checkedAt),receivedAt:time(data?.receivedAt),
+      handledAt:Math.max(time(data?.handledAt),time(handled)),errorAt:time(data?.errorAt),
+      ...(error==='queue' && data.waiting===true && data.delayed===true ? {delayed:true} : {}),
+      error,waiting:!!pending || (!!error && data?.waiting===true)};
+  }
+
+  function phoneIssue(health, error) {
+    delete health.delayed;
+    health.error = error;
+    health.errorAt = now();
+    health.waiting = true;
+  }
+
+  function recordQueueFailure(email, error, delayed = false) {
+    const state = loadJson(PHONE_HEALTH_KEY,null);
+    if (!email || state?.email !== email) return;
+    const health = readPhoneHealth(email);
+    phoneIssue(health, error);
+    if (delayed && error === 'queue') health.delayed = true;
+    saveJson(PHONE_HEALTH_KEY,{...state,health});
+  }
+
+  // A full first page is not proof that we have seen the newest call.
+  // Read forward from its last id. Limit a single cycle even on a broken feed.
+  async function phoneBatch(email, current, checkId) {
+    const state = ensureIncomingCallQueueState(email);
+    const rows = await fetchIncomingCallQueueItems(email,state,0,checkId);
+    if (!state.ready) return rows;
+    let page = rows, after = state.lastId;
+    for (let i=0; current() && page.length===TP_CALL_QUEUE.batchSize && i<3; i++) {
+      const highest = page.reduce((id,r)=>Math.max(id,r.id),after);
+      if (highest <= after) throw new Error('TP_CALL_NO_PROGRESS');
+      after = highest;
+      page = await fetchIncomingCallQueueItems(email,{ready:true,lastId:after},0,checkId);
+      if (page.some(r=>r.id<=after)) throw new Error('TP_CALL_NO_PROGRESS');
+      rows.push(...page);
+    }
+    return rows;
+  }
+
+  // The primary card always belongs to the newest call. Independent earlier
+  // events from the same poll retain their desktop alerts without replacing it.
+  async function earlierPhoneAlerts(rows, current, checkId) {
+    if (!rows.length || !shouldShowIncomingCallOsNotification() || anotherPhoneWindowFocused() ||
+        globalThis.Notification?.permission !== 'granted') return;
+    await mapLimit(rows,2, async row => {
+      if (!current() || !shouldShowIncomingCallOsNotification() || anotherPhoneWindowFocused()) return;
+      if (!row.queueTagged && await consumeRecentOutgoingCall(row.phone) !== false) return;
+      if (!current()) return;
+      try {
+        const matches = await fetchIncomingCallMatches(row.phone,checkId);
+        if (!current() || !shouldShowIncomingCallOsNotification() || anotherPhoneWindowFocused()) return;
+        showIncomingCallOsNotification(matches.length===1 ? matches[0] :
+          {name:matches.length ? matches.length + ' mulige vikarer' : 'Nummeret blev ikke fundet'},row.phone);
+      } catch (error) {
+        if (current()) diagnostics.record('phone','error',{checkId,outcome:diagnostics.errorKind(error)},true);
+      }
+    });
+  }
+
+  // If a lookup spans another scheduled poll, one read may supersede that
+  // lookup. Losing ownership invalidates the response, even on an A-B-A change.
+  let outstandingPhoneLookup = null;
+  async function checkNewerPhoneRows() {
+    const job=outstandingPhoneLookup;
+    if (!job || job.checking || !job.current() || now()-job.start < TP_CALL_QUEUE.pollMs-100) return;
+    job.checking=true;
+    const started=now();
+    try {
+      const rows=await phoneBatch(job.email,job.current,job.checkId);
+      if (job === outstandingPhoneLookup && job.current() &&
+          rows.some(r=>r.phone && r.id>job.id && !job.excluded.has(r.id) &&
+            r.createdAt>=now()-TP_CALL_QUEUE.notificationMaxAgeMs)) {
+        job.interrupt(rows,started);
+      }
+    } catch (error) {
+      if (job === outstandingPhoneLookup && job.current()) {
+        if (isIncomingCallLoginError(error)) {
+          clearIncomingCallAccess(++incomingCallIdentityRequest);
+          job.interrupt(null);
+        }
+        const delayed = temporaryReadError(error);
+        recordQueueFailure(job.email,isIncomingCallLoginError(error)?'login':'queue',delayed);
+        if (!isIncomingCallLoginError(error)) {
+          job.queueFailure = {error:'queue',errorAt:now(),waiting:true,...(delayed ? {delayed:true} : {})};
+          paintIPnordicSetupStatus(delayed ? 'delayed' : 'error');
+        }
+      }
+    } finally { job.checking=false; }
+  }
+
+  // A retry is tied to one immutable queue id. While it waits, the query
+  // continues to include newer rows. Never replay a superseded card.
+  const PHONE_RETRY_DELAYS = [0, 15000, 30000];
+  async function processPhoneRows(rows, account, generation, started, checkId) {
+    const {email} = account;
+    const current = () => isCurrentLeadership(generation) && isIncomingCallAccountCurrent(account);
+    if (!current()) return 'stale';
+    const state = ensureIncomingCallQueueState(email);
+    const latestId = rows.reduce((id,row)=>Math.max(id,row.id),state.lastId);
+    const saved = loadJson(INCOMING_CALL_QUEUE_STATE_KEY,null);
+    const prior = saved?.retry;
+    const excluded = new Set(Array.isArray(saved?.ignored) ? saved.ignored.filter(id=>Number.isSafeInteger(id) && id>state.lastId) : []);
+    const seen = new Set();
+    const pending = selectPendingIncomingCallRows(rows,state).filter(r=>{
+      if (excluded.has(r.id) || seen.has(r.id)) return false;
+      seen.add(r.id);
+      return true;
+    });
+    const health = readPhoneHealth(email);
+    health.checkedAt = now();
+    diagnostics.spConfirmed?.('queue',checkId);
+    delete health.delayed;
+    if (health.error === 'queue' || health.error === 'login' || health.error === 'busy') health.waiting = false;
+    const save = (lastId, retry) => {
+      if (!current()) return;
+      const ignored = [...excluded].filter(id=>id>lastId);
+      const ready = state.ready || lastId > state.lastId || (!retry && !ignored.length && !pending.length);
+      saveJson(INCOMING_CALL_QUEUE_STATE_KEY,{...state,email,ready,lastId,health,retry,ignored:ignored.length?ignored:undefined});
+    };
+    diagnostics.record('phone','snapshot',{checkId,outcome:state.ready ? 'ok' : 'baseline',count:rows.length,pending:pending.length}, pending.length > 0);
+    const missing = rows.some(row=>!row.phone && row.id > state.lastId &&
+      (state.ready || row.createdAt >= state.initializedAt - 2000) && row.createdAt >= now() - TP_CALL_QUEUE.notificationMaxAgeMs);
+    if (missing && !pending.length) phoneIssue(health,'missing');
+    for (const row of pending.reverse()) {
+      if (!current()) return 'stale';
+      const attempts = prior?.id === row.id ? clampInteger(prior.attempts,0) : 0;
+      if (row.createdAt <= now()+60000) health.receivedAt = Math.max(health.receivedAt, row.createdAt);
+      if (attempts && (attempts > PHONE_RETRY_DELAYS.length || prior.next > now())) {
+        if (attempts > PHONE_RETRY_DELAYS.length && health.error !== 'exhausted') phoneIssue(health,'exhausted');
+        save(state.lastId,prior);
+        return 'deferred';
+      }
+      const eventId = 'sharepoint:' + row.id;
+      let cancel;
+      const interrupted = new Promise(resolve=>{cancel=resolve});
+      const job = {id:row.id,email,checkId,start:started,current,excluded,checking:false,abandoned:false,
+        interrupt(rows,readAt) { this.readAt=readAt; this.abandoned=true; this.following=rows; cancel(null); }};
+      const valid = () => current() && !job.abandoned;
+      outstandingPhoneLookup = job;
+      let result;
+      try {
+        result = await handleIncomingCall(row.phone,eventId,{
+          queueTagged:row.queueTagged,account,checkId,current:valid,retry:attempts>0,interrupted
+        });
+      } finally { outstandingPhoneLookup=null; }
+      if (job.following && current()) return processPhoneRows(job.following,account,generation,job.readAt,checkId);
+      if (!current() || result.status === 'stale') return 'stale';
+      if (result.status === 'ignored') {
+        excluded.add(row.id);
+        save(state.lastId,prior);
+        continue;
+      }
+      if (result.status === 'busy' || result.status === 'duplicate') {
+        // A 12-second claim only means another tab started the lookup.
+        // On an interrupted reload the same row must still be readable later.
+        phoneIssue(health,'busy');
+        save(state.lastId,attempts ? prior : undefined);
+        return 'busy';
+      }
+      if (result.status === 'failed') {
+        const exhausted = attempts >= PHONE_RETRY_DELAYS.length;
+        phoneIssue(health,exhausted?'exhausted':'lookup');
+        save(state.lastId,{id:row.id,attempts:attempts+1,next:exhausted ? 0 : now()+PHONE_RETRY_DELAYS[attempts]});
+        return 'failed';
+      }
+      if (result.status !== 'handled') return 'stale';
+      health.handledAt = now();
+      health.waiting = false;
+      // The completed lookup belongs to an older successful read. It says
+      // nothing about a later failed attempt to check for a newer call.
+      if (job.queueFailure) Object.assign(health,job.queueFailure);
+      save(latestId);
+      const verification = markIPnordicVerified(email,eventId);
+      publishPhoneCard(result,row,verification);
+      const earlier = pending.filter(item=>item.id<row.id && item.id !== prior?.id);
+      return { earlier };
+    }
+    if (prior?.id > latestId && !pending.length) save(state.lastId,prior);
+    else save(latestId);
+    return 'empty';
+  }
+
+  // Only consecutive full queue and account timeouts in one clock session qualify.
+  // The next actual poll consumes the marker, even when it fails for another reason.
+  let priorPhoneQueueTimeout = null;
+  async function pollIncomingCalls(recover) {
+    const generation = getLeadershipGeneration();
+    if (generation && incomingCallPollInFlight && outstandingPhoneLookup) return checkNewerPhoneRows();
+    if (!generation || incomingCallPollInFlight) {
+      diagnostics.spSkip?.('queue',incomingCallPollInFlight ? 'inflight' : 'follower');
       diagnostics.record('phone','skip',{outcome:incomingCallPollInFlight ? 'inflight' : 'follower'});
       return;
     }
+    const previous = priorPhoneQueueTimeout;
+    priorPhoneQueueTimeout = null;
+    // A server pause on the queue must not turn every tick into another account request.
+    // The usual next tick revalidates the account after a failed read.
+    for (const step of ['queue','account']) {
+      if (diagnostics.spWait?.(step)>0) {
+        diagnostics.spSkip?.(step,'retryAfter');
+        return;
+      }
+    }
     incomingCallPollInFlight = true;
-    const finishDiagnostic = diagnostics.begin('phone', 5000, 'operation');
+    const checkId = diagnostics.nextCheck();
+    const finishDiagnostic = diagnostics.begin('phone',5000,'operation',{checkId});
     let pollError = null;
     let account = null;
+    let readingQueue = false;
+    const identity = incomingCallIdentityRequest;
+    const priorAccount = incomingCallUserEmail;
+    const started = now();
+    let followup;
     try {
-      const email = await getIncomingCallUserEmail();
+      const email = await getIncomingCallUserEmail(false,checkId);
       account = getIncomingCallAccount();
-      if (email !== account.email || !isIncomingCallAccountCurrent(account)) return;
-      const rows = await fetchIncomingCallQueueItems(email);
-      if (!isLeader() || !isIncomingCallAccountCurrent(account)) return;
-      paintIPnordicSetupStatus('ready');
-
-      await withCrossTabProcessLock('incoming-call-queue', async () => {
-        if (!isLeader() || !isIncomingCallAccountCurrent(account)) return;
-        const state = ensureIncomingCallQueueState(email);
-        const latestId = rows.reduce((highest, row) => Math.max(highest, row.id), state.lastId);
-        const pending = selectPendingIncomingCallRows(rows, state);
-        diagnostics.record('phone','snapshot',{outcome:state.ready ? 'ok' : 'baseline',count:rows.length,pending:pending.length}, pending.length > 0);
-
-        for (const row of pending) {
-          const result = await handleIncomingCall(row.phone, 'sharepoint:' + row.id, { queueTagged: row.queueTagged, account });
-          if (!isLeader() || !isIncomingCallAccountCurrent(account) || result?.status === 'stale') return;
-          if (result?.status === 'failed') throw new Error('TP_CALL_LOOKUP_FAILED');
-          if (result?.status === 'handled') markIPnordicVerified(email, 'sharepoint:' + row.id);
-          saveJson(INCOMING_CALL_QUEUE_STATE_KEY, { ...state, lastId: row.id, ready: true });
-        }
-        saveJson(INCOMING_CALL_QUEUE_STATE_KEY, {
-          lastId: latestId,
-          initializedAt: state.initializedAt,
-          ready: true,
-          email
-        });
-      });
+      if (email !== account.email || !isIncomingCallAccountCurrent(account) || !isCurrentLeadership(generation)) return;
+      const current = () => isCurrentLeadership(generation) && isIncomingCallAccountCurrent(account);
+      readingQueue = true;
+      const rows = await phoneBatch(email,current,checkId);
+      readingQueue = false;
+      if (!current()) return;
+      const result = await withCrossTabProcessLock('incoming-call-queue',()=>processPhoneRows(rows,account,generation,started,checkId));
+      if (result?.earlier?.length) followup = () => earlierPhoneAlerts(result.earlier,current,checkId);
+      if (!current() || result==='stale') return;
+      if (!result) recordQueueFailure(email,'busy');
+      if (result==='failed') pollError = new Error('TP_CALL_LOOKUP_FAILED');
+      paintIPnordicSetupStatus(pollError ? 'error' : 'ready');
     } catch (error) {
-      if ((account && !isIncomingCallAccountCurrent(account)) || error?.message === 'TP_CALL_ACCOUNT_CHANGED'
-        || error?.message === 'TP_CALL_IDENTITY_SUPERSEDED') return;
+      if (!isCurrentLeadership(generation) || (account && !isIncomingCallAccountCurrent(account)) ||
+        error?.message === 'TP_CALL_ACCOUNT_CHANGED' || error?.message === 'TP_CALL_IDENTITY_SUPERSEDED') return;
       pollError = error;
       incomingCallUserEmailCheckedAt = 0;
+      recordQueueFailure(account?.email || priorAccount,isIncomingCallLoginError(error)?'login':'queue',temporaryReadError(error));
       if (isIncomingCallLoginError(error)) {
         if (account) clearIncomingCallAccess(++incomingCallIdentityRequest);
         notifyIncomingCallQueueError(error);
       } else {
-        paintIPnordicSetupStatus('error');
+        paintIPnordicSetupStatus(temporaryReadError(error) ? 'delayed' : 'error');
+      }
+      if (typeof recover==='function' && error?.message==='Timeout' && !error.status &&
+          now()-started >= FETCH_TIMEOUT_MS-50) {
+        if (readingQueue) {
+          priorPhoneQueueTimeout = {recover,account,generation,identity:incomingCallIdentityRequest,at:now()};
+        } else if (!account && previous?.recover===recover && previous.generation===generation &&
+            previous.identity===identity && started>=previous.at && started-previous.at<=TP_CALL_QUEUE.pollMs) {
+          // A manual account check, even for the same address, invalidates the shortcut.
+          recover(() => !incomingCallPollInFlight && isCurrentLeadership(generation) &&
+            isIncomingCallAccountCurrent(previous.account) && incomingCallIdentityRequest===identity+1 &&
+            !diagnostics.spWait?.('queue') && !diagnostics.spWait?.('account'));
+        }
       }
     } finally {
       incomingCallPollInFlight = false;
       finishDiagnostic(pollError);
     }
+    // Never hold the leader's queue lock or the poll guard for an earlier
+    // desktop alert. A later poll can deliver new work while these resolve.
+    if (followup) await followup();
   }
-
   const TOAST_EVENT_TTL_MS = 30000;
   let toastCleanupTimer = null, toastBroadcastInitialized = false;
 
@@ -4226,24 +5232,35 @@
     if (status) {
       status.textContent = statusText || (enabled ? 'til' : 'fra');
       status.style.color = color || (enabled ? '#0a7a35' : '#a33');
+      if (statusText === 'forsinket') {
+        status.dataset.delayed = 'true';
+        status.title = 'Forsinket · prøver igen';
+      } else {
+        status.removeAttribute('data-delayed');
+        status.removeAttribute('title');
+      }
     }
     if (loginLink) loginLink.style.display = showLogin ? 'inline' : 'none';
+    const drift = document.querySelector('dialog[open] .tpDriftChannel#tpDriftMail');
+    if (drift) paintDriftMail(drift);
   }
 
   function paintSharedMailStatus() {
     const enabled = getLocalMailPushEnabled();
     const state = loadJson(MAIL_STATUS_KEY, {});
-    const stale = enabled && (!state.checkedAt || now() - state.checkedAt > TP_MAIL_PUSH.pollMs * 3);
+    const stale = enabled && (!state.checkedAt || state.checkedAt > now() || now() - state.checkedAt > TP_MAIL_PUSH.pollMs * 3);
     paintMailPushUI(enabled, !enabled ? 'fra' : stale ? 'afventer synk…' : state.statusText,
-      stale ? '#888' : state.color, enabled && state.showLogin);
+      stale ? '#888' : state.color, enabled && !stale && state.issue === 'login');
   }
 
-  function publishMailStatus(enabled, error = false, written = false) {
+  function publishMailStatus(enabled, error = null, written = false) {
     const previous = loadJson(MAIL_STATUS_KEY, {});
+    const issue = !error ? '' : isIncomingCallLoginError(error) ? 'login' : temporaryReadError(error) ? 'delayed' : 'failed';
     const state = {
-      statusText: error ? 'fejl' : enabled ? 'til' : 'fra',
-      color: error ? '#a33' : enabled ? '#0a7a35' : '#a33',
-      showLogin: error, checkedAt: now(),
+      issue, confirmed:enabled && !written && !issue,
+      statusText: issue === 'delayed' ? 'forsinket' : issue ? 'fejl' : enabled ? 'til' : 'fra',
+      color: issue === 'delayed' ? '#915600' : issue ? '#a33' : enabled ? '#0a7a35' : '#a33',
+      showLogin: issue === 'login', checkedAt: now(),
       writtenAt: written ? now() : previous.writtenAt || 0
     };
     saveJson(MAIL_STATUS_KEY, state);
@@ -4300,15 +5317,23 @@
     return [...unique.values()];
   }
 
-  async function getMailPushSetting() {
+  async function getMailPushSetting(checkId = diagnostics.nextCheck(), manual = false) {
     const filter = encodeURIComponent("Title eq '" + odataQuote(TP_MAIL_PUSH.itemTitle) + "'");
     const response = await gmRequest({
+      spAuto:true, spManual:manual, trace:{step:'mail',checkId},
       url: spListBaseUrl() + '/items?$select=Id,Enabled,SetupData&$filter=' + filter + '&$top=2',
       headers: { 'Accept': 'application/json;odata=nometadata' }
     });
-    const json = JSON.parse(response.responseText || '{}');
-    const rows = json.value || json?.d?.results || [];
-    if (rows.length !== 1 || rows[0].Enabled !== true || typeof rows[0].SetupData !== 'string') {
+    const json = readPhoneSharePointJson(response);
+    // Both supported OData envelopes must describe exactly one complete row.
+    // Never use a partial page to advance the personal mail cursor.
+    const rows = json?.value ?? json?.d?.results;
+    const incomplete = [json, json?.d].some(page => page && (
+      ['@odata.nextLink','odata.nextLink','__next'].some(key => Object.hasOwn(page,key)) ||
+      ['@odata.count','odata.count','__count'].some(key => Object.hasOwn(page,key) && ![1,'1'].includes(page[key]))
+    ));
+    if (response.status !== 200 || incomplete || (Object.hasOwn(json,'value') && Object.hasOwn(json,'d'))
+        || !Array.isArray(rows) || rows.length !== 1 || rows[0]?.Enabled !== true || typeof rows[0].SetupData !== 'string') {
       throw new Error('Individuel mailoversigt er ikke klar');
     }
     return { events: parseMailFeed(rows[0].SetupData) };
@@ -4316,6 +5341,8 @@
 
   function setMailPushSetting(enabled) {
     // This preference never changes the shared mail flow or another colleague's setting.
+    cancelPendingMailRead();
+    tpMailRefreshGeneration += 1;
     setLocalMailPushEnabled(enabled);
     localStorage.removeItem(MAIL_FEED_STATE_KEY);
     publishMailStatus(enabled, false, true);
@@ -4342,10 +5369,107 @@
     }));
   }
 
-  async function refreshMailPushSetting() {
+  // A new recipient needs an immediate silent baseline. A warm feed can give
+  // the phone a head start, but never wait indefinitely for a slow queue.
+  let pendingMailRead = null;
+  function cancelPendingMailRead() {
+    if (!pendingMailRead) return;
+    clearTimeout(pendingMailRead.timer);
+    pendingMailRead = null;
+  }
+  function mailDelayCurrent(job) {
+    return isCurrentLeadership(job.leadership) && job.recipient===pushRecipientId() &&
+      job.epoch===(loadJson(MAIL_STATUS_KEY,{}).writtenAt || 0);
+  }
+  function releaseMailRead(job,reason) {
+    if (pendingMailRead !== job) return;
+    cancelPendingMailRead();
+    runtimeGuard.run('mail',()=>{
+      if (!mailDelayCurrent(job)) return;
+      const elapsed = now() - job.start;
+      if (elapsed>=0 && elapsed<=3600000) diagnostics.mailDelay?.(reason,elapsed);
+      if (diagnostics.spWait?.('mail')>0) {
+        diagnostics.spSkip?.('mail','retryAfter');
+        paintSharedMailStatus();
+        return;
+      }
+      return refreshMailPushSetting(job.manual);
+    });
+  }
+  function flushDueMailRead() {
+    // A throttled hidden timer may not run at all before the next heartbeat.
+    const job = pendingMailRead;
+    if (job && document.hidden && now()-job.start>=1000) releaseMailRead(job,'overdue');
+  }
+  function phoneQueueReadFinished() {
+    // Only the exceptional delay belongs to this queue GET. A normal startup
+    // still keeps its original spacing even when the phone answers at once.
+    if (pendingMailRead?.queueStart) releaseMailRead(pendingMailRead,'released');
+  }
+  function scheduleMailRead(reason='routine') {
+    if (tpMailRefreshInFlight) { diagnostics.spSkip?.('mail','inflight'); return; }
+    if (!getLocalMailPushEnabled()) { paintSharedMailStatus(); return; }
+    const leadership = getLeadershipGeneration();
+    if (!leadership) { diagnostics.spSkip?.('mail','follower'); paintSharedMailStatus(); return; }
+    if (pendingMailRead && !mailDelayCurrent(pendingMailRead)) cancelPendingMailRead();
+    if (pendingMailRead) {
+      const job = pendingMailRead;
+      if (now() >= job.due || (document.hidden && now()-job.checkedAt>=45000)) {
+        releaseMailRead(job,['visible','online','resume'].includes(reason)?'resume':'overdue');
+      } else diagnostics.spSkip?.('mail','pending');
+      return;
+    }
+    if (diagnostics.spWait?.('mail')>0) {
+      diagnostics.spSkip?.('mail','retryAfter');
+      paintSharedMailStatus();
+      return;
+    }
+    // A preference changed in another tab is still a manual activation.
+    // Keep Retry-After protection, but never switch transport for that read.
+    const manual = reason==='setting';
+    if (incomingCallPollInFlight) {
+      const feed = loadJson(MAIL_FEED_STATE_KEY, null);
+      const epoch = loadJson(MAIL_STATUS_KEY, {})?.writtenAt || 0;
+      const start = now(), age = start - feed?.checkedAt;
+      if (document.hidden && age>=45000) return refreshMailPushSetting(manual);
+      // Keep the entire request deadline clear of the silent-baseline threshold.
+      if (feed?.checkedAt && age>=0 && age < MAIL_MAX_AGE_MS - FETCH_TIMEOUT_MS - 1000 &&
+          feed.epoch === epoch && feed.recipient === pushRecipientId()) {
+        const queue = reason==='routine' && !document.hidden && age < MAIL_MAX_AGE_MS - FETCH_TIMEOUT_MS - 3000
+          ? getPhoneQueueStartedAt() : 0;
+        const queueStart = queue>0 && start-queue>=3000 ? queue : 0;
+        // A 7.5 s old queue GET usually reaches its deadline just after the
+        // normal 3 s limit. Bridge only that gap for a recently confirmed feed.
+        // The 2.5 s phase, stale feeds and non-routine reads keep their timing.
+        const remaining = queueStart ? FETCH_TIMEOUT_MS - (start-queueStart) : 0;
+        const nearDeadline = age<45000 && remaining>3000 && remaining<=5000 &&
+          age < MAIL_MAX_AGE_MS - FETCH_TIMEOUT_MS - 5000;
+        const job = pendingMailRead = {start,checkedAt:feed.checkedAt,queueStart,leadership,manual,
+          epoch,recipient:feed.recipient,due:start+500,timer:null};
+        const began = performance.now();
+        function check() {
+          if (pendingMailRead !== job) return;
+          const elapsed = Math.max(now()-start,performance.now()-began);
+          const extend = queueStart && !document.hidden && getPhoneQueueStartedAt()===queueStart;
+          // Recheck visibility and the very same GET at the original limit.
+          const limit = !extend ? 1000 : nearDeadline && elapsed>=3000 ? 5000 : 3000;
+          if (incomingCallPollInFlight && elapsed<limit) {
+            job.due = start+limit;
+            job.timer = setTimeout(check,limit-elapsed);
+          } else releaseMailRead(job,elapsed>limit+1000?'overdue':extend?'limit':'normal');
+        }
+        job.timer = setTimeout(check,500);
+        return;
+      }
+    }
+    return refreshMailPushSetting(manual);
+  }
+
+  async function refreshMailPushSetting(manual = false) {
     if (tpMailRefreshInFlight || !document.getElementById('tpEnableMail')) return;
     if (!getLocalMailPushEnabled()) { paintSharedMailStatus(); return; }
-    if (!isLeader()) { paintSharedMailStatus(); return; }
+    const leadership = getLeadershipGeneration();
+    if (!leadership) { paintSharedMailStatus(); return; }
     const generation = tpMailRefreshGeneration;
     const epoch = loadJson(MAIL_STATUS_KEY, {}).writtenAt || 0;
     const recipient = pushRecipientId();
@@ -4353,27 +5477,30 @@
       paintMailPushUI(true, 'mangler nøgle', '#a33');
       return;
     }
+    const checkId = diagnostics.nextCheck();
     tpMailRefreshInFlight = true;
     try {
       await withCrossTabProcessLock('mail-state', async () => {
-        const current = () => isLeader() && getLocalMailPushEnabled()
+        const current = () => isCurrentLeadership(leadership) && getLocalMailPushEnabled()
           && generation === tpMailRefreshGeneration && recipient === pushRecipientId()
           && epoch === (loadJson(MAIL_STATUS_KEY, {}).writtenAt || 0);
         if (!current()) return;
         try {
-          const setting = await getMailPushSetting();
+          const setting = await getMailPushSetting(checkId,manual);
           if (!current()) return;
           processMailFeed(setting.events, recipient, epoch);
           publishMailStatus(true);
+          diagnostics.spConfirmed?.('mail',checkId);
+          diagnostics.record('mail','snapshot',{checkId,outcome:'ok'});
         } catch (error) {
           if (!current()) return;
-          diagnostics.record('mail','error',{outcome:diagnostics.errorKind(error)},true);
+          diagnostics.record('mail','error',{checkId,outcome:diagnostics.errorKind(error)},true);
           console.warn('[TP][MAIL] Kunne ikke læse mailoversigt');
-          publishMailStatus(true, true);
+          publishMailStatus(true, error);
         }
       });
     } catch (error) {
-      diagnostics.record('mail','error',{outcome:diagnostics.errorKind(error)},true);
+      diagnostics.record('mail','error',{checkId,outcome:diagnostics.errorKind(error)},true);
       paintSharedMailStatus();
     } finally {
       tpMailRefreshInFlight = false;
@@ -4388,23 +5515,23 @@
     paintSharedMailStatus();
     window.addEventListener('storage', event => {
       if (event.key === TP_MAIL_PUSH.key) {
+        cancelPendingMailRead();
         tpMailRefreshGeneration += 1;
         paintSharedMailStatus();
-        void refreshMailPushSetting();
+        void scheduleMailRead('setting');
       } else if (event.key === MAIL_STATUS_KEY) paintSharedMailStatus();
     });
     checkbox.addEventListener('change', () => {
-      tpMailRefreshGeneration += 1;
       setMailPushSetting(checkbox.checked);
-      void refreshMailPushSetting();
+      void refreshMailPushSetting(true);
     });
-    void refreshMailPushSetting();
-    if (!tpMailPushTimer) tpMailPushTimer = setInterval(refreshMailPushSetting, TP_MAIL_PUSH.pollMs);
+    // startPolling owns automatic startup and repeats, including tab takeover.
   }
 
   const ipnordicGuideConfigs = new WeakMap();
 
   function resetIPnordicGuideTest(backdrop) {
+    clearTimeout(backdrop._tpHistoryExpiry);
     if (backdrop._tpTestTimer) clearInterval(backdrop._tpTestTimer);
     backdrop._tpTestTimer = null;
     backdrop._tpTestStartedAt = 0;
@@ -4642,6 +5769,7 @@
         </footer>
       </section>
     `;
+    backdrop.querySelector('#tpIPnordicGuideHeader').prepend(settingsIcon('phone'));
     document.body.appendChild(backdrop);
 
     const close = () => {
@@ -4704,6 +5832,7 @@
       const testState = backdrop.querySelector('#tpIPnordicTestState');
       const testText = backdrop.querySelector('#tpIPnordicTestText');
       testButton.disabled = true;
+      clearTimeout(backdrop._tpHistoryExpiry);
       testText.textContent = 'Kontrollerer din Microsoft 365-konto…';
       try {
         await getIncomingCallUserEmail(true);
@@ -4782,9 +5911,21 @@
       const config = await getIPnordicSetupConfig(true);
       if (backdrop.hidden || backdrop._tpOpening !== opening || !isIncomingCallAccountCurrent(account)) return;
       const verification = getIPnordicVerification();
-      if (verification?.email === email) {
-        testState.dataset.state = 'success';
-        testState.textContent = 'Klar';
+      if (verification?.email === email && verification.verifiedAt <= now()) {
+        const health = getPhoneHealth(email);
+        const recent = !health.waiting && phoneStatusFresh(verification.verifiedAt) &&
+          (!health.checkedAt || phoneStatusFresh(health.checkedAt));
+        // Only a call received during an active test earns a green test result.
+        testState.dataset.state = 'history';
+        testState.textContent = recent ? 'Klar' : 'Tidligere bekræftet';
+        if (recent) {
+          const last = Math.min(verification.verifiedAt, health.checkedAt || Infinity);
+          backdrop._tpHistoryExpiry = setTimeout(() => {
+            if (backdrop._tpOpening === opening && testState.dataset.state === 'history') {
+              testState.textContent = 'Tidligere bekræftet';
+            }
+          }, Math.max(1, last + TP_CALL_QUEUE.pollMs * 3 + 1 - now()));
+        }
         testText.textContent = 'Senest bekræftet ' + new Date(verification.verifiedAt).toLocaleString('da-DK', {
           dateStyle: 'short', timeStyle: 'short'
         }) + '.';
@@ -4810,7 +5951,9 @@
     button.dataset.tpReady = '1';
     button.addEventListener('click', openIPnordicSetupGuide);
     globalThis.addEventListener('storage', event => {
-      if (event.key === TP_IPNORDIC_SETUP.verifiedKey) paintIPnordicSetupStatus('ready');
+      if (event.key === TP_IPNORDIC_SETUP.verifiedKey || event.key === PHONE_HEALTH_KEY || event.key === null) {
+        paintIPnordicSetupStatus('ready');
+      }
     });
     paintIPnordicSetupStatus('idle');
   }
@@ -4847,9 +5990,11 @@
     return HANDOVER_CARRY_READERS[index] || null;
   }
   // All offsets count UTF-16 code units, as in textarea.selectionStart and String.slice.
+  let handoverWorkDayFormatter;
   function handoverWorkDate(time) {
     // At 00:xx Copenhagen is still on the previous handover. Calendar statistics stay independent.
-    return new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Copenhagen'}).format(new Date(time).getTime()-3600000);
+    handoverWorkDayFormatter ??= new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Copenhagen'});
+    return handoverWorkDayFormatter.format(new Date(time).getTime()-3600000);
   }
 
   // The validated day lists parents before replies. Propagate completion down
@@ -4915,8 +6060,9 @@
     const readers = HANDOVER_CARRY_READERS;
     // The historical index contains IDs, reader receipts, deadlines and stops, never note or mail text.
     // Each use requires fresh accessible row metadata. Active text always comes from a current read.
+    const historyBodyLimit=50, historyHeadLimit=250, historyIndexLimit=1024;
     const carryIndex=new Map();
-    let entityType;
+    let entityType, sparseFilters=true;
 
     function failure(code) {
       const messages = {
@@ -5126,22 +6272,26 @@
         closedBy: closed ? day.delivery.requestedBy : null };
     }
 
-    function json(response) {
-      try { return JSON.parse(response.responseText).d; }
+    function json(response,exact=false) {
+      let payload;
+      try { payload=JSON.parse(response.responseText); }
       catch (_) { throw failure('HANDOVER_INVALID'); }
+      requireValid(payload && (!exact || (Object.hasOwn(payload,'d') && Object.keys(payload).length===1)));
+      return payload.d;
     }
 
     function accessError(error) {
       return error?.status === 401 || error?.status === 403 ? failure('HANDOVER_ACCESS') : error;
     }
 
-    async function read(url) {
-      try { return await request({ url, headers: { Accept: accept, 'Cache-Control': 'no-cache', Pragma: 'no-cache' } }); }
+    async function read(url,badge=false,step='handover') {
+      const trace=badge?{spStep:'badge',spAuto:true}:{spStep:step};
+      try { return await request({ url, ...trace, headers: { Accept: accept, 'Cache-Control': 'no-cache', Pragma: 'no-cache' } }); }
       catch (error) { throw accessError(error); }
     }
 
-    async function identity() {
-      const response = await read(web + '/currentuser?$select=Id,Title,PrincipalType,LoginName');
+    async function identity(badge=false) {
+      const response = await read(web + '/currentuser?$select=Id,Title,PrincipalType,LoginName',badge,'handoverAccount');
       const user = json(response);
       const serverDate = /^Date:[ \t]*([^\r\n]+)/im.exec(response.responseHeaders || '');
       requireValid(user && positiveId(user.Id) && validText(user.Title, 255)
@@ -5166,11 +6316,27 @@
       entityType = type;
     }
 
-    async function query(filter, count, metadataOnly=false) {
+    async function query(filter, count, {metadataOnly=false,progress=null,badge=false,exact=false}={}) {
       const params = '/items?$select=Id,Title'+(metadataOnly?'':',Notat')+'&$orderby=Title%20desc&$top=' + count
         + (filter ? '&$filter=' + encodeURIComponent(filter) : '');
-      const page = json(await read(list + params));
-      requireValid(page && Array.isArray(page.results) && page.results.length <= count && (!page.__next || page.results.length === count));
+      const response=await read(list + params,badge);
+      requireValid(exact ? response.status===200 : response.status!==206);
+      const page=json(response,exact);
+      requireValid(page && Array.isArray(page.results) && page.results.length<=count);
+      if (exact) {
+        // A disjunction over unique row IDs cannot legitimately continue, even at $top.
+        requireValid(page.results.length===count &&
+          ['value','__next','odata.nextLink','@odata.nextLink'].every(key=>!Object.hasOwn(page,key)) &&
+          ['__count','odata.count','@odata.count'].every(key=>!Object.hasOwn(page,key) ||
+            page[key]===count || page[key]===String(count)));
+      } else if (progress) {
+        const size=page.results.length;
+        const total=page.__count===undefined?size:Number(page.__count);
+        requireValid((page.__count===undefined || /^\d+$/.test(String(page.__count))) &&
+          Number.isSafeInteger(total) && total>=size);
+        progress.remaining=Math.max(0,progress.remaining-size,total-size,page.__next?1:0);
+        requireValid(!progress.remaining || size>=historyBodyLimit);
+      } else requireValid(!page.__next || page.results.length===count);
       return page.results.map(item => {
         const etag = item?.__metadata?.etag;
         requireValid(item && positiveId(item.Id) && validDate(item.Title) && typeof etag === 'string' && /^(?:W\/)?"[^"\r\n]+"$/.test(etag));
@@ -5182,9 +6348,9 @@
       });
     }
 
-    async function rawDay(date) {
+    async function rawDay(date,badge=false) {
       requireValid(validDate(date));
-      const rows = await query("Title eq '" + date + "'", 2);
+      const rows = await query("Title eq '" + date + "'", 2, {badge});
       requireValid(rows.length <= 1 && (!rows[0] || rows[0].document.date === date));
       return rows[0] || { id: null, etag: null, document: empty(date) };
     }
@@ -5229,60 +6395,133 @@
         seen:change.seen.map(({id,reader,byId,extra,six,keepUntilRemoved,forEdit})=>({id,reader,byId,extra,six,keepUntilRemoved,forEdit}))
       };
       carryIndex.delete(head.id);
-      if (carryIndex.size>=1024) carryIndex.delete(carryIndex.keys().next().value);
+      if (carryIndex.size>=historyIndexLimit) {
+        // A newly created working day should displace an old one, not yesterday.
+        let oldest;
+        for (const item of carryIndex.values()) if (!oldest || item.date<oldest.date) oldest=item;
+        carryIndex.delete(oldest.id);
+      }
       carryIndex.set(head.id,{...head,expires:Date.now()+30*60*1000,entries});
     }
 
-    async function readCarryPage(before,history) {
+    // Check access and revisions on every scan. Only the small metadata rows are read
+    // in larger pages. Keep the existing 50-row limit on full documents.
+    async function readCarryPage({before,offset,remaining:promised},history,badge) {
       const filter="Title lt '"+before+"'";
-      for (let attempt=0;attempt<2;attempt++) {
-        const heads=await query(filter,50,true);
+      attempts: for (let attempt=0;attempt<2;attempt++) {
+        const progress={remaining:promised};
+        const heads=await query(filter,historyHeadLimit,{metadataOnly:true,progress,badge});
+        const ids=new Set();
         let last=before;
-        for (const h of heads) {requireValid(h.date<last);last=h.date;}
-        const cached=new Map(),remaining=[];
-        for (const head of heads) {
-          const item=carryIndex.get(head.id);
-          if (item?.date===head.date && item.etag===head.etag && item.expires>Date.now()) cached.set(head.id,item.entries);
-          else remaining.push(head);
+        for (const h of heads) {
+          requireValid(h.date<last && !ids.has(h.id));
+          ids.add(h.id);last=h.date;
         }
-        const next=heads.length===50?last:null;
-        const sparse=remaining.length<=3 && remaining.length<heads.length;
-        if (remaining.length) {
-          const expected=sparse?remaining:heads;
-          const page=sparse?await Promise.all(remaining.map(h=>rawDay(h.date))):await query(filter,50);
-          if (page.length!==expected.length || page.some((item,i)=>item.id!==expected[i].id ||
-            item.etag!==expected[i].etag || item.document.date!==expected[i].date)) continue;
-          for (const [i,row] of page.entries()) {
-            const change=carryChanges(row.document);indexCarryRow(expected[i],change);
-            cached.set(row.id,change);
+        const changes=[];
+        for (let start=0;start<heads.length;start+=historyBodyLimit) {
+          const block=heads.slice(start,start+historyBodyLimit);
+          const cached=new Map(),remaining=[];
+          for (const head of block) {
+            const item=carryIndex.get(head.id);
+            if (item?.date===head.date && item.etag===head.etag && item.expires>Date.now()) cached.set(head.id,item.entries);
+            else remaining.push(head);
+          }
+          if (remaining.length) {
+            const sparse=remaining.length<=3 && remaining.length<block.length;
+            const expected=sparse?remaining:block;
+            const upper=start?heads[start-1].date:before;
+            const page=sparse?await Promise.all(remaining.map(h=>rawDay(h.date,badge)))
+              :await query("Title lt '"+upper+"'",heads.length>=historyBodyLimit?block.length:historyBodyLimit,{badge});
+            if (page.length!==expected.length || page.some((item,i)=>item.id!==expected[i].id ||
+              item.etag!==expected[i].etag || item.document.date!==expected[i].date)) continue attempts;
+            for (const [i,row] of page.entries()) {
+              const change=carryChanges(row.document);
+              // A long scan must not evict its own beginning. Older rows still
+              // participate in this read, with no text retained in the index.
+              const position=offset+start+(sparse?block.indexOf(expected[i]):i);
+              if (position<historyIndexLimit) indexCarryRow(expected[i],change);
+              cached.set(row.id,change);
+            }
+          }
+          for (const [i,{id,date,etag}] of block.entries()) {
+            const change=cached.get(id);
+            if (change.notes.length || change.removed.length || change.seen.length || change.tasks.length) {
+              const upper=(start+i)?heads[start+i-1].date:before;
+              changes.push({...change,id,date,etag,upper});
+            }
           }
         }
-        for (const {id,date,etag} of heads) {
-          const change=cached.get(id);
-          if (change.notes.length || change.removed.length || change.seen.length || change.tasks.length) history.push({...change,id,date,etag});
-        }
-        return next;
+        // A server-side cap can be smaller than the requested 250, even
+        // without a continuation link. Retain the original 50-row end check.
+        history.push(...changes);
+        return {before:heads.length>=historyBodyLimit?last:null,offset:offset+heads.length,remaining:progress.remaining};
       }
       throw failure('HANDOVER_CONFLICT');
     }
 
-    async function readActiveText(active,history,taskSources,tasks) {
+    function activeBatches(sources) {
+      const batches=[];
+      for (const source of sources) {
+        const batch=batches[batches.length-1];
+        if (batch && batch.length<8 && (sparseFilters || batch[batch.length-1].date===source.upper)) batch.push(source);
+        else batches.push([source]);
+      }
+      return batches;
+    }
+
+    async function readActiveBatch(batch,badge) {
+      let rows;
+      if (batch.length===1) rows=[await rawDay(batch[0].date,badge)];
+      else if (batch.every((h,i)=>!i || batch[i-1].date===h.upper)) {
+        rows=await query("Title lt '"+batch[0].upper+"'",batch.length,{badge});
+      } else {
+        // Only positive integer IDs from freshly verified metadata enter the filter.
+        const filter=batch.map(h=>'Id eq '+h.id).join(' or ');
+        try { rows=await query(filter,batch.length,{badge,exact:true}); }
+        catch (error) {
+          // A rejected filter is retried using the original reads for this store.
+          // Never retry on denied access, throttling, timeout or a malformed page.
+          if (error?.status!==400 && error?.status!==414) throw error;
+          sparseFilters=false;
+          return null;
+        }
+      }
+      if (rows.length!==batch.length || rows.some((row,j)=>row.id!==batch[j].id ||
+        row.etag!==batch[j].etag || row.document.date!==batch[j].date)) throw failure('HANDOVER_CONFLICT');
+      return rows;
+    }
+
+    async function readActiveText(active,history,taskSources,tasks,badge=false) {
       const dates=new Set();
       for (const note of active.values()) if (note.text===undefined) dates.add(note.editedOn||note.carryFrom);
       for (const [id,date] of taskSources) if (active.has(id) && !tasks.has(id)) dates.add(date);
-      const sources=history.filter(change=>dates.has(change.date));
-      for (let i=0;i<sources.length;i+=4) {
-        await Promise.all(sources.slice(i,i+4).map(async source=>{
-          const row=await rawDay(source.date);
-          if (row.id!==source.id || row.etag!==source.etag) throw failure('HANDOVER_CONFLICT');
-          for (const {id,task} of row.document.taskChanges || []) {
-            if (taskSources.get(id)===source.date && active.has(id)) tasks.set(id,task);
+      // Restore descending Title order across independently verified metadata pages.
+      const sources=[];
+      for (let i=history.length-1;i>=0;i--) {
+        const source=history[i];
+        if (dates.has(source.date)) sources.push(source);
+      }
+      requireValid(new Set(sources.map(h=>h.id)).size===sources.length);
+      let batches=activeBatches(sources);
+      while (batches.length) {
+        const wave=batches.splice(0,4);
+        const pages=await Promise.all(wave.map(batch=>readActiveBatch(batch,badge)));
+        const rejected=[];
+        for (const [j,rows] of pages.entries()) {
+          if (!rows) {rejected.push(...wave[j]);continue;}
+          for (const row of rows) {
+            const date=row.document.date;
+            for (const {id,task} of row.document.taskChanges || []) {
+              if (taskSources.get(id)===date && active.has(id)) tasks.set(id,task);
+            }
+            for (const note of carryChanges(row.document).notes) {
+              const entry=active.get(note.id);
+              if ((entry?.editedOn||entry?.carryFrom)===date && entry.text===undefined) active.set(note.id,note);
+            }
           }
-          for (const note of carryChanges(row.document).notes) {
-            const entry=active.get(note.id);
-            if ((entry?.editedOn||entry?.carryFrom)===source.date && entry.text===undefined) active.set(note.id,note);
-          }
-        }));
+        }
+        // Reschedule only rejected and pending groups, still at most four requests at a time.
+        if (rejected.length) batches=activeBatches(rejected.concat(batches.flat()));
       }
       for (const note of active.values()) requireValid(typeof note.text==='string');
       for (const id of taskSources.keys()) if (active.has(id)) requireValid(tasks.has(id));
@@ -5304,11 +6543,14 @@
     // Older notes can be credited only with an exact pinned match, without
     // fabricating a click, replacing an existing receipt or writing on read.
     async function creditAuthors(notes,slots) {
+      const verified=new Map();
       for (const n of notes) {
         if (!n.carryForward || !n.author) continue;
         const series=slots.get(n.id) || new Map();
         if ([...series.values()].some(a=>a.byId===n.authorId)) continue;
-        const reader=await resolveAuthor({site,author:n.author,authorId:n.authorId});
+        const key=JSON.stringify([n.authorId,n.author]);
+        if (!verified.has(key)) verified.set(key,await resolveAuthor({site,author:n.author,authorId:n.authorId}));
+        const reader=verified.get(key);
         if (!readers.includes(reader) || series.has(reader)) continue;
         series.set(reader,{byId:n.authorId,reader,six:true,keepUntilRemoved:!n.important});
         slots.set(n.id,series);
@@ -5322,14 +6564,14 @@
       const version=row=>JSON.stringify([date,userId,row?.id ?? null,row?.etag ?? null,...(includeReminders?['reminders-v2']:[])]);
       let head;
       if (previousToken!==null) {
-        const heads=await query("Title eq '"+date+"'",2,true);
+        const heads=await query("Title eq '"+date+"'",2,{metadataOnly:true,badge:true});
         requireValid(heads.length<=1 && (!heads.length || heads[0].date===date));
         head=heads[0];
         const token=version(head);
         if (token===previousToken) return {token,unchanged:true};
         if (!head && !includeReminders) return {token,ids:[]};
       }
-      const row=await rawDay(date);
+      const row=await rawDay(date,true);
       if (head && (head.id!==row.id || head.etag!==row.etag)) throw failure('HANDOVER_CONFLICT');
       const current=includeReminders ? await find(date,false,row,true) : row;
       const day=view(current), token=version(row);
@@ -5351,11 +6593,11 @@
     }
 
     async function find(date,archive=false,loaded=null,activityOnly=false) {
-      const target=loaded || await rawDay(date);
+      const target=loaded || await rawDay(date,activityOnly);
       if (target.document.state!=='open') return target;
       const history=[];
-      let before=date;
-      while (before) before=await readCarryPage(before,history);
+      let scan={before:date,offset:0,remaining:0};
+      while (scan.before) scan=await readCarryPage(scan,history,activityOnly);
       const active=new Map(), slots=new Map(), stopped=new Set();
       const tasks=new Map(),taskSources=new Map(),heldReminders=new Set();
       function applyTasks(entries,source) {
@@ -5420,7 +6662,7 @@
         // vote is the only reason their eligibility can require original text.
         const undecided=new Map([...active].filter(([id,n])=>n.important && !heldReminders.has(id) &&
           tasks.get(id)?.remindAt && slots.get(id)?.size===readers.length-1));
-        await readActiveText(undecided,history,taskSources,tasks);
+        await readActiveText(undecided,history,taskSources,tasks,true);
         for (const [id,n] of undecided) active.set(id,n);
       } else await readActiveText(active,history,taskSources,tasks);
       await creditAuthors(active.values(),slots);
@@ -5599,6 +6841,7 @@
 
     function verifyReceiptAccount(current,previous) {
       if (current.id!==previous.id || current.name!==previous.name) throw failure('HANDOVER_FORBIDDEN');
+      // Compare server workdays around digest retrieval, never replace the selected date.
       if (handoverWorkDate(current.time)!==handoverWorkDate(previous.time)) throw failure('HANDOVER_DATE');
     }
 
@@ -5638,7 +6881,7 @@
         if (input.carryForward) Object.assign(note,carryFields(date,important));
         const next = { ...day, notes: [...day.notes, note] };
         return checkedNoteChange(next,note,user);
-      },view,input.carryForward?verifyReceiptAccount:undefined);
+      },view,verifyReceiptAccount);
     }
 
     async function editNote(date,input) {
@@ -5843,7 +7086,7 @@
           ...(day.taskChanges?{taskChanges:day.taskChanges.filter(n=>!selected.has(n.id))}:{}),
           ...(day.carryEdits?{carryEdits:day.carryEdits.filter(n=>!selected.has(n.id))}:{}),
           removedNotes: [...(day.removedNotes || []), receipt] };
-      });
+      },view,verifyReceiptAccount);
     }
 
     // Only the explicit save updates this optional snapshot. Never persist a filtered
@@ -5874,7 +7117,7 @@
         const next={...row.storedDay,savedMail};
         if (JSON.stringify(next).length>55000) throw failure('HANDOVER_FULL');
         return next;
-      });
+      },view,verifyReceiptAccount);
     }
 
     async function prepareOutlook(date, input) {
@@ -5900,7 +7143,7 @@
           requestedBy: user.name, requestedAt: user.time, finishedAt: null, receipt: null };
         if (format.length) delivery.format = format;
         return { ...row.document, state: 'outlook', delivery };
-      }, (row, wrote) => ({ ...view(row), openDraft: wrote && row.document.state === 'outlook' }));
+      }, (row, wrote) => ({ ...view(row), openDraft: wrote && row.document.state === 'outlook' }),verifyReceiptAccount);
     }
 
     function finishOutlook(date, input, confirm) {
@@ -5925,15 +7168,15 @@
         }
         const cancelled = { id: input.id, byId: user.id, at: user.time };
         return { ...day, state: 'open', delivery: null, outlookCancellations: [...(day.outlookCancellations || []), cancelled] };
-      });
+      },view,verifyReceiptAccount);
     }
 
     return { async getDay(date,{archive=false}={}) { return view(await find(date,archive)); }, getLatestClosed, listDays, addNote, removeNote,
       getNoteActivity, editNote, markCarryForward, acknowledgeCarry, updateTask, saveMail, prepareOutlook,
       confirmOutlook: (date, input) => finishOutlook(date, input, true),
       cancelOutlook: (date, input) => finishOutlook(date, input, false),
-      async getCurrentUser({withCarryReader=false}={}) {
-        const user=await identity(), {id,name,initials}=user;
+      async getCurrentUser({withCarryReader=false,badge=false}={}) {
+        const user=await identity(badge), {id,name,initials}=user;
         return withCarryReader?{id,name,initials,carryReader:await currentReader(user)}:{id,name,initials};
       } };
   }
@@ -5943,6 +7186,8 @@
     const danishDay = new Intl.DateTimeFormat('sv-SE', {
       timeZone: 'Europe/Copenhagen', year: 'numeric', month: '2-digit', day: '2-digit'
     });
+    const noteDate = new Intl.DateTimeFormat('da-DK',{timeZone:'Europe/Copenhagen',day:'numeric',month:'short'});
+    const noteTime = new Intl.DateTimeFormat('da-DK',{timeZone:'Europe/Copenhagen',hour:'2-digit',minute:'2-digit'});
     const today = () => handoverWorkDate(new Date());
     const index = new URL('/index.php', ORIGIN).href;
     const bookedUrl = date => index + '?page=vis_vagter_booket_idag&dato=' + date;
@@ -6100,10 +7345,8 @@
           for (const note of group) {
             const start=lines.length, time=new Date(note.createdAt);
             if (note.author && Number.isFinite(+time)) {
-              const opts={timeZone:'Europe/Copenhagen'};
               const meta=(note.replyTo?'Opfølgning · ':'')+note.author.replace(/\s+/g,' ')+' · '+
-                time.toLocaleDateString('da-DK',{...opts,day:'numeric',month:'short'})+' kl. '+
-                time.toLocaleTimeString('da-DK',{...opts,hour:'2-digit',minute:'2-digit'});
+                noteDate.format(time)+' kl. '+noteTime.format(time);
               add(meta,false,[[0,meta.length,carried?9:1]]);
             }
             addNote(note,carried);
@@ -6136,7 +7379,7 @@
     async function readArchiveFolders() {
       const title = 'OverleveringArkivV1';
       const filter = encodeURIComponent("Title eq '" + title + "'");
-      const response = await gmRequest({url:spListBaseUrl() + '/items?$select=Title,SetupData&$filter=' + filter + '&$top=2',
+      const response = await gmRequest({spStep:'handoverMail',url:spListBaseUrl() + '/items?$select=Title,SetupData&$filter=' + filter + '&$top=2',
         headers:{Accept:'application/json;odata=nometadata','Cache-Control':'no-cache'}});
       const data = JSON.parse(response.responseText);
       const rows = data?.value ?? data?.d?.results;
@@ -6245,7 +7488,7 @@
     const status=list('TemponizerOverleveringSendStatus');
     const uuid=id=>typeof id==='string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(id);
     async function read(url) {
-      const r=await request({method:'GET',url,headers:{'Accept':'application/json;odata=nometadata','Cache-Control':'no-cache'}});
+      const r=await request({method:'GET',spStep:'handoverMail',url,headers:{'Accept':'application/json;odata=nometadata','Cache-Control':'no-cache'}});
       if(r.status!==200) throw Error();
       const json=JSON.parse(r.responseText);
       return Object.hasOwn(json,'d')?json.d:json;
@@ -6331,7 +7574,7 @@
         const queuedAt=Date.now();
         // Never retry on a timeout. Only a readback may establish that the request exists.
         try {
-          await request({method:'POST',url:queue+'/items',data,headers:{'Accept':'application/json;odata=verbose',
+          await request({method:'POST',spStep:'handoverMail',url:queue+'/items',data,headers:{'Accept':'application/json;odata=verbose',
             'Content-Type':'application/json;odata=verbose','X-RequestDigest':token}});
         } catch { /* Response may be lost after creation. */ }
         const row=await single(queue,'Arbejdsdato,MailId,AuthorId',receipt.id);
@@ -6809,7 +8052,7 @@
         if (row && !row.blocked) publish({...row,blocked:true,stamp:crypto.randomUUID(),at:0});
       } catch {}
     }
-    const identity=()=>store.getCurrentUser();
+    const identity=()=>store.getCurrentUser({badge:true});
     async function sync(checkUser=identity) {
       const ticket=version;
       try {
@@ -7175,6 +8418,8 @@
     const side=el('div',undefined,'tpHoSide'), nav = el('div',undefined,'tpHoNav'), content = el('div',undefined,'tpHoContent'), status = el('div');
     status.setAttribute('role','status');
     status.setAttribute('aria-atomic','true');
+    let setSequence=0;
+    const unsavedMail='Ugemte rettelser i denne fane.';
     function mailStatus(message,tone='info') {
       status.dataset.tone=tone;
       status.textContent=message;
@@ -7195,6 +8440,7 @@
 
     let selectedDate, day, mail, view, editor, timer, observer, saving = false, previewOpen = false;
     let generation = 0, loading = false, manual = null;
+    let lastViewRead = null;
     let ownerId=null, carryUser=null, editUserId=null, archiveEvents=false, unseen=false;
     let markedDate,markedUser,dueTimer;
     const newNotes=new Set();
@@ -7221,6 +8467,7 @@
       if (saving) return;
       popup.hidden = true;
       generation++;
+      loading=false;
       clearInterval(timer);
       clearTimeout(dueTimer);newNotes.clear();
       observer?.disconnect();
@@ -7248,11 +8495,15 @@
       if (editor) for (const node of editor.form.elements) node.disabled = disabled;
       editor?.formatting.setDisabled(disabled);
     }
-    function dateOK(value) {
-      return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) && value <= today();
+    const fullDate=new Intl.DateTimeFormat('da-DK',{weekday:'long',day:'numeric',month:'long',year:'numeric',timeZone:'UTC'});
+    const cardDate=new Intl.DateTimeFormat('da-DK',{timeZone:'Europe/Copenhagen',day:'numeric',month:'short'});
+    const cardTime=new Intl.DateTimeFormat('da-DK',{timeZone:'Europe/Copenhagen',hour:'2-digit',minute:'2-digit'});
+    const cardDay=new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Copenhagen'});
+    function dateOK(value,limit=today()) {
+      return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) && value <= limit;
     }
     function formatDate(value) {
-      return new Intl.DateTimeFormat('da-DK',{weekday:'long',day:'numeric',month:'long',year:'numeric',timeZone:'UTC'}).format(new Date(value+'T12:00:00Z'));
+      return fullDate.format(new Date(value+'T12:00:00Z'));
     }
     const accessError='Adgang til overleveringen i SharePoint blev afvist. Kontrollér, at du er logget ind i Microsoft 365 med din arbejdskonto, og at kontoen har adgang til listen.';
     const missingParent='Hændelsen findes ikke længere på dagen. Du kan stadig kopiere din tekst.';
@@ -7474,8 +8725,8 @@
       if (dirty()) direct.disabled=send.disabled=true;
       content.append(form);
     }
-    function appendDeleteNote(node, note, record) {
-      if (view!=='day' || record.state!=='open' || record.date!==today()) return;
+    function appendDeleteNote(node, note, record, renderDate) {
+      if (view!=='day' || record.state!=='open' || record.date!==renderDate) return;
       const label=note.replyTo?'Slet opfølgning':'Slet hændelse';
       const trigger=action('×',ask);
       trigger.className='tpHoDelete';trigger.dataset.noteId=note.id;
@@ -7550,7 +8801,13 @@
           day?.date!==record.date || day.state!=='open') return;
       const reader=carryUser;
       if (acknowledge && (record.date!==today() || !reader || note.carrySeen?.includes(reader.carryReader))) return;
-      controls(true);++generation;loading=false;status.textContent='';
+      controls(true);++generation;loading=false;
+      if (acknowledge) {
+        ++setSequence;
+        mailStatus('Gemmer dit Set …');
+        trigger.setAttribute('aria-busy','true');
+        trigger.textContent='Gemmer …';
+      } else status.textContent='';
       for (const control of content.querySelectorAll('button')) control.disabled=true;
       const matchesReader=entry=>entry?.id===note.id && entry.byId===reader?.id && entry.reader===reader?.carryReader;
       let receipt=null, writeError;
@@ -7575,10 +8832,18 @@
       }
       controls(false);
       if (rollToToday()) return;
+      const checking='Tjekker din kvittering …';
+      if (acknowledge) {
+        trigger.textContent='Tjekker …';
+        mailStatus(checking);
+      }
       const read=refresh(true), token=generation;
       const fresh=await read;
       if (!current(token) || !fresh || editor) return;
-      if (!status.textContent) {
+      // In split view the same status also reports edits made while waiting for SharePoint.
+      const draft=acknowledge && previewOpen && drafts.get(record.date);
+      if (!status.textContent || (acknowledge && (status.textContent===checking ||
+          (previewOpen && status.textContent===unsavedMail)))) {
         const root=fresh.notes.find(n=>n.id===note.id && !n.replyTo);
         let message=writeError?.causeCode==='HANDOVER_ACCESS'?accessError:writingError(writeError);
         if (writeError?.code==='HANDOVER_FORBIDDEN' && acknowledge) message='Din bruger kunne ikke kvittere for hændelsen.';
@@ -7596,7 +8861,7 @@
               ? 'Dit Set er registreret.' : 'Set er registreret for '+reader.carryReader+'.';
           } else if (!root) message=(writeError?message+' ':'')+'Hændelsen vises ikke længere på denne dag.';
         }
-        status.textContent=message;
+        status.textContent=draft?.modified && draft.tools.rich.isConnected ? message+' '+unsavedMail : message;
       }
       const group=Array.from(content.querySelectorAll('article')).find(a=>a.dataset.noteId===note.id);
       (group?.querySelector('.tpHoCarryActions button:not(:disabled)') || content.querySelector('button') || dayTab).focus();
@@ -7612,9 +8877,13 @@
       const matches=[1,2].map(h=>stamp-h*3600000).filter(ms=>taskTime(ms)===value);
       return matches.length===1 ? matches[0] : null;
     }
+    const taskFormats=[undefined,'numeric'].map(year=>new Intl.DateTimeFormat('da-DK',{
+      timeZone:'Europe/Copenhagen',day:'numeric',month:'short',year,hour:'2-digit',minute:'2-digit'
+    }));
     function taskStamp(time) {
-      const year=taskTime(Date.parse(time)).slice(0,4)!==taskTime(Date.now()).slice(0,4)?'numeric':undefined;
-      return new Date(time).toLocaleString('da-DK',{timeZone:'Europe/Copenhagen',day:'numeric',month:'short',year,hour:'2-digit',minute:'2-digit'});
+      const ms=Date.parse(time);
+      const sameYear=taskTime(ms).slice(0,4)===taskTime(Date.now()).slice(0,4);
+      return taskFormats[sameYear?0:1].format(ms);
     }
     function captureNewNotes(record) {
       if (markedDate!==record.date || markedUser!==editUserId) {
@@ -7753,10 +9022,12 @@
     function appendNotes(target, record, editable) {
       const nodes = new Map(), notes = record.notes || [];
       const inherited=n=>n.carryForward && n.carryFrom && n.carryFrom<record.date;
-      const live=editable && view==='day' && record.date===today();
+      // Share the work date only while building these cards. Actions recheck it at click time.
+      const renderDate=today(), isToday=record.date===renderDate;
+      const live=editable && view==='day' && isToday;
       const canAct=live && !previewOpen && editUserId && store.updateTask;
       const needsSet=n=>!n.task?.finishedAt && n.carryForward && !n.carrySeen?.includes(carryUser?.carryReader);
-      if (editable && record.date===today() && view==='day') {
+      if (live) {
         const filters=el('div',undefined,'tpHoRow tpHoFilters');
         if (carryUser || !notes.some(n=>n.carryForward)) {
           for (const [label,active] of [['Alle',false],['Ikke set af mig',true]]) {
@@ -7788,30 +9059,27 @@
       for (const note of notes) {
         const node = el('article');node.dataset.noteId=note.id;
         const timestamp = new Date(note.createdAt);
-        const time = Number.isFinite(timestamp.getTime()) ? timestamp.toLocaleTimeString('da-DK',{hour:'2-digit',minute:'2-digit',timeZone:'Europe/Copenhagen'}) : '';
+        const validStamp=Number.isFinite(+timestamp);
         const meta=el('div',undefined,'tpHoMeta'),line=el('span');
         if (note.replyTo) line.append('Opfølgning · ');
         const author=note.author || note.initials || '';
         const name=el('b',author);
         if (note.initials && note.initials!==author) name.title=note.initials;
         line.append(name);
-        const date=Number.isFinite(+timestamp)?timestamp.toLocaleDateString('da-DK',{day:'numeric',month:'short',timeZone:'Europe/Copenhagen'}):'';
-        const actual=date?new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Copenhagen'}).format(timestamp):'';
-        if (date) line.append(' · '+date+' kl. '+time);
+        if (validStamp) line.append(' · '+cardDate.format(timestamp)+' kl. '+cardTime.format(timestamp));
         if (note.editedAt) {
-          const edited=new Date(note.editedAt), opts={timeZone:'Europe/Copenhagen'};
-          if (Number.isFinite(+edited)) line.append(' · Redigeret '+edited.toLocaleDateString('da-DK',{...opts,day:'numeric',month:'short'})+
-            ' kl. '+edited.toLocaleTimeString('da-DK',{...opts,hour:'2-digit',minute:'2-digit'}));
+          const edited=new Date(note.editedAt);
+          if (Number.isFinite(+edited)) line.append(' · Redigeret '+cardDate.format(edited)+' kl. '+cardTime.format(edited));
         }
-        if (inherited(note) && dateOK(note.carryFrom) && actual!==note.carryFrom) line.append(' · Fra '+formatDate(note.carryFrom));
+        if (inherited(note) && dateOK(note.carryFrom,renderDate) && (!validStamp || cardDay.format(timestamp)!==note.carryFrom)) line.append(' · Fra '+formatDate(note.carryFrom));
         if (note.important) {node.classList.add('tpHoUrgent');meta.append(el('strong','! Vigtigt','tpHoImportant'));}
         if (live && !note.replyTo && !note.task?.finishedAt && newNotes.has(note.id)) meta.append(el('span','Ny','tpHoNew'));
         meta.append(line);node.append(meta);
         const paragraph=el('p');
         appendFormattedText(paragraph,note.text,note.format,0,0,false,note.mentions);
         node.append(paragraph);
-        if (editable && !previewOpen) appendDeleteNote(node,note,record);
-        if (editable && !previewOpen && view==='day' && store.editNote && record.date===today() && editUserId && note.authorId===editUserId) {
+        if (editable && !previewOpen) appendDeleteNote(node,note,record,renderDate);
+        if (live && !previewOpen && store.editNote && editUserId && note.authorId===editUserId) {
           const edit=action('✎',()=>{if(edit.isConnected && !popup.hidden) startEdit(note.replyTo,note);});
           edit.className='tpHoEdit';edit.title=note.replyTo?'Redigér opfølgning':'Redigér hændelse';
           edit.setAttribute('aria-label',edit.title);node.prepend(edit);
@@ -7833,7 +9101,7 @@
               count.append(names);
             }
             row.append(count);node.append(detail);
-            if (editable && record.date===today()) {
+            if (editable && isToday) {
               const acknowledge=action('Set',()=>updateCarry(acknowledge,note,record,true));
               acknowledge.setAttribute('aria-label','Set');
               acknowledge.disabled=!carryUser || seen.includes(carryUser.carryReader);
@@ -7912,14 +9180,20 @@
       return true;
     }
     function onDayVisibility() {
-      if (rollToToday() || document.hidden || !badge || !day || view!=='day' || previewOpen || editor || unseen || loading) return;
-      if (content.querySelector('.tpHoEvents')) {
+      if (popup.hidden || document.hidden || saving || rollToToday()) return;
+      if (badge && day && view==='day' && !previewOpen && !editor && !unseen && !loading && content.querySelector('.tpHoEvents')) {
         if (badge.newIds) renderDay();
         else badge.displayed(day,editUserId?{id:editUserId}:carryUser);
       }
+      // Catch up immediately after a missed interval. Rapid tab switches
+      // must not repeatedly load a still fresh view or bypass the 30s timer.
+      const age = Date.now() - lastViewRead;
+      if (!day || lastViewRead === null || age < 0 || age >= 30000) void refresh();
     }
     function renderDay() {
       if (popup.hidden || editor || view === 'archive' || !day || rollToToday()) return;
+      // A visibility change or reminder must not replace the locked Set button during readback.
+      if ((saving || loading) && popup.querySelector('.tpHoCarryActions button[aria-busy=true]')) return;
       restoreStatus(!previewOpen);
       clearTimeout(dueTimer);
       const box=content.querySelector('.tpHoReminder');
@@ -8043,8 +9317,19 @@
       position();
     }
     async function refresh(force = false) {
-      if (popup.hidden || saving || rollToToday() || view === 'archive' || (loading && !force)) return;
+      if (popup.hidden || saving) return;
+      // Only a background tick can wait for visibility. Writes always get their own readback.
+      if (!force && document.hidden) {
+        if (typeof diagnostics!=='undefined') diagnostics.spSkip?.('handover','pending');
+        return;
+      }
+      if (rollToToday() || view === 'archive') return;
+      if (loading && !force) {
+        if (typeof diagnostics!=='undefined') diagnostics.spSkip?.('handover','inflight');
+        return;
+      }
       const token = ++generation, date = selectedDate;
+      lastViewRead = Date.now();
       loading = true;
       try {
         const next = await store.getDay(date,{archive:view==='archiveDay' && !previewOpen});
@@ -8096,7 +9381,7 @@
           restoreStatus();
           status.textContent=readError(error);
           if (!editor) {
-            popup.classList.remove('tpHoSplit','tpHoWide');popup.style.height='';side.replaceChildren();day=null; mail=null; content.replaceChildren(action('Prøv igen',()=>refresh(true)));
+            popup.classList.remove('tpHoSplit','tpHoWide');popup.style.height='';side.replaceChildren();day=null; mail=null; content.replaceChildren(action('Prøv igen',()=>{if(!loading)refresh(true);}));
             if (view==='archiveDay') content.append(dateListButton());
           }
         }
@@ -8104,6 +9389,8 @@
     }
     function openDay(date,context='day') {
       if (saving || editor) return;
+      // Repeated clicks while the same empty view is loading need only one read.
+      if (loading && !day && view===context && selectedDate===date && !previewOpen) return;
       ++generation; loading=false; previewOpen=false; selectedDate=date || today(); day=null; mail=null;
       if (content.contains(document.activeElement)) (context==='day'?dayTab:archiveTab).focus();
       setView(context); content.replaceChildren(el('p','Henter overlevering …'));
@@ -8395,7 +9682,7 @@
         draft.modified=true;
         if (verified) drafts.set(date,draft);
         if (first) updateReceipt?.();
-        mailStatus('Ugemte rettelser i denne fane.');
+        mailStatus(unsavedMail);
       };
       rich.oninput=dirty;
       const save=action('Gem overlevering',()=>saveDraft(draft));
@@ -8603,6 +9890,9 @@
       const a=el('a',label);a.href=url;a.target='_blank';a.rel='noopener noreferrer';return a;
     }
     async function copyMail(body, container, format, mentions) {
+      // A late clipboard reply must not replace feedback from a newer Set click.
+      const sequence=setSequence;
+      const canReport=()=>sequence===setSequence && container.isConnected && !popup.hidden;
       const rich=el('div');
       appendMailBody(rich,body,format,true,mentions);
       for (const link of rich.querySelectorAll('a')) {
@@ -8612,14 +9902,14 @@
         const data = new ClipboardItem({'text/plain':new Blob([body],{type:'text/plain'}),
           'text/html':new Blob([rich.outerHTML],{type:'text/html'})});
         await navigator.clipboard.write([data]);
-        if (container.isConnected && !popup.hidden) mailStatus('Mailtekst kopieret med formatering.','success');
+        if (canReport()) mailStatus('Mailtekst kopieret med formatering.','success');
         return;
       } catch { /* Some browsers allow only plain text. */ }
       try {
         await navigator.clipboard.writeText(body);
-        if (container.isConnected && !popup.hidden) mailStatus('Mailtekst kopieret som ren tekst.','success');
+        if (canReport()) mailStatus('Mailtekst kopieret som ren tekst.','success');
       } catch {
-        if (!container.isConnected || popup.hidden) return;
+        if (!canReport()) return;
         const selection=window.getSelection(), range=document.createRange();
         range.selectNodeContents(container);selection.removeAllRanges();selection.addRange(range);
         status.textContent='Mailteksten er markeret. Kopiér den med Ctrl+C eller via browserens menu.';
@@ -9142,15 +10432,17 @@ function weeklyReportDocument(monday, readings) {
     komplet:true,iso_aar:year,iso_uge:week,mandag:monday,soendag:days[6],afholdte:heldDates.size,dage};
 }
 
-async function runWeeklyReportJob({read,compareAndSet,readDay}, eligible=()=>true) {
-  if (!eligible()) return 'idle';
+async function runWeeklyReportJob({read,compareAndSet,readDay}, eligible=()=>true, onReserved=()=>{}) {
+  if (!eligible()) return 'interrupted';
   const job=await read();
-  if (!job) return 'idle';
+  // Only an explicit PilotEnabled=false from the current period means a pause.
+  if (!eligible()) return 'interrupted';
+  if (job===null) return 'idle';
   const {days}=weeklyReportPeriod(job.monday);
   if (!Number.isFinite(job.serverTime) || !Number.isSafeInteger(job.revision) || job.revision<1)
     throw new Error('Invalid report job');
   const today=new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Copenhagen'}).format(job.serverTime);
-  if (days[6]>=today) return 'idle';
+  if (days[6]>=today) return 'waiting';
   if (job.completedRevision===job.revision) return 'current';
   if (job.lease && job.lease.until>job.serverTime) return 'busy';
   const token=crypto.randomUUID();
@@ -9160,12 +10452,14 @@ async function runWeeklyReportJob({read,compareAndSet,readDay}, eligible=()=>tru
   }
   const leaseMs=10*60*1000;
   const lease={token,until:job.serverTime+leaseMs};
-  if (!eligible()) return 'idle';
+  if (!eligible()) return 'interrupted';
   try {
     if (!await compareAndSet(concreteTag(job.etag),{lease})) return 'busy';
   } catch (error) {
     if (!await owned()) throw error;
   }
+  if (!eligible()) return 'interrupted';
+  onReserved();
   async function owned() {
     if (!eligible()) return null;
     const live=await read();
@@ -9176,21 +10470,22 @@ async function runWeeklyReportJob({read,compareAndSet,readDay}, eligible=()=>tru
     const live=await owned();
     if (!live) return false;
     if (live.lease.until-live.serverTime>leaseMs/2) return true;
-    return compareAndSet(concreteTag(live.etag),{lease:{token,until:live.serverTime+leaseMs}});
+    return await compareAndSet(concreteTag(live.etag),{lease:{token,until:live.serverTime+leaseMs}}) && eligible();
   }
   const readings=[];
   for (const day of days) {
-    if (!await checkLease()) return 'superseded';
+    if (!await checkLease()) return eligible() ? 'superseded' : 'interrupted';
     readings.push(await readDay(day,checkLease));
   }
   const payload=weeklyReportDocument(job.monday,readings);
   const live=await owned();
-  if (!live) return 'superseded';
+  if (!live) return eligible() ? 'superseded' : 'interrupted';
   try {
     if (!await compareAndSet(concreteTag(live.etag),{lease:null,completedRevision:job.revision,publication:token,payload}))
       return 'superseded';
   } catch (error) {
     // A disconnected writer can receive no response to a successful commit.
+    if (!eligible()) return 'interrupted';
     const saved=await read();
     if (saved?.monday!==job.monday || saved.publication!==token || saved.completedRevision!==job.revision) throw error;
   }
@@ -9198,14 +10493,19 @@ async function runWeeklyReportJob({read,compareAndSet,readDay}, eligible=()=>tru
 }
 
 // Start on page load. A previous run settles before its successor is scheduled.
-function startWeeklyReportPilot({createDependencies, eligible, intervalMs=300000, onState=()=>{}}) {
+function startWeeklyReportPilot({createDependencies, eligible, generation=()=>true, intervalMs=300000, onState=()=>{}}) {
   let stopped=false, timer;
-  const active=()=>!stopped && eligible();
   async function tick() {
+    // A later leader must rediscover the week and revision, even in this same tab.
+    const period=generation();
+    const active=()=>!stopped && !!period && period===generation() && eligible();
     try {
-      const dependencies = active() && await createDependencies();
-      if (dependencies) onState(await runWeeklyReportJob(dependencies,active));
-    } catch { onState('unavailable'); }
+      if (active()) {
+        const dependencies=await createDependencies(active);
+        const state=dependencies && await runWeeklyReportJob(dependencies,active,()=>onState('reserved'));
+        if (!stopped && (state || !active())) onState(active() ? state : 'interrupted');
+      }
+    } catch { if (!stopped) onState(active() ? 'unavailable' : 'interrupted'); }
     if (!stopped) timer=setTimeout(tick,intervalMs);
   }
   void tick();
@@ -9320,6 +10620,7 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
 }
   const weeklyStatusLabels = Object.freeze({
     waiting:'Afventer kontrol', busy:'En anden browser henter vagter', idle:'Uge sat på pause',
+    interrupted:'Kontrol afbrudt · afventer nyt forsøg', reserved:'Ugen er reserveret · henter vagter',
     superseded:'Afventer næste kontrol', unavailable:'Kontrol afventer nyt forsøg',
     published:'Ugens vagter er gemt', current:'Ugens vagter er gemt'
   });
@@ -9330,7 +10631,8 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
     const label = document.getElementById('tpWeeklyStatus');
     if (label) {
       label.textContent = weeklyStatusLabels[state];
-      if (state!=='waiting') label.dataset.state = state;
+      if (state==='waiting' || state==='reserved') delete label.dataset.state;
+      else label.dataset.state = state;
     }
   }
 
@@ -9349,28 +10651,48 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
     requirePilotSource(permissions?.HasUniqueRoleAssignments===false);
   }
 
-  function initWeeklyReport() {
+  function initWeeklyReport({startup=false}={}) {
     if (ORIGIN!=='https://ajourcare.temponizer.dk' || window.top!==window) return;
     const site = TP_MAIL_PUSH.spSite;
     const throttle = 'tpWeeklyPilotNextCheckV1';
-    const eligible = () => isLeader() && navigator.onLine && !document.querySelector('#login-form,#password') &&
+    const eligible = () => navigator.onLine && !document.querySelector('#login-form,#password') &&
       !!document.querySelector('a[href="index.php?page=logout"]');
-    async function createDependencies() {
+    function throttled() {
       const until = Number(localStorage.getItem(throttle));
-      if (until>now() && until<=now()+3600000) return null;
+      const time = now();
+      return until>time && until<=time+3600000;
+    }
+    // Stagger only a due automatic start. Reserve nothing until the pilot has
+    // checked the current leader, session and shared deadline after the wait.
+    if (startup && getLeadershipGeneration() && eligible()) {
+      let due = true;
+      try { due = !throttled(); } catch { /* The pilot handles storage errors and retries. */ }
+      if (due) {
+        setTimeout(() => runtimeGuard.run('weeklyReport',initWeeklyReport),1500);
+        return;
+      }
+    }
+    async function createDependencies(active) {
+      if (throttled()) return null;
       // Only a deadline is shared locally. A fresh leadership check precedes each source read.
       localStorage.setItem(throttle,String(now()+300000));
-      await checkWeeklyAccess(site,gmRequest);
-      if (!eligible()) return null;
-      const request = async options => {
-        if (!eligible()) throw new Error('Report client unavailable');
-        if (options.method==='POST' && Object.hasOwn(JSON.parse(options.data),'WeekJson')) {
-          await checkWeeklyAccess(site,gmRequest);
-          if (!eligible()) throw new Error('Report client unavailable');
-        }
-        return gmRequest(options);
+      const guardedRequest = options => {
+        if (!active()) throw new Error('Report client unavailable');
+        return gmRequest({...options,spStep:'weekly',spAuto:!options.method || options.method==='GET'});
       };
-      return weeklyReportDependencies({site,request,digest:getSharePointDigest,readRange:weeklyRangeSource()});
+      await checkWeeklyAccess(site,guardedRequest);
+      if (!active()) return null;
+      const request = async options => {
+        if (options.method==='POST' && Object.hasOwn(JSON.parse(options.data),'WeekJson')) {
+          await checkWeeklyAccess(site,guardedRequest);
+        }
+        return guardedRequest(options);
+      };
+      const digest = () => {
+        if (!active()) throw new Error('Report client unavailable');
+        return getSharePointDigest();
+      };
+      return weeklyReportDependencies({site,request,digest,readRange:weeklyRangeSource()});
     }
     function onState(state) {
       showWeeklyStatus(state);
@@ -9378,9 +10700,1136 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
         localStorage.setItem(throttle,String(now()+3600000));
       }
     }
-    startWeeklyReportPilot({createDependencies,eligible,onState,intervalMs:60000});
+    startWeeklyReportPilot({createDependencies,eligible,generation:getLeadershipGeneration,onState,intervalMs:60000});
   }
 
+  function callStyles() {
+    // Keep every selector on the script's overlay or its own receipt. The host
+    // controls the phone link, the worker photo, and the destination profile.
+    return `
+      .tp-quick-no-answer-cell > .tp-quick-no-answer-menu {
+        box-sizing:border-box; min-width:100px;
+        border:1px solid #bed3de !important; border-radius:6px !important;
+        box-shadow:0 6px 16px #11375229 !important;
+        font-family:"Segoe UI",sans-serif;
+      }
+      .tp-quick-no-answer-cell > .tp-quick-no-answer-menu > .tp-quick-no-answer-button {
+        box-sizing:border-box; height:28px; min-height:0;
+        font:600 13px/28px "Segoe UI",sans-serif; border-radius:3px;
+        text-align:left; text-transform:none;
+      }
+      .tp-quick-no-answer-cell > .tp-quick-no-answer-menu > .tp-quick-no-answer-button:enabled {
+        color:#153752 !important;
+      }
+      .tp-quick-no-answer-cell > .tp-quick-no-answer-menu > .tp-quick-no-answer-button:enabled:is(:hover,:focus-visible) {
+        background:#edf3f6 !important; outline:2px solid #287ca5; outline-offset:-2px;
+      }
+      img.tp-quick-call-confirmed {
+        box-sizing:border-box; width:44px; height:24px; padding:3px 6px; vertical-align:middle;
+        color:#007b73; background:#e6f8f2; border:1px solid #87c9b9; border-radius:6px;
+        content:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='30' height='16' viewBox='0 0 30 16' fill='none' stroke='%23007b73' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath transform='translate(0 1) scale(.5833)' d='M7 3H4Q1 3 3 9c2 6 6 10 12 12q6 2 6-1v-4l-5-2-2 2q-4-2-6-6l2-2z'/%3E%3Cpath transform='translate(14 0) scale(.6667)' d='M4 12l5 5L20 6'/%3E%3C/svg%3E");
+      }
+
+      #tpWorkerHoverPopover, #tpWorkerHoverPopover *,
+      #tpIncomingCallCard, #tpIncomingCallCard * {box-sizing:border-box}
+      #tpWorkerHoverPopover {
+        width:338px; font:14px/1.35 "Segoe UI",sans-serif; text-align:left;
+        border:1px solid #c0d3de !important; border-radius:9px !important;
+        color:#163249 !important; box-shadow:0 6px 21px #11375222 !important;
+      }
+      #tpWorkerHoverPopover .tp-worker-hover-head {
+        background:#113752 !important; color:white; padding:13px 15px; font-size:15px;
+      }
+      #tpWorkerHoverPopover .tp-worker-hover-head .tp-worker-hover-period {color:#d8e8f2;font:400 13px/1.35 "Segoe UI",sans-serif}
+      #tpWorkerHoverPopover .tp-worker-hover-row {
+        padding:10px 14px; color:#163249 !important; border-color:#dbe4ea;
+        font:14px/1.35 "Segoe UI",sans-serif;
+      }
+      #tpWorkerHoverPopover .tp-worker-hover-row[data-worker-completion],
+      #tpWorkerHoverPopover [data-worker-completion] :is(.tp-worker-hover-label,.tp-worker-hover-value,strong) {
+        font-weight:700; font-variant-numeric:tabular-nums;
+      }
+      @media (max-width:330px) {
+        #tpWorkerHoverPopover [data-worker-completion] :is(.tp-worker-hover-label,strong) {font-size:12px}
+        #tpWorkerHoverPopover .tp-worker-hover-row[data-worker-completion] {gap:4px}
+      }
+      #tpWorkerHoverPopover .tp-worker-hover-row[href]:is(:hover,:focus-visible) {background:#e8f3fa}
+      #tpWorkerHoverPopover .tp-worker-hover-pair .tp-worker-hover-row:first-child {border-right-color:#dbe4ea}
+      #tpWorkerHoverPopover .tp-worker-hover-label {font-size:14px}
+      #tpWorkerHoverPopover .tp-worker-hover-count strong,
+      #tpWorkerHoverPopover .tp-worker-hover-value strong {color:#12547a;font-size:15px}
+      #tpWorkerHoverPopover .tp-worker-hover-value .tp-worker-hover-detail,
+      #tpWorkerHoverPopover .tp-worker-hover-count small {font-size:11.5px;color:#536d7d}
+      #tpWorkerHoverPopover .tp-worker-hover-row .tp-worker-hover-arrow {font-size:18px;color:#12547a}
+      #tpWorkerHoverPopover :is(.tp-worker-hover-loading,.tp-worker-hover-error) {color:#536d7d;padding:12px 14px}
+      #tpWorkerHoverPopover .tp-worker-hover-retry {color:#12547a}
+      @media (max-width:330px) {
+        #tpWorkerHoverPopover .tp-worker-hover-head {padding:10px}
+        #tpWorkerHoverPopover .tp-worker-hover-row {padding:9px 10px}
+        #tpWorkerHoverPopover .tp-worker-hover-pair {grid-template-columns:1fr}
+        #tpWorkerHoverPopover .tp-worker-hover-pair .tp-worker-hover-row:first-child {border-right:0}
+      }
+
+      /* The guide uses the larger heading for single results and the compact
+         list when a shared number has more than one profile to choose from. */
+      #tpIncomingCallCard {
+        --tp-call-width:335px; --tp-call-header:14px 19px; --tp-call-size:17px;
+        --tp-call-body:21px; --tp-call-gap:16px; --tp-call-name:16px;
+        --tp-call-row:11px; --tp-call-border:#dfeaf1; --tp-call-background:#f4f9fc;
+        width:min(var(--tp-call-width),calc(100vw - 16px)) !important; right:8px !important;
+        display:flex; flex-direction:column; max-height:calc(100vh - 64px);
+        text-align:left; color:#163249 !important; font:14px/1.4 "Segoe UI",sans-serif !important;
+        border:0 !important; border-radius:11px !important; background:white !important;
+        box-shadow:0 12px 40px #102f4640,0 1px 5px #1128384f !important;
+      }
+      #tpIncomingCallCard:has(a + a) {
+        --tp-call-width:326px; --tp-call-header:12px 15px; --tp-call-size:15px;
+        --tp-call-body:13px 15px 15px; --tp-call-gap:12px; --tp-call-name:14px;
+        --tp-call-row:10px 12px; --tp-call-border:#d7e4ec; --tp-call-background:#f5f9fb;
+        border:1px solid #bed3de !important; border-radius:10px !important;
+        box-shadow:0 7px 23px #11375229 !important;
+      }
+      #tpIncomingCallCard > div:first-child {
+        flex:none; background:#113752 !important; color:white !important; padding:var(--tp-call-header) !important;
+      }
+      #tpIncomingCallCard > div:first-child > :is(strong,span,button) {
+        color:white !important; font:600 var(--tp-call-size)/1.35 "Segoe UI",sans-serif !important;
+      }
+      #tpIncomingCallCard:not(:has(a + a)) > div:first-child {
+        gap:10px !important; border:0 !important;
+      }
+      #tpIncomingCallCard:not(:has(a + a)) strong {font-weight:700 !important; line-height:1.42 !important}
+      #tpIncomingCallCard:not(:has(a + a)) > div:last-child {line-height:1.42}
+      #tpIncomingCallCard:not(:has(a + a)) > div:last-child > span {line-height:22px}
+      #tpIncomingCallCard:not(:has(a + a)) a {border-radius:6px !important}
+      #tpIncomingCallCard:not(:has(a + a)) > div:first-child > span[aria-hidden] {
+        font-size:0 !important; width:21px; height:21px;
+        background:center/contain no-repeat url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M7 3H4Q1 3 3 9c2 6 6 10 12 12q6 2 6-1v-4l-5-2-2 2q-4-2-6-6l2-2z'/%3E%3C/svg%3E");
+      }
+      #tpIncomingCallCard:not(:has(a + a)) > div:first-child > button {font:400 24px/20px "Segoe UI",sans-serif !important}
+      #tpIncomingCallCard > div:first-child > button:is(:hover,:focus-visible) {
+        background:#ffffff26 !important; border-radius:4px; outline-color:white;
+      }
+      #tpIncomingCallCard > div:last-child {overflow:auto; padding:var(--tp-call-body) !important;color:#486478 !important}
+      #tpIncomingCallCard > div:last-child > strong {font-size:16px !important; color:#163249; margin-bottom:4px}
+      #tpIncomingCallCard > div:last-child > span {color:#496180 !important}
+      #tpIncomingCallCard > div:last-child > div {
+        color:#486478 !important; font-size:14px !important; margin-bottom:var(--tp-call-gap) !important;
+      }
+      #tpIncomingCallCard a {
+        background:var(--tp-call-background) !important; padding:var(--tp-call-row) !important;
+        border-radius:7px !important; border-color:var(--tp-call-border) !important; color:#163249 !important;
+      }
+      #tpIncomingCallCard a strong {font-size:var(--tp-call-name) !important}
+      #tpIncomingCallCard a span {font-size:14px !important; color:#12547a !important; font-weight:600}
+      #tpIncomingCallCard a:is(:hover,:focus-visible) {background:#e8f3fa !important}
+      #tpWorkerHoverPopover :focus-visible, #tpIncomingCallCard a:focus-visible {
+        outline:2px solid #287ca5; outline-offset:-2px;
+      }
+    `;
+  }
+  function profileStyles() {
+    // The existing dialog owns focus, permissions, progress and every action.
+    // In particular a successful lookup says nothing about saving the note.
+    return `
+      #tpAnnualDialog, #tpAuthorizationLookupPopup, #popup_master_util_loading_content:has(.tp-cpr-lookup-action) {
+        --tp-profile-logo:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40' fill='none' stroke-linecap='round' stroke-width='5'%3E%3Cpath d='M28 20C40 8 22-1 13 9L5 17C-3 27 9 37 18 29L28 19' stroke='%2362dbc4'/%3E%3Cpath d='M12 20C0 32 18 41 27 31L35 23C43 13 31 3 22 11L12 21' stroke='white'/%3E%3Cpath d='m18 29 9-9' stroke='%2362dbc4'/%3E%3C/svg%3E");
+        --tp-pad:clamp(14px,3vw,28px);
+        --tp-border:#d8e3ea;
+        --tp-muted:#516b7e;
+        --tp-surface:#f3f7fa;
+        --tp-navy:#113752;
+        --tp-action:#12547a;
+        color:#163249;
+        font:16px/1.43 "Segoe UI",Arial,sans-serif;
+        font-variant-numeric:tabular-nums;
+        text-align:left;
+        overflow-wrap:anywhere;
+      }
+      :is(#tpAnnualDialog,#tpAuthorizationLookupPopup)[id] {
+        background:white;border:0;border-radius:11px;overflow:auto;overscroll-behavior:contain;
+        color:#163249;font:16px/1.43 "Segoe UI",Arial,sans-serif;
+        box-shadow:0 18px 54px #102f4655,0 1px 5px #102f4638;
+      }
+      :is(#tpAnnualDialog,#tpAuthorizationLookupPopup) * {box-sizing:border-box}
+      #tpAnnualDialog header::before, #tpAuthorizationLookupPopup::before,
+      #popup_master_util_loading_content:has(.tp-cpr-lookup-action)::before {
+        content:"TP Notifikationer";display:flex;align-items:center;min-height:60px;
+        background:var(--tp-navy) var(--tp-profile-logo) var(--tp-pad) center / 30px 30px no-repeat;
+        color:white;font:600 18px/1.3 "Segoe UI",Arial,sans-serif;letter-spacing:-.25px;
+        padding:0 12px 0 calc(var(--tp-pad) + 41px);box-sizing:border-box;white-space:pre-wrap;
+      }
+      #tpAuthorizationLookupPopup::before {content:"TP Notifikationer    │    Autorisation";padding-right:56px}
+      #popup_master_util_loading_content:has(.tp-cpr-lookup-action)::before {
+        content:"TP Notifikationer    │    CPR-opslag";border-radius:11px 11px 0 0;
+      }
+      #tpAnnualDialog header #tpAnnualClose, #tpAuthorizationLookupPopup #tpAuthorizationLookupPopupClose {
+        position:absolute;right:14px;top:11px;width:38px;height:38px;margin:0;
+        padding:0;border:0;color:white;background:transparent;font:26px/1 "Segoe UI",Arial,sans-serif;cursor:pointer;
+      }
+      #tpAnnualDialog header #tpAnnualClose:hover, #tpAuthorizationLookupPopup #tpAuthorizationLookupPopupClose:hover {
+        background:#ffffff22;
+      }
+      #tpAnnualDialog header #tpAnnualClose:focus-visible, #tpAuthorizationLookupPopup #tpAuthorizationLookupPopupClose:focus-visible {
+        outline:2px solid white;outline-offset:-3px;
+      }
+      #tpAnnualDialog[id] button, #tpAuthorizationLookupPopup :is(#tpAuthorizationCandidates,#tpAuthorizationSearch) button,
+      #popup_master_util_loading_content .tp-cpr-lookup-action > button[onclick] {
+        background:white;color:#12547a;border:1px solid #c1d2de;border-radius:7px;min-height:39px;
+        max-width:100%;height:auto;white-space:normal;padding:9px 14px;box-shadow:none;text-shadow:none;
+        cursor:pointer;font:600 15px/1.3 "Segoe UI",Arial,sans-serif;
+      }
+      #tpAnnualDialog[id] button:enabled:hover, #tpAuthorizationLookupPopup #tpAuthorizationCandidates button:hover,
+      #popup_master_util_loading_content .tp-cpr-lookup-action > button[onclick]:enabled:hover {background:#eaf4fb}
+      #tpAnnualDialog[id] button:disabled {
+        color:#607989;background:#ebf0f3;border-color:#dfe7ec;opacity:1;cursor:default;
+      }
+      #tpAuthorizationLookup[id] {width:fit-content;margin-top:5px}
+      #tpAuthorizationLookup #tpAuthorizationLookupButton, #tpAnnualButton[id],
+      #tpAnnualDialog #tpAnnualMatch button.tpMatchSave:enabled, #tpAuthorizationLookupPopup #tpAuthorizationSearch button {
+        margin:0;padding:9px 13px;background:#12547a;color:#fff;border:1px solid #12547a;border-radius:6px;
+        width:auto;max-width:100%;height:auto;min-height:36px;font:600 14px/1.3 "Segoe UI",Arial,sans-serif;
+        white-space:normal;box-sizing:border-box;box-shadow:none;text-shadow:none;cursor:pointer;
+      }
+      #tpAnnualButton[id]::before, #tpAuthorizationLookupButton[id]::before {
+        content:"";display:inline-block;width:16px;height:16px;vertical-align:-3px;margin-right:8px;
+        background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='1.8' stroke-linejoin='round'%3E%3Cpath d='M12 2c3 2 5 3 9 3 0 9-2 13-9 17C5 18 3 14 3 5q5 0 9-3M8 12l3 3 5-6'/%3E%3C/svg%3E") center/contain no-repeat;
+      }
+      /* Only the inline control shares a table row with native profile fields. */
+      #tpAuthorizationLookup #tpAuthorizationLookupButton {
+        min-height:28px;padding:4px 9px;border-radius:4px;font-size:13px;line-height:18px;
+      }
+      #tpAuthorizationLookup #tpAuthorizationLookupButton::before {
+        width:14px;height:14px;margin-right:6px;vertical-align:-2px;
+      }
+      #tpAnnualButton[id]:enabled:hover, #tpAuthorizationLookup #tpAuthorizationLookupButton:enabled:hover,
+      #tpAnnualDialog #tpAnnualMatch button.tpMatchSave:enabled:hover, #tpAuthorizationLookupPopup #tpAuthorizationSearch button:hover {
+        background:#0b4060;
+      }
+      #tpAnnualButton[id]:disabled, #tpAuthorizationLookup #tpAuthorizationLookupButton:disabled {opacity:.65;cursor:wait}
+      #tpAnnualListOptions[id], #tpAnnualPreparationStatus[id] {
+        margin:10px 0;font:13px/1.4 "Segoe UI",Arial,sans-serif;color:#163249;
+      }
+      #tpAnnualListOptions[id] input, #tpAnnualDialog input {width:16px;height:16px;accent-color:#12547a}
+      #tpAnnualButton:focus-visible, #tpAuthorizationLookupPopup :focus-visible,
+      #popup_master_util_loading_content .tp-cpr-lookup-action > button:focus-visible {
+        outline:2px solid #1673af;outline-offset:2px;
+      }
+
+      /* Only style native CPR results that the existing recogniser has identified. */
+      #popup_master_util_loading_content:has(.tp-cpr-lookup-action) {
+        box-sizing:border-box;max-width:min(100%,752px);margin-inline:auto;padding-bottom:16px;
+        background:white;border-radius:11px;
+      }
+      #popup_master_util_loading_content :has(> .tp-cpr-lookup-action) > h2 {
+        margin:18px var(--tp-pad);font:650 24px/1.25 "Segoe UI",Arial,sans-serif;
+        background:none;color:#163249;
+      }
+      #popup_master_util_loading_content .tp-cpr-lookup-action[class] {
+        text-align:right;margin:8px var(--tp-pad);max-width:100%;
+      }
+
+      /* Single lookup stays nonmodal. A shaded surround never intercepts input. */
+      #tpAuthorizationLookupPopup[id] {
+        width:680px;top:50% !important;left:clamp(50%,100vw - 380px,calc(50% + 150px)) !important;
+        transform:translate(-50%,-50%);box-shadow:0 18px 54px #102f4655,0 1px 5px #102f4638,0 0 0 200vmax #112c412e;
+      }
+      #tpAuthorizationLookupPopup:has(#tpAuthorizationCandidates:not([hidden])) {width:708px}
+      #tpAuthorizationLookupPopup #tpAuthorizationLookupPopupHeader {
+        grid-template-columns:48px minmax(0,1fr);gap:16px;
+        padding:24px var(--tp-pad) 20px;background:white !important;border:none;
+      }
+      #tpAuthorizationLookupPopup #tpAuthorizationLookupPopupTitle,
+      #tpAnnualDialog #tpAnnualMatch h3 {font:680 26px/1.26 "Segoe UI",Arial,sans-serif;letter-spacing:-.55px;color:#163249}
+      #tpAuthorizationLookupPopup #tpAuthorizationLookupPopupSubtitle {
+        font-size:15px;color:var(--tp-muted);margin-top:4px;
+      }
+      #tpAuthorizationLookupPopup #tpAuthorizationLookupPopupIcon {
+        width:48px;height:48px;border-radius:11px;font-size:25px;background:#fff4dc;color:#814507;
+      }
+      #tpAuthorizationLookupPopup[data-state=success] #tpAuthorizationLookupPopupIcon {background:#e2f5ee;color:#086854}
+      #tpAuthorizationLookupPopup[data-state=missing] #tpAuthorizationLookupPopupIcon {background:#fdebed;color:#a73342}
+      #tpAuthorizationLookupPopup[data-state=loading] #tpAuthorizationLookupPopupIcon {background:#e6f3fb;color:#12547a}
+      #tpAuthorizationLookupPopup #tpAuthorizationLookupDetails:not([hidden]) {
+        display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px 26px;margin:0 var(--tp-pad) 20px;
+        background:var(--tp-surface);border-radius:8px;padding:18px 20px;
+      }
+      #tpAuthorizationLookupPopup #tpAuthorizationLookupDetails > div {display:block;border:0;padding:0}
+      #tpAuthorizationLookupPopup #tpAuthorizationLookupDetails dt, #tpAuthorizationLookupPopup #tpAuthorizationSearch label {
+        font-size:14px;color:var(--tp-muted);font-weight:600;margin-bottom:4px;
+      }
+      #tpAuthorizationLookupPopup [data-check-note] {
+        font-size:15px !important;background:#eaf4fb;color:#214d6b;border-radius:7px;
+        padding:15px 17px !important;margin:0 var(--tp-pad) 20px !important;
+      }
+      #tpAuthorizationLookupPopup [data-check-note][data-outcome=saved] {background:#e2f5ee;color:#086854}
+      #tpAuthorizationLookupPopup [data-check-note][data-outcome=warning] {background:#fff4dc;color:#814507}
+      #tpAuthorizationLookupPopup #tpAuthorizationCandidates, #tpAnnualDialog .tpMatchCandidates:not(:empty) {
+        border:1px solid var(--tp-border);border-radius:9px;margin:0 var(--tp-pad) 20px;padding:0;
+      }
+      #tpAuthorizationLookupPopup #tpAuthorizationCandidates > div {
+        display:grid;align-items:center;grid-template-columns:minmax(0,1fr) auto;column-gap:12px;
+        padding:15px 18px;border:0;
+      }
+      #tpAuthorizationLookupPopup #tpAuthorizationCandidates > div + div {border-top:1px solid var(--tp-border)}
+      #tpAuthorizationLookupPopup #tpAuthorizationCandidates span {font-size:15px;color:var(--tp-muted);margin:0}
+      #tpAuthorizationLookupPopup #tpAuthorizationCandidates button {grid-area:1/2/3/3}
+      #tpAuthorizationLookupPopup #tpAuthorizationSearch {padding:0 var(--tp-pad) 23px;border:0;margin:0}
+      #tpAuthorizationLookupPopup #tpAuthorizationSearch button {white-space:nowrap;flex:none;padding-inline:19px}
+      #tpAuthorizationLookupPopup #tpAuthorizationSearch button::before {
+        content:"";display:inline-block;width:17px;height:17px;vertical-align:-4px;margin-right:8px;
+        background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round'%3E%3Cpath d='M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0M15 15l6 6'/%3E%3C/svg%3E") center/contain no-repeat;
+      }
+      #tpAuthorizationLookupPopup #tpAuthorizationSearch input {
+        padding:9px 12px;border:1px solid #afc4d2;border-radius:6px;height:auto;color:#163249;
+      }
+      #tpAuthorizationLookupPopup #tpAuthorizationLookupPopupFooter {
+        background:var(--tp-surface);border-color:var(--tp-border);padding:17px var(--tp-pad);
+      }
+      #tpAuthorizationLookupPopup #tpAuthorizationLookupPopupFooter span {color:var(--tp-muted);font-size:15px}
+      #tpAuthorizationLookupPopup #tpAuthorizationLookupRegisterLink {
+        order:-1;font:600 15px/1.4 "Segoe UI",Arial,sans-serif;color:var(--tp-action);
+      }
+
+      /* The annual table, match review and report display only the current run. */
+      #tpAnnualDialog[id] {width:min(1200px,100vw - 32px);max-width:calc(100vw - 12px);padding:0}
+      #tpAnnualDialog[id]::backdrop {background:#112c412e}
+      #tpAnnualDialog[id] header {
+        position:sticky;top:0;z-index:3;justify-content:flex-start;background:#113752;border:0;
+        padding:0 60px 0 0;gap:4px;
+      }
+      #tpAnnualDialog[id] header h2 {
+        padding:0 0 0 18px;border-left:1px solid #54758a;color:#fff;
+        font:600 18px/1.3 "Segoe UI",Arial,sans-serif;
+      }
+      #tpAnnualDialog[id] .tpAnnualControls {
+        padding:14px var(--tp-pad);font-size:15px;color:var(--tp-muted);
+        border-bottom:1px solid var(--tp-border);background:var(--tp-surface);
+      }
+      #tpAnnualDialog #tpAnnualScope {padding:16px var(--tp-pad) 3px;color:var(--tp-muted);font-size:15px}
+      #tpAnnualDialog #tpAnnualStatus {
+        padding:0 var(--tp-pad) 14px;font-weight:650;font-size:21px;letter-spacing:-.3px;
+      }
+      #tpAnnualDialog #tpAnnualProgress {
+        width:calc(100% - var(--tp-pad) * 2);margin:0 var(--tp-pad) 20px;height:10px;
+        border-radius:12px;appearance:none;overflow:hidden;background:#e4edf2;accent-color:#119588;
+      }
+      #tpAnnualDialog progress::-webkit-progress-bar {background:#e4edf2}
+      #tpAnnualDialog progress::-webkit-progress-value {background:#119588;border-radius:12px}
+      #tpAnnualDialog[id] .tpAnnualTable {
+        border:1px solid var(--tp-border);border-radius:9px;margin:0 var(--tp-pad) 18px;max-height:42vh;
+      }
+      #tpAnnualDialog[id] table {font:15px/1.42 "Segoe UI",Arial,sans-serif;color:#163249}
+      #tpAnnualDialog[id] :is(th,td) {box-sizing:border-box;border-color:var(--tp-border);padding:12px 15px}
+      #tpAnnualDialog[id] th {
+        background:var(--tp-surface);letter-spacing:.7px;font-size:12px;text-transform:uppercase;color:#465f72;
+      }
+      #tpAnnualDialog[id] tbody tr:last-child td {border-bottom:0}
+      #tpAnnualDialog[id] a {color:var(--tp-action);font-weight:600;text-decoration:none}
+      #tpAnnualDialog[id] a:hover {text-decoration:underline}
+      #tpAnnualDialog[id] td:first-child a {color:#163249;font-size:16px;font-weight:650}
+      #tpAnnualDialog[id] .tpAnnualReview {color:#814507}
+      #tpAnnualDialog[id] .tpAnnualValid {color:#086854;font-weight:600}
+      #tpAnnualDialog[id] small {margin-top:3px;color:var(--tp-muted);font:14px/1.35 "Segoe UI",Arial,sans-serif}
+      #tpAnnualDialog[id] td button {display:block;margin-top:8px;font-size:14px;padding:6px 12px;min-height:34px}
+      #tpAnnualDialog details {border-left:4px solid #c68a2d;background:#fff8e9;margin-top:9px;padding:10px;color:#163249}
+      #tpAnnualDialog summary {cursor:pointer;font-weight:600}
+      #tpAnnualDialog details p {margin:8px 0 0}
+      #tpAnnualDialog #tpAnnualMatch {
+        margin:0 var(--tp-pad) 20px;border:0;border-bottom:1px solid var(--tp-border);
+        background:white;padding:8px 3px 20px;max-height:53vh;
+      }
+      #tpAnnualDialog #tpAnnualMatch .tpMatchPerson {margin:4px 0 15px;color:var(--tp-muted)}
+      #tpAnnualDialog #tpAnnualMatch .tpMatchStatus, #tpAnnualDialog #tpAnnualReport p:last-child {
+        background:#fff4dc;color:#814507;padding:14px 17px;border-radius:7px;margin:12px 0;
+      }
+      #tpAnnualDialog #tpAnnualMatch .tpMatchCandidates:not(:empty) {
+        margin:12px 0;display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;
+      }
+      #tpAnnualDialog #tpAnnualMatch .tpMatchCandidates > * {margin:0;padding:14px;gap:12px}
+      #tpAnnualDialog #tpAnnualMatch .tpMatchCandidates > label {align-items:center}
+      #tpAnnualDialog #tpAnnualMatch .tpMatchWarning {color:var(--tp-muted);font-size:15px;margin-bottom:14px}
+      #tpAnnualDialog #tpAnnualMatch .tpMatchSave {float:right}
+      #tpAnnualDialog #tpAnnualMatch .tpMatchCancel {margin:0 6px 6px 0}
+      #tpAnnualDialog #tpAnnualReport:not([hidden]) {
+        padding:0 var(--tp-pad) 18px;background:white;border:0;display:grid;gap:8px 16px;
+        grid-template-columns:repeat(2,minmax(0,1fr));font-size:15px;
+      }
+      #tpAnnualDialog #tpAnnualReport > * {grid-column:1/-1;margin:0}
+      #tpAnnualDialog #tpAnnualReport > strong {font-size:24px;letter-spacing:-.5px}
+      #tpAnnualDialog #tpAnnualReport p:is(:nth-of-type(3),:nth-of-type(6)) {
+        grid-area:4/1/5/2;border:1px solid var(--tp-border);padding:14px 16px;border-radius:8px;
+      }
+      #tpAnnualDialog #tpAnnualReport p:nth-of-type(6) {grid-column:2/3}
+      #tpAnnualDialog #tpAnnualReport p:nth-of-type(3)::before {content:"Autorisation"}
+      #tpAnnualDialog #tpAnnualReport p:nth-of-type(6)::before {content:"Offentligt tilsyn"}
+      #tpAnnualDialog #tpAnnualReport p:is(:nth-of-type(3),:nth-of-type(6))::before {
+        display:block;font-weight:650;font-size:17px;background:var(--tp-surface);border-bottom:1px solid var(--tp-border);
+        margin:-14px -16px 12px;border-radius:8px 8px 0 0;padding:10px 16px;
+      }
+      #tpAnnualDialog[id] footer {
+        padding:16px var(--tp-pad);background:var(--tp-surface);color:#465f72;font-size:14px;border-color:var(--tp-border);
+      }
+      /* Give the partial report a side column where both it and the list fit.
+         A closed dialog or cleared report must never be shown by presentation CSS. */
+      @media(min-width:1100px) {
+        #tpAnnualDialog[open]:has(#tpAnnualReport:is([data-phase=stopped],[data-phase=failed]):not([hidden])) {
+          display:grid;grid-template-columns:minmax(0,1.9fr) minmax(0,1fr);
+          column-gap:18px;background:var(--tp-surface);
+          & > * {grid-column:1/-1}
+          & .tpAnnualTable {
+            grid-column:1;align-self:start;margin-right:0;background:white;max-height:54vh;
+          }
+          & #tpAnnualReport:not([hidden]) {
+            display:block;grid-column:2;align-self:start;margin:0 var(--tp-pad) 18px 0;
+            border:1px solid var(--tp-border);border-radius:9px;padding:18px;font-size:14px;
+          }
+          & #tpAnnualReport strong {font-size:18px}
+          & #tpAnnualReport p {margin:7px 0}
+          & #tpAnnualReport p:is(:nth-of-type(3),:nth-of-type(6)) {margin:12px 0}
+          & #tpAnnualStatus {color:#814507}
+        }
+      }
+      @media(max-width:850px) {
+        #tpAnnualDialog #tpAnnualMatch .tpMatchSave {float:none;margin-bottom:8px}
+      }
+      @media(max-width:700px) {
+        #tpAnnualDialog[id] {width:calc(100vw - 12px)}
+        #tpAnnualDialog header::before,#tpAuthorizationLookupPopup::before,
+        #popup_master_util_loading_content:has(.tp-cpr-lookup-action)::before {font-size:15px}
+        #tpAnnualDialog[id] header::before {content:"";padding-left:50px}
+        #tpAnnualDialog[id] header h2 {border:0;padding:0;font-size:16px}
+        #tpAnnualDialog[id] :is(th,td) {padding:9px;font-size:14px}
+        #tpAnnualDialog #tpAnnualReport:not([hidden]) {display:block}
+        #tpAnnualDialog #tpAnnualReport > p {margin:9px 0}
+        #tpAnnualDialog #tpAnnualMatch .tpMatchCandidates:not(:empty) {display:block}
+        #tpAnnualDialog #tpAnnualMatch .tpMatchCandidates a {display:block;padding-top:0}
+        #tpAuthorizationLookupPopup #tpAuthorizationLookupPopupTitle {font-size:21px}
+        #tpAuthorizationLookupPopup #tpAuthorizationCandidates > div {display:block}
+        #tpAuthorizationLookupPopup #tpAuthorizationCandidates button {margin-top:8px}
+        #tpAuthorizationLookupPopup #tpAuthorizationLookupDetails:not([hidden]) {gap:12px;padding:12px}
+      }
+      @media(max-width:420px) {
+        #tpAuthorizationLookupPopup::before {content:"Autorisation"}
+        #popup_master_util_loading_content:has(.tp-cpr-lookup-action)::before {content:"CPR-opslag"}
+      }
+    `;
+  }
+  // Fixed paths only. No account data or diagnostic content enters SVG or HTML.
+  function settingsIcon(kind) {
+    const paths = {
+      gear:'M10 2h4l.7 2.4 2.4 1.4 2.6-.6 2.1 3.6L20 11v2l1.8 2.2-2.1 3.6-2.6-.6-2.4 1.4L14 22h-4l-.7-2.4-2.4-1.4-2.6.6-2.1-3.6L4 13v-2L2.2 8.8l2.1-3.6 2.6.6 2.4-1.4z M15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0',
+      week:'M3 5h18v16H3z M7 3v4m10-4v4M3 10h18M7 14h2m3 0h2m3 0h1M7 17h2m3 0h2',
+      pulse:'M2 12h5L10 3l4 18 3-9h5',
+      history:'M3 4v6h6M3 10a9 9 0 1 1 2 8M12 7v5l4 2',
+      lock:'M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3M12 15v2',
+      phone:'M5 3h4l1 5-2 2c1 3 3 5 6 6l2-2 5 1v4a2 2 0 0 1-2 2C10 21 3 14 3 5a2 2 0 0 1 2-2z'
+    };
+    const icon=document.createElementNS('http://www.w3.org/2000/svg','svg');
+    icon.setAttribute('viewBox','0 0 24 24');
+    icon.setAttribute('width','20');
+    icon.setAttribute('height','20');
+    icon.setAttribute('class','tpSettingsIcon');
+    icon.setAttribute('aria-hidden','true');
+    const path=document.createElementNS(icon.namespaceURI,'path');
+    path.setAttribute('d',paths[kind]);
+    icon.append(path);
+    return icon;
+  }
+
+  function settingsHeader(dialog,kind) {
+    const bar=document.createElement('header');
+    const close=dialog.querySelector('button[aria-label="Luk"]');
+    const title=document.createElement('strong');
+    title.textContent='TP Notifikationer';
+    bar.append(settingsIcon(kind),title);
+    if (close) bar.append(close);
+    dialog.prepend(bar);
+  }
+
+  function settingsRow(parent,fields,head=false) {
+    const line=document.createElement('div');
+    line.className=head?'tpDataLine tpDataHead':'tpDataLine';
+    line.setAttribute('role','row');
+    for (const [index,value] of fields.entries()) {
+      const field=document.createElement('span');
+      field.setAttribute('role',head?'columnheader':'cell');
+      field.textContent=value;
+      if (!head) field.dataset.label=parent.firstElementChild.children[index].textContent;
+      line.append(field);
+    }
+    parent.append(line);
+    return line;
+  }
+
+  function initPanelSettings(panel) {
+    // The existing menu is created lazily by the gear button.
+    panel.querySelector('#tpGearBtn').addEventListener('click',()=>{
+      const menu=document.getElementById('tpMenu');
+      if (!menu || menu.style.display==='none') return;
+      let size=menu.querySelector('#tpPanelSize');
+      if (!size) {
+        menu.querySelector('header').prepend(settingsIcon('gear'));
+        menu.querySelector('.tpPrefWeek h3').prepend(settingsIcon('week'));
+        const view=document.createElement('section');
+        view.className='tpPrefView';
+        view.innerHTML='<h3>Visning</h3><div class="tpPrefRow tpPrefSpace"><div><b>Husker panelstørrelse</b><small>Mini eller kompakt</small></div><span id="tpPanelSize"></span></div>';
+        menu.querySelector('#tpUpdateSection').after(view);
+        size=view.querySelector('#tpPanelSize');
+      }
+      size.textContent=panel.dataset.collapsed==='true'?'Mini':'Kompakt';
+    });
+  }
+
+  function settingsStyles() {
+    return `
+      :is(#tpMenu,#tpIPnordicGuide,dialog:is(#tpDiagDialog,#tpDiagSharingDialog,#tpEventJournalDialog,#tpDeliveryStatus)) {
+        --tp-ink:#163249;--tp-blue:#12547a;--tp-stroke:#d8e3ea;--tp-pale:#f3f7fa;--tp-muted:#536e80;
+        box-sizing:border-box; border:1px solid #b5cddc !important; color:var(--tp-ink) !important;
+        border-radius:10px !important; box-shadow:0 10px 38px #12354b38 !important;
+        background:#fff !important; padding:0 !important; font:15px/1.45 "Segoe UI",Arial,sans-serif !important;
+        font-variant-numeric:tabular-nums !important; text-align:left; overflow-wrap:anywhere; overscroll-behavior:contain;
+        & *{box-sizing:border-box;font-family:inherit}
+        & > header, & > footer {width:auto;height:auto;margin:0;box-shadow:none;float:none;inset:auto}
+        & > footer {position:static}
+        & > header{
+          position:sticky;top:0;z-index:2;display:flex;align-items:center;gap:10px;justify-content:flex-start;
+          min-height:53px;padding:8px 18px !important;color:#fff !important;background:#113752 !important;
+          font:650 17px/1.3 "Segoe UI",Arial,sans-serif;letter-spacing:-.25px;border:0;
+        }
+        & > header strong{font:inherit;color:inherit}
+        & .tpSettingsIcon{flex:none;width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+        & :is(button,select,input[type=password]){
+          min-height:36px;max-width:100%;margin:0;padding:7px 12px;border:1px solid #bfd0dd;
+          border-radius:6px;box-shadow:none;background:white;color:var(--tp-blue);cursor:pointer;
+          font:600 14px/1.35 "Segoe UI",Arial,sans-serif;white-space:normal;
+        }
+        & :is(select,input[type=password]){color:var(--tp-ink);font-weight:400}
+        & input[type=password]{cursor:text}
+        & button:hover:not(:disabled){background:#e8f3fa}
+        & button:disabled{opacity:.65;cursor:default}
+        & :is(#tpSaveUserKeyMenu,#tpIPnordicStartTest:not(:disabled),[data-enable],.tpActionPrimary){
+          color:white !important;background:var(--tp-blue) !important;border-color:var(--tp-blue) !important;
+        }
+        & :is(#tpSaveUserKeyMenu,#tpIPnordicStartTest,[data-enable],.tpActionPrimary):hover:not(:disabled){background:#0b4060 !important}
+        & > header button{
+          flex:none;display:grid;place-items:center;float:none !important;margin:0 -5px 0 auto !important;
+          width:32px !important;height:32px !important;min-height:32px !important;font-size:23px !important;
+          font-weight:400;line-height:1 !important;border:none !important;padding:0 !important;
+          color:white !important;background:transparent !important;
+        }
+        & > header button:hover:not(:disabled){background:#ffffff25 !important}
+        & :focus-visible{outline:2px solid #287ca5;outline-offset:1px}
+        & > header :focus-visible{outline-color:white}
+      }
+      #tpMenu {
+        width:min(421px,100vw - 16px);
+        & > section {padding:13px 20px}
+        & > section + section {border-color:var(--tp-stroke)}
+        & h3 {display:flex;gap:8px;align-items:center;font-size:16px;font-weight:650}
+        & h3 .tpSettingsIcon {width:18px;height:18px}
+        & :is(p,small,a,summary,.tpPrefLabel) {font-size:14px}
+        & .tpPrefRow{gap:7px}
+        & #tpUpdateSection {background:white}
+        & #tpUpdateSection details {margin-top:5px}
+        & .tpPrefView h3 {text-transform:uppercase;letter-spacing:1.1px;font-size:12px;color:var(--tp-muted);margin-bottom:6px}
+        & .tpPrefView b {font-weight:600}
+        & #tpPanelSize {color:#126957;background:#e6f5f0;padding:4px 10px;font-size:13px;font-weight:600;border-radius:20px}
+        & input[type=checkbox]{width:16px;height:16px;flex:none}
+        & .tpPrefWeek {background:var(--tp-pale);padding-block:16px}
+        & #tpWeeklyStatus:not(:empty) {flex-basis:100%;margin:3px 0;padding:9px 12px;background:#eaf4fb;color:var(--tp-blue);border-radius:7px;font-size:15px;font-weight:600}
+        & #tpWeeklyStatus:is([data-state=current],[data-state=published]) {background:#e6f5f0;color:#13604f}
+        & #tpWeeklyStatus:is([data-state=current],[data-state=published])::before {content:'✓';margin-right:9px}
+        & #tpWeeklyStatus[data-state=unavailable] {background:#fff6e3;color:#8e5500}
+        & #tpUserKeyMenu {width:100%;min-height:39px}
+        & :is(button,a,summary,input){scroll-margin-block:58px 8px}
+      }
+      #tpIPnordicGuideBackdrop,dialog:is(#tpDiagDialog,#tpDiagSharingDialog,#tpEventJournalDialog,#tpDeliveryStatus)::backdrop{background:#13334a26 !important}
+      dialog:is(#tpDiagDialog,#tpDiagSharingDialog,#tpEventJournalDialog,#tpDeliveryStatus) {
+        max-height:calc(100vh - 32px) !important;
+        & > strong {display:block;margin:17px 20px 14px;font-size:21px;letter-spacing:-.3px;font-weight:650}
+        & > footer {display:flex;gap:8px;flex-wrap:wrap;justify-content:space-between;align-items:center;border-top:1px solid var(--tp-stroke);background:var(--tp-pale);padding:13px 20px;color:var(--tp-muted);font-size:14px}
+        & .tpDataLine{display:grid;grid-template-columns:var(--tp-cols);align-items:center;gap:9px;min-height:43px;padding:8px 20px;font-size:14px;border-top:1px solid #e0e9ef}
+        & .tpDataHead{background:var(--tp-pale);min-height:34px;font-size:13px;color:var(--tp-muted);font-weight:600}
+        & .tpDataLine span:last-child{text-align:right}
+        & [role=table]:empty{display:none}
+        & [role=status]{color:var(--tp-muted);font-size:14px}
+      }
+      #tpDiagDialog{width:758px !important;--tp-cols:68px 65px 1.05fr 1.05fr 1.5fr 76px}
+      #tpEventJournalDialog{width:697px !important;--tp-cols:1.12fr 1.36fr 1.1fr 83px}
+      #tpEventJournalDialog .tpFilters{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 20px 15px}
+      #tpEventJournalDialog [data-status]{margin-left:auto}
+      #tpEventJournalDialog [data-rows] [role=cell]:last-child{font:13px Consolas,monospace;color:#50697b}
+      #tpDiagSharingDialog{
+        width:498px !important;
+        & > :is(div,label){display:block;margin:14px 20px;font-size:14px}
+        & > label {font-weight:600}
+        & input[data-token]{display:block;width:100%;margin:7px 0 10px}
+        & .tpAboutSharing {background:#eaf4fb;color:var(--tp-blue);padding:14px 15px;border-radius:7px}
+        & .tpAboutSharing b {display:block;font-size:15px;margin-bottom:4px}
+      }
+      #tpDeliveryStatus {
+        width:1080px !important;background:#f2f7fa !important;
+        & > header button[aria-label="Luk"] {margin-left:auto;background:transparent;color:#fff;min-width:36px;font-size:23px;border:0;padding:0}
+        & > header span {border-left:1px solid #fff6;padding-left:13px;font-size:15px;white-space:nowrap}
+        & .tpDriftIntro, & .tpDriftGrid {padding:20px 24px 0}
+        & .tpDriftIntro {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+        & .tpDriftIntro h2 {margin:0;color:#113752;font:700 25px/1.3 "Segoe UI",sans-serif}
+        & small {display:block;color:#52697b;font-size:13px;line-height:1.55}
+        & .tpDriftGrid {display:grid;grid-template-columns:1fr 1fr;gap:16px;align-items:start;padding-bottom:18px}
+        & .tpDriftGrid > section {background:#fff;border:1px solid #d5e0e8;border-radius:10px;overflow:hidden;min-width:0}
+        & .tpDriftGrid [hidden] {display:none !important}
+        & .tpDriftGrid footer {position:static;inset:auto;width:auto;height:auto;margin:0;float:none;background:transparent;box-shadow:none}
+        & .tpDriftGrid .tpDriftTabs, & .tpDriftGrid footer {display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:8px 10px}
+        & .tpDriftGrid .tpDriftTabs button {border:0;border-bottom:3px solid transparent;border-radius:0;font-size:14px;padding:7px 8px}
+        & .tpDriftGrid .tpDriftTabs button[aria-pressed=true] {border-bottom-color:#127bb0}
+        & .tpDriftGrid :is(.tpDriftTabs button,summary):hover {background:#e8f4fa}
+        & .tpDriftGrid :is(.tpSourceState,.tpDriftChannel,#tpDriftAccount) {display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap;padding:10px 16px;border-top:1px solid var(--tp-stroke)}
+        & .tpDriftGrid :is(.tpSourceState,.tpDriftChannel,#tpDriftAccount) > div {min-width:0}
+        & #tpDriftAccount span {display:block;font-size:14px;overflow-wrap:anywhere}
+        & .tpDriftChannel span {color:#505f75;font-weight:600;font-size:13px}
+        & .tpDriftChannel [data-current=true]{color:#126957}
+        & .tpDriftGrid footer {border-top:1px solid var(--tp-stroke);justify-content:space-between}
+        & .tpDriftGrid p {font-size:14px;margin:6px 0 11px}
+        & .tpDriftGrid > section > section > p {color:#805000;font-size:13px;margin:8px 16px}
+        & .tpDriftGrid > section:last-child > :is(div,p) {margin:0 16px 12px}
+        & .tpDriftGrid .tpDriftHead {margin:0 0 14px !important;padding:13px 16px;border-bottom:1px solid var(--tp-stroke);font-size:18px;font-weight:700}
+        & .tpDriftAnswer {background:#eaf6f3;color:#075b50;padding:12px;border-radius:7px}
+        & .tpDriftAnswer[data-warning=true] {background:#fff4db;color:#815000}
+        & .tpDriftAnswer small {color:inherit;margin-top:3px;font-size:14px}
+        & .tpDriftGrid .tpDriftIncoming {border-top:1px solid var(--tp-stroke);padding-top:12px;color:#163249}
+        & .tpDriftIncoming > strong {display:block;margin-bottom:6px;font-size:16px}
+        & .tpDriftIncoming > div {display:flex;flex-wrap:wrap;justify-content:space-between;gap:2px 12px;padding:3px 0;font-size:14px}
+        & .tpDriftIncoming > div > :last-child {margin-left:auto;font-variant-numeric:tabular-nums;font-weight:600}
+        & .tpDriftIncoming small[data-waiting=true] {margin-top:5px;padding:6px 9px;border-radius:6px;background:#fff4db;color:#815000}
+        & details {margin:9px 0;color:#12547a}
+        & details summary {cursor:pointer;font-size:14px;font-weight:600}
+        & details > div {padding:9px 0}
+        & details > div > small {display:inline-block;margin-right:10px}
+        & .tpDriftStep {display:flex;gap:12px;align-items:baseline;color:#113752;font-size:14px}
+        & .tpDriftStep time {color:#52697b;flex-shrink:0;font-size:13px}
+        & .tpDriftStep b {padding:8px 0 8px 13px;border-left:2px solid #84bec4}
+        @media(max-width:850px) {
+          & .tpDriftGrid {grid-template-columns:1fr}
+          & .tpDriftIntro, & .tpDriftGrid {padding:12px 10px 0}
+          & .tpDriftGrid .tpDriftTabs button {font-size:13px;padding:6px}
+          & .tpDriftIntro h2 {font-size:20px}
+          & .tpDriftGrid :is(.tpSourceState,.tpDriftChannel,#tpDriftAccount) {padding:9px 12px}
+        }
+        & > :is(p,div){padding:12px 20px !important;margin:0;border-top:1px solid var(--tp-stroke)}
+        & > p[style] {background:#fff0ee;color:#972836 !important}
+        & > div > p {margin:0 0 11px !important}
+        & > .tpSourceState {display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}
+        & .tpSourceState small {display:block;color:#52697b;font-size:13px}
+        & .tpSourceState span {color:#805000;font:600 13px/1.4 "Segoe UI",Arial,sans-serif}
+        & .tpSourceState [data-current=true]{color:#126957}
+        & .tpRetryNote {background:#fff6e3;color:#805000;font-size:14px;border-radius:7px;padding:12px 14px}
+        & .tpRetryNote strong {display:block;margin-bottom:3px;font-size:15px}
+        & > div button {margin:4px 6px 0 0 !important}
+        & > .tpActionPrimary {display:block;margin:14px 20px 16px auto !important}
+      }
+      #tpPanelBody #tpRuntimeWarning[role=alert],body > #tpRuntimeWarning[role=alert]{
+        color:#972836 !important;background:#fff0ee !important;padding:10px 12px !important;
+        font:13px/1.4 "Segoe UI",Arial,sans-serif !important;border-radius:7px;margin:6px 0 !important;
+      }
+      #tpIPnordicGuideBackdrop #tpIPnordicGuide {
+        width:600px;
+        & .tp-ip-step{padding:15px 20px;border-color:var(--tp-stroke)}
+        & .tp-ip-step-title{font-size:16px;font-weight:650;flex-wrap:wrap;gap:9px}
+        & .tp-ip-step-number{background:var(--tp-blue);font-size:13px;width:23px;height:23px}
+        & .tp-ip-state{font-size:14px}
+        & .tp-ip-state[data-state=success]{color:#126957}
+        & .tp-ip-state[data-state=error]{color:#972836}
+        & .tp-ip-state[data-state=warning]{color:#8e5500}
+        & .tp-ip-settings{background:#eaf4fb;border:0;border-radius:7px;padding:12px 14px;color:var(--tp-blue);font-size:14px}
+        & .tp-ip-settings span::before{color:#126957}
+        & :is(.tp-ip-path,#tpIPnordicTestText,#tpIPnordicConnectionText){font-size:14px;color:var(--tp-muted)}
+        & #tpIPnordicGuideLogin:not([hidden]){display:inline-block;margin:8px 10px 0 0;color:var(--tp-blue);white-space:nowrap;font-size:14px}
+        & #tpIPnordicGuideRetry{margin-top:8px}
+        & #tpIPnordicGuideFooter{padding:13px 20px;background:var(--tp-pale)}
+        & .tp-ip-actions{gap:8px}
+      }
+      @media(max-width:680px){
+        :is(#tpDiagDialog,#tpEventJournalDialog) .tpDataLine:not(.tpDataHead){
+          display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 10px;padding:10px 14px;
+        }
+        :is(#tpDiagDialog,#tpEventJournalDialog) .tpDataLine.tpDataHead{display:none}
+        :is(#tpDiagDialog,#tpEventJournalDialog) .tpDataLine [role=cell]{text-align:left}
+        :is(#tpDiagDialog,#tpEventJournalDialog) .tpDataLine [role=cell]::before{
+          content:attr(data-label);display:block;font-weight:600;font-size:12px;color:var(--tp-muted)
+        }
+        #tpMenu > section {padding:12px}
+        #tpIPnordicGuideBackdrop #tpIPnordicGuide .tp-ip-step {padding:12px}
+      }
+    `;
+  }
+
+  // Everything in this view is a local snapshot. Read the site identity on demand
+  // without changing phone ownership, recipient preferences or diagnostic payloads.
+  function driftAccount(dialog, parent, phone, right) {
+    const row = document.createElement('div');
+    row.id = 'tpDriftAccount';
+    row.innerHTML = '<div><strong>SharePoint-konto</strong><span translate="no" role="status"></span><small></small></div><button type="button">Tjek igen</button>';
+    parent.after(row);
+    const value = row.querySelector('span'), when = row.querySelector('small'), button = row.querySelector('button');
+    const calls = document.createElement('div');
+    calls.className = 'tpDriftIncoming';
+    calls.setAttribute('role','group');
+    calls.setAttribute('aria-label','Indgående opkald');
+    right.append(calls);
+    let revision = 0, expiry, refreshTimer, confirmedEmail = '', validUntil = 0;
+    const invalidate = () => {
+      revision++;
+      clearTimeout(expiry);
+      clearInterval(refreshTimer);
+      confirmedEmail = '';
+      validUntil = 0;
+      driftPhoneSnapshot(calls,phone,null,false);
+      value.textContent = 'Konto ikke bekræftet';
+      when.textContent = '';
+      button.disabled = false;
+    };
+    const refresh = () => {
+      if (!confirmedEmail) return;
+      if (!dialog.open || !dialog.isConnected || document.hidden || now() >= validUntil) { invalidate(); return; }
+      let health;
+      try { health = getPhoneHealth(confirmedEmail); } catch (_) { health = null; }
+      driftPhoneSnapshot(calls,phone,health,true);
+    };
+    const onStorage = event => {
+      if (event.key === null) invalidate();
+      else if (event.key === PHONE_HEALTH_KEY) refresh();
+    };
+    const close = () => {
+      invalidate();
+      document.removeEventListener('visibilitychange', invalidate);
+      window.removeEventListener('pagehide', invalidate);
+      window.removeEventListener('storage', onStorage);
+    };
+    dialog.addEventListener('close', close, {once:true});
+    document.addEventListener('visibilitychange', invalidate);
+    window.addEventListener('pagehide', invalidate);
+    window.addEventListener('storage', onStorage);
+    async function check() {
+      invalidate();
+      if (document.hidden) return;
+      const request = revision;
+      button.disabled = true;
+      value.textContent = 'Kontrollerer konto…';
+      const url = TP_CALL_QUEUE.spSite.replace(/\/$/,'') + '/_api/web/currentuser?$select=Email';
+      const current = () => request === revision && dialog.isConnected && dialog.open && !document.hidden;
+      try {
+        const response = await gmRequest({url,trace:{step:'drift',checkId:diagnostics.nextCheck()},headers:{Accept:'application/json;odata=nometadata','Cache-Control':'no-cache'}});
+        if (!current()) return;
+        if (response.status !== 200 || !response.finalUrl || new URL(response.finalUrl).href !== new URL(url).href) throw new Error('Unconfirmed');
+        const result = JSON.parse(response.responseText);
+        const email = result?.Email ?? result?.d?.Email;
+        if (typeof email !== 'string' || email.length>254 || !/^[^\s@<>\u0000-\u001f]+@[^\s@<>\u0000-\u001f]+\.[^\s@<>\u0000-\u001f]+$/u.test(email)
+          || (result?.d?.Email && result.d.Email !== email)) throw new Error('Unconfirmed');
+        value.textContent = email;
+        when.textContent = 'Bekræftet kl. ' + new Date().toLocaleTimeString('da-DK');
+        confirmedEmail = email.toLowerCase();
+        validUntil = now()+60000;
+        expiry = setTimeout(invalidate,60000);
+        // A storage event only reaches other tabs. On the writing tab re-read
+        // the local summary while the confirmed account remains visible.
+        refreshTimer = setInterval(refresh,TP_CALL_QUEUE.pollMs);
+        refresh();
+      } catch (error) {
+        if (current()) value.textContent = [401,403].includes(error?.status) ? 'Log ind på SharePoint' : 'Kunne ikke bekræfte kontoen';
+      } finally { if (current()) button.disabled = false; }
+    }
+    button.addEventListener('click',check);
+    return check;
+  }
+
+  function driftPhoneSnapshot(calls,phone,health,verified) {
+    const heading = document.createElement('strong');
+    heading.textContent = 'Indgående opkald';
+    calls.replaceChildren(heading);
+    const flag = phone.querySelector('span');
+    flag.dataset.current = 'false';
+    flag.removeAttribute('title');
+    const current = now();
+    const valid = t => Number.isSafeInteger(t) && t>0 && t<=current;
+    if (!verified || !health || ![health.checkedAt,health.receivedAt,health.handledAt,health.errorAt].some(valid)) {
+      flag.textContent = verified?'Ikke målt':'Afventer konto';
+      const empty = document.createElement('small');
+      empty.textContent = verified?'Ingen målinger for denne konto.':'Bekræft SharePoint-kontoen for at se telefonstatus.';
+      calls.append(empty);
+      return;
+    }
+    const recent = phoneStatusFresh(health.checkedAt,current);
+    flag.textContent = health.waiting ? (health.delayed ? 'Forsinket · prøver igen' : 'Kræver kontrol')
+      : recent ? 'Forbindelse OK' : 'Afventer kontrol';
+    if (recent && !health.waiting) {
+      flag.dataset.current = 'true';
+      flag.title = 'SharePoint svarer. Seneste modtagne opkald vises under Indgående opkald.';
+    }
+    const issue = {
+      queue:'Køen kunne ikke læses',login:'Log ind på SharePoint',lookup:'Nummeropslag mislykkedes',
+      busy:'Flerfanelåsen var optaget',missing:'Nummer mangler',exhausted:'Ingen flere forsøg'
+    };
+    const line = (label,at) => {
+      const row = document.createElement('div'), title = document.createElement('span');
+      title.textContent = label;
+      const stamp = document.createElement(valid(at)?'time':'span');
+      if (valid(at)) {
+        const date = new Date(at);
+        stamp.dateTime = date.toISOString();
+        const today = date.toDateString()===new Date(current).toDateString();
+        stamp.textContent = (today?'':date.toLocaleDateString('da-DK')+' ') + date.toLocaleTimeString('da-DK');
+      } else stamp.textContent = '–';
+      row.append(title,stamp);
+      calls.append(row);
+    };
+    line('Seneste køkontrol',health.checkedAt);
+    line('Seneste opkald i køen',health.receivedAt);
+    line('Senest behandlet',health.handledAt);
+    line('Seneste fejl',health.errorAt);
+    if (health.waiting || valid(health.errorAt)) {
+      const detail = document.createElement('small');
+      detail.textContent = Object.hasOwn(issue,health.error)?issue[health.error]:'Ukendt fejl';
+      detail.dataset.waiting = String(!!health.waiting);
+      calls.append(detail);
+    }
+  }
+
+  function paintDriftMail(line) {
+    const mail = loadJson(MAIL_STATUS_KEY,{}) || {}, enabled = getLocalMailPushEnabled();
+    const recent = mail.checkedAt>0 && mail.checkedAt<=now() && now()-mail.checkedAt<=TP_MAIL_PUSH.pollMs*3;
+    const flag = line.querySelector('span'), detail = line.querySelector('small');
+    const status = !enabled ? 'Fra' : !recent ? 'Afventer' : mail.issue === 'login' ? 'Log ind på SharePoint'
+      : mail.issue === 'delayed' ? 'Forsinket · prøver igen'
+      : mail.issue || mail.showLogin || mail.statusText === 'fejl' ? 'Kontrol fejlede'
+      : mail.statusText === 'til' && mail.confirmed !== false ? 'Til' : 'Afventer';
+    flag.textContent = status;
+    flag.dataset.current = String(status === 'Til');
+    detail.textContent = recent && enabled && status !== 'Afventer'
+      ? 'Status kl. '+new Date(mail.checkedAt).toLocaleTimeString('da-DK') : 'Dit personlige valg';
+  }
+
+  function driftHistory(row, job) {
+    const details = document.createElement('details'), summary = document.createElement('summary');
+    summary.textContent = 'Vis teknisk forløb';
+    details.append(summary);
+    row.append(details);
+    details.addEventListener('toggle',async () => {
+      if (!details.open || details.dataset.read) return;
+      details.dataset.read = '1';
+      const body = document.createElement('div');
+      details.append(body);
+      const ref = job.diagnosticTrace;
+      if (!eventJournal.validTrace(ref)) { body.textContent = 'Ingen sikker reference for denne afsendelse.'; return; }
+      body.textContent = 'Henter lokale oplysninger…';
+      try {
+        const report = await eventJournal.report();
+        if (!details.isConnected) return;
+        const kind = {msg:'messages',int:'interest',mail:'mail'}[job.kind];
+        // IndexedDB returns equal-millisecond events in random UUID order.
+        // Within one attempt, initiation precedes a recorded result.
+        const step = e => e.status==='queued' ? 0 : e.status==='sending' ? 1 : 2;
+        const events = report.entries.filter(e=>e.trace===ref && e.stage==='delivery' && e.kind===kind).sort((a,b)=>a.at-b.at || (a.attempt??0)-(b.attempt??0) || step(a)-step(b));
+        const labels = {queued:'I kø',sending:'Afsendelse startet',sent:'Accepteret af Pushover',unknown:'Uafklaret svar fra Pushover',
+          retry:'Afventer nyt forsøg',waiting:'Afventer',blocked:'Stoppet',cancelled:'Annulleret',expired:'Udløbet'};
+        body.replaceChildren();
+        const lines = [];
+        for (const e of events) {
+          const line = document.createElement('div'), at = document.createElement('time'), stage = document.createElement('b');
+          line.className = 'tpDriftStep';
+          at.textContent = new Date(e.at).toLocaleTimeString('da-DK');
+          at.title = new Date(e.at).toLocaleDateString('da-DK');
+          stage.textContent = labels[e.status] || 'Ukendt trin';
+          line.append(at,stage); body.append(line);
+          lines.push(at.title+' '+at.textContent+' '+stage.textContent);
+        }
+        const note = document.createElement('p');
+        note.textContent = events.length ? 'Kun kendte trin i køen. Visning på telefonen skal bekræftes dér.' : 'Ingen gemte trin med denne reference.';
+        if (report.truncated || !report.storageAvailable) note.textContent += ' Loggen kan være ufuldstændig.';
+        const copy = document.createElement('button'), caption = document.createElement('small');
+        copy.type = 'button'; copy.textContent = 'Kopiér status';
+        caption.textContent = 'Reference · ' + ref.slice(0,8).toUpperCase();
+        copy.onclick = async () => {
+          try {
+            await navigator.clipboard.writeText(['TP '+TP_VERSION,ref,...lines].join('\n'));
+            copy.textContent = 'Kopieret';
+          } catch (_) { copy.textContent = 'Kunne ikke kopiere'; }
+        };
+        body.append(note,caption,copy);
+      } catch (_) { body.textContent = 'Forløbet kunne ikke hentes.'; }
+    });
+  }
+
+  function driftLayout(dialog, jobs, available, warnings) {
+    dialog.setAttribute('aria-label','Drift og notifikationer');
+    const heading = dialog.querySelector(':scope > strong');
+    heading.remove();
+    const bar = dialog.querySelector('header');
+    const label = document.createElement('span');
+    label.textContent = 'Drift';
+    bar.append(label);
+    const close = document.createElement('button');
+    close.type = 'button';close.setAttribute('aria-label','Luk');close.textContent = '×';
+    close.addEventListener('click',()=>dialog.close());
+    bar.append(close);
+    const intro = document.createElement('section'), grid = document.createElement('section');
+    intro.className = 'tpDriftIntro';
+    const leader = getLeader();
+    intro.innerHTML = '<div><h2>Drift og notifikationer</h2><small></small></div>';
+    intro.querySelector('small').textContent = 'Version ' + TP_VERSION + ' · ' + (isLeader() ? 'Denne fane styrer kontrollerne' :
+      leader?.until > now() ? 'En anden fane styrer kontrollerne' : 'Afventer en ansvarlig fane');
+    const button = (parent,text,action) => {
+      const item = document.createElement('button');
+      item.type='button'; item.textContent=text; item.addEventListener('click',action); parent.append(item);
+      return item;
+    };
+    const open = action => () => { dialog.close(); action(); };
+    button(intro,'Indstillinger',open(()=>document.getElementById('tpGearBtn')?.click()));
+    grid.className = 'tpDriftGrid';
+    const left = document.createElement('section'), right = document.createElement('section');
+    // Temponizer reserves the nav element for its absolutely positioned sidebar.
+    const nav = document.createElement('div'), channels = document.createElement('section'), week = document.createElement('section');
+    nav.className = 'tpDriftTabs';
+    nav.setAttribute('role','navigation');
+    nav.setAttribute('aria-label','Visninger i Drift');
+    const select = weekly => {
+      week.hidden = !weekly; channels.hidden = weekly;
+      buttons.forEach((b,i)=>b.setAttribute('aria-pressed',String(i===Number(weekly))));
+    };
+    const buttons = [button(nav,'Kanaler',()=>select(false)),button(nav,'Ugerapport',()=>select(true))];
+    button(nav,'Hændelser · 7 dage',open(()=>void eventJournal.show()));
+    const summary = document.createElement('div');
+    summary.className = 'tpDriftHead';
+    summary.textContent = 'Pushover-afsendelser';
+    right.append(summary);
+    for (const item of [...dialog.children]) {
+      if (item === bar) continue;
+      if (item.classList.contains('tpSourceState') || item.hasAttribute('style') && item.tagName==='P' || item.dataset.sourceNote) channels.append(item);
+      else right.append(item);
+    }
+    const add = (kind,status,description,active=false,container=channels)=>{
+      const line=document.createElement('div');
+      line.className='tpDriftChannel';
+      const col=document.createElement('div'),title=document.createElement('strong'),sub=document.createElement('small'),flag=document.createElement('span');
+      title.textContent=kind;sub.textContent=description;flag.textContent=status;
+      flag.dataset.current=String(active);
+      col.append(title,sub);line.append(col,flag);container.append(line);
+      return line;
+    };
+    const count = jobs.length;
+    if(count > 20) summary.textContent += ' · Viser de seneste 20 af ' + count;
+    const expired = jobs.filter(j=>j.status==='expired').length;
+    const pending = jobs.some(j=>j.status==='unknown' || j.status==='blocked');
+    add('Pushover',!available?'Ukendt':pending?'Kræver kontrol':expired?'Udløbet':count?'Afventer':'Ingen i kø',
+      !available?'Køen kunne ikke læses':expired ? expired + ' udløbet' + (count>expired ? ' · ' + (count-expired) + ' øvrige' : '') : count ? count+' i kø eller til kontrol':'Ingen kendte afsendelser afventer',available&&!count);
+    const mail = add('Mailnotifikationer','Afventer','Dit personlige valg');
+    mail.id = 'tpDriftMail';
+    paintDriftMail(mail);
+    const phone = add('Telefon','Afventer konto','IPnordic');
+    const envelope=document.getElementById('tpHandoverBtn')?.title;
+    add('Overlevering',/Kunne ikke opdatere/.test(envelope||'')?'Afventer':'Konvolut',envelope||'Ingen bekræftet status');
+    add('Ugerapport',weeklyStatusLabels[weeklyStatus] || 'Ukendt','Seneste status i denne fane',['current','published'].includes(weeklyStatus),week);
+    const footer = document.createElement('footer');
+    button(footer,'Vis teknisk log',open(()=>diagnostics.show()));
+    button(footer,'Hent rapport',()=>diagnostics.download());
+    left.append(nav,channels,week,footer);
+    select(false);
+    const check = driftAccount(dialog,nav,phone,right);
+    const lead = document.createElement('div');
+    lead.className = 'tpDriftAnswer';
+    lead.dataset.warning = String(pending||expired>0||warnings||!available);
+    const title = document.createElement('strong'), hint = document.createElement('small');
+    const unknown = jobs.some(j=>j.status==='unknown');
+    title.textContent = !available?'Køen kan ikke læses':unknown?'Kvitteringen mangler':pending?'En afsendelse er stoppet':
+      expired?'Udløbet afsendelse':warnings?'Kontrollér kilderne':count?'Afsendelse afventer':'Ingen kendte afsendelser afventer';
+    hint.textContent = unknown?'Tjek Pushover på telefonen. Scriptet sender ikke automatisk igen.':
+      pending?'Kontrollér årsagen og Pushover, før du prøver igen.':expired?'Udløbne afsendelser sendes ikke igen. Kontrollér den oprindelige hændelse i Temponizer.':warnings?'Vent på næste kontrol. Se også den tekniske log, hvis problemet fortsætter.':
+      'Modtagelse på telefonen kan kun bekræftes dér.';
+    lead.append(title,hint);summary.after(lead);
+    grid.append(left,right);dialog.append(intro,grid);
+    return check;
+  }
+
+  // Guides 01, 08 and 09. State, hotkeys and focus belong to the existing controls.
+  function initPanelAppearance(panel) {
+    const title = panel?.querySelector('#tpHeader > div:first-child');
+    if (!title || document.getElementById('tpAppearanceStyles')) return;
+    title.title = 'TP Notifikationer';
+    const name = document.createElement('span');
+    name.className = 'tpFullName';
+    name.textContent = ' Notifikationer';
+    title.replaceChildren('TP',name);
+
+    const glyph = (d,cls = '') => {
+      const node = document.createElementNS('http://www.w3.org/2000/svg','svg');
+      node.setAttribute('viewBox','0 0 24 24');
+      node.setAttribute('aria-hidden','true');
+      if (cls) node.setAttribute('class',cls);
+      const path = document.createElementNS(node.namespaceURI,'path');
+      path.setAttribute('d',d);
+      node.append(path);
+      return node;
+    };
+    panel.querySelector('#tpGearBtn > svg').replaceWith(settingsIcon('gear'));
+    panel.querySelector('#tpHandoverBtn > svg').replaceWith(glyph('M3 5h18v14H3z M3 6l9 7 9-7'));
+    const reminder = panel.querySelector('#tpHandoverReminder > svg');
+    if (reminder) reminder.replaceWith(glyph('M5 10a7 7 0 0 1 14 0c0 5 2 6 2 7H3c0-1 2-2 2-7m5 10q2 3 4 0','tpReminderIcon'));
+    const sms = panel.querySelector('#tpSMSStatus');
+    sms.before(glyph('M3 6a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3v9a3 3 0 0 1-3 3H9l-6 4z M7 8h10M7 12h7','tpChannelIcon'));
+    const tel = panel.querySelector('#tpIPnordicStatus');
+    tel.parentElement.prepend(glyph('M7 3H4Q1 3 3 9c2 6 6 10 12 12q6 2 6-1v-4l-5-2-2 2q-4-2-6-6l2-2z','tpChannelIcon'));
+    const style = document.createElement('style');
+    style.id = 'tpAppearanceStyles';
+    style.textContent = `
+      #tpPanel {
+        --tp-ink:#163249;--tp-blue:#12547a;--tp-line:#dbe4ea;--tp-navy:#113752;
+        font:12px/1.25 "Segoe UI",Arial,sans-serif !important;
+        font-variant-numeric:tabular-nums !important;
+        color:var(--tp-ink);text-align:left;width:220px;box-sizing:border-box;
+        padding:0 !important;border:1px solid #c1d3df !important;
+        box-shadow:0 5px 17px #12364c29 !important;
+      }
+      #tpPanel[data-collapsed=true] {width:168px;border:0 !important;box-shadow:0 5px 17px #12364c35 !important}
+      #tpPanel #tpHeader {
+        height:34px;padding:0 4px 0 9px;gap:0 !important;margin:0 !important;
+        border-radius:7px 7px 0 0;background:var(--tp-navy);color:#fff;
+      }
+      #tpPanel #tpHeader>div:first-child {letter-spacing:-.3px;font:700 12.5px/1.25 "Segoe UI",Arial,sans-serif;flex:1}
+      #tpPanel #tpHeader>div:last-child {display:contents !important}
+      #tpPanel #tpHeader button,#tpPanel #tpPollingHealth {
+        position:relative;display:grid;place-items:center;box-sizing:border-box;
+        color:white;background:transparent;width:25px;height:26px;
+        border:0;border-radius:5px;flex:none !important;
+      }
+      #tpPanel #tpHeader button>svg {width:16px;height:16px}
+      #tpPanel #tpHeader #tpHandoverBtn {margin-left:2px}
+      #tpPanel #tpHeader #tpHandoverBtn>svg {width:17px;height:17px}
+      #tpPanel #tpPollingHealth,#tpPanel #tpCollapseBtn {font-size:0}
+      #tpPanel #tpPollingHealth {width:25px !important}
+      #tpPanel[data-collapsed=true] #tpPollingHealth {width:30px !important}
+      #tpPanel #tpPollingHealth::before {
+        content:"";width:15px;height:15px;background:#ffdc89;
+        mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M2 12h5L10 3l4 18 3-9h5' stroke='black' stroke-width='1.8' fill='none' stroke-linejoin='round' stroke-linecap='round'/%3E%3C/svg%3E") center/contain no-repeat;
+      }
+      #tpPanel #tpPollingHealth[data-state=ok]::before {background:#89e2cc}
+      #tpPanel #tpPollingHealth[data-state=warning]::after {
+        content:"!";position:absolute;top:-2px;right:0;color:#113752;background:#ffdc89;
+        border-radius:50%;width:10px;height:10px;font:700 9px/10px "Segoe UI",sans-serif;text-align:center;
+        forced-color-adjust:none;
+      }
+      #tpPanel #tpCollapseBtn::before,#tpPanel[data-collapsed=true] #tpCollapseBtn::after {
+        content:"";width:11px;height:1.5px;border-radius:2px;background:currentColor;grid-area:1/1;position:absolute;inset:0;margin:auto
+      }
+      #tpPanel #tpCollapseBtn::after {transform:rotate(90deg)}
+      #tpPanel #tpPollingHealth::before {grid-area:1/1;position:absolute;inset:0;margin:auto}
+      #tpPanel #tpHeader #tpPollingHealth,#tpPanel #tpHeader #tpCollapseBtn {line-height:0;grid-template-rows:1fr 0;grid-template-columns:1fr}
+      #tpPanel #tpHandoverBadge {
+        min-width:13px !important;height:13px !important;top:-1px !important;right:0 !important;
+        padding:0 2px !important;background:#bb2f3b !important;font:600 10px/13px "Segoe UI",Arial,sans-serif !important;
+        box-shadow:none !important;
+      }
+      #tpPanel #tpHandoverReminder {
+        width:13px !important;height:13px !important;bottom:0 !important;left:-1px !important;
+        padding:1px !important;background:#ffcd5b !important;box-shadow:none !important;
+      }
+      #tpPanel .tpReminderIcon,#tpPanel .tpChannelIcon {
+        fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round;
+        flex:none;width:16px;height:16px;
+      }
+      #tpPanel #tpHeader #tpUpdateBadge {right:0;top:-3px}
+      #tpPanel .tpReminderIcon {width:11px;height:11px;color:#503400}
+      #tpPanel[data-collapsed=true] #tpHeader {
+        justify-content:space-between;height:36px;border-radius:8px;padding:0 4px 0 7px;
+      }
+      #tpPanel[data-collapsed=true] #tpHeader>div:first-child {
+        flex:none;letter-spacing:-.25px;padding:0 4px;font:700 14px/1 "Segoe UI",Arial,sans-serif;
+      }
+      #tpPanel[data-collapsed=true] .tpFullName {display:none}
+      #tpPanel[data-collapsed=true] #tpHeader button,#tpPanel[data-collapsed=true] #tpPollingHealth {width:30px;height:30px}
+      #tpPanel[data-collapsed=true] #tpHeader button>svg,#tpPanel[data-collapsed=true] #tpPollingHealth::before {width:17px;height:17px}
+      #tpPanel[data-collapsed=true] #tpHandoverBadge {
+        min-width:15px !important;height:15px !important;top:-3px !important;border:1px solid white;
+        font-weight:700 !important;background:#bd3140 !important;
+      }
+      #tpPanel #tpHeader button:is(:hover,[aria-expanded=true]:not(#tpCollapseBtn)),#tpPanel #tpPollingHealth:hover {background-color:#ffffff26}
+      #tpPanel #tpHeader :focus-visible {outline:2px solid white;outline-offset:-1px}
+      #tpPanelBody > div:not(#tpUpdateBar) {
+        min-height:26px;box-sizing:border-box;gap:7px !important;margin:0 !important;
+        padding:0 10px !important;white-space:normal !important;border:0 !important;
+      }
+      #tpPanelBody > div:not(#tpUpdateBar) + div {border-top:1px solid var(--tp-line) !important}
+      #tpPanelBody label {gap:7px !important;min-height:24px;cursor:pointer}
+      #tpPanelBody input[type=checkbox] {
+        cursor:pointer;appearance:none;display:grid;place-items:center;box-sizing:border-box;
+        border:1px solid #96aaba;border-radius:4px;width:15px;height:15px;flex:none;
+        margin:0;padding:0;background:white;accent-color:var(--tp-blue);
+      }
+      #tpPanelBody input[type=checkbox]:checked {background:var(--tp-blue);border-color:var(--tp-blue)}
+      #tpPanelBody input[type=checkbox]:checked::after {
+        content:"";width:9px;height:4px;border:solid white;border-width:0 0 1.5px 1.5px;transform:translateY(-1px) rotate(-45deg);
+      }
+      @media(forced-colors:active){
+        #tpPanelBody input[type=checkbox]{appearance:auto}
+        #tpPanelBody input[type=checkbox]::after {display:none}
+        #tpPanel #tpPollingHealth::before {forced-color-adjust:none;background:ButtonText}
+        #tpPanel #tpHeader #tpCollapseBtn {display:inline-flex;align-items:center;justify-content:center;font:20px/1 "Segoe UI",Arial,sans-serif}
+        #tpPanel #tpHeader #tpCollapseBtn::before,#tpPanel #tpHeader #tpCollapseBtn::after {content:none}
+      }
+      #tpPanelBody :is(#tpMsgCountBadge,#tpIntCountBadge) {
+        min-width:25px !important;box-sizing:border-box;padding:2px 5px !important;
+        color:var(--tp-ink);font:600 12px/15px "Segoe UI",Arial,sans-serif !important;
+        border:0 !important;border-radius:6px !important;background:#e8f0f5 !important;
+      }
+      #tpPanelBody :is(#tpMailStatus,#tpMailLoginLink,#tpIPnordicStatus) {font-size:12px !important;text-transform:capitalize}
+      #tpPanelBody #tpMailStatus {font-weight:600;white-space:normal}
+      #tpPanelBody :is(#tpMailStatus,#tpSMSStatus)::before {
+        content:"";display:inline-block;width:8px;height:8px;border-radius:50%;background:currentColor;margin-right:7px;
+      }
+      #tpPanelBody #tpMailLoginLink {flex:none;text-transform:none;color:var(--tp-blue) !important}
+      #tpPanelBody #tpSMSStatus, #tpPanelBody #tpIPnordicStatus, #tpPanelBody .tpChannelIcon + span {
+        font:650 12px/1.3 "Segoe UI",Arial,sans-serif !important;color:var(--tp-ink) !important;overflow-wrap:anywhere;
+      }
+      #tpPanelBody #tpSMSStatus {color:#505f75 !important}
+      #tpPanelBody #tpSMSStatus[data-state=active],
+      #tpPanelBody #tpIPnordicStatus[data-current=true] {color:#126957 !important}
+      #tpPanelBody #tpSMSStatus[data-state=inactive] {color:#a62635 !important}
+      #tpPanelBody :is(#tpMailStatus,#tpIPnordicStatus)[data-delayed=true] {color:#915600 !important}
+      #tpPanelBody #tpIPnordicStatus {margin-left:-4px !important;text-transform:none}
+      #tpPanelBody #tpIPnordicStatus::first-letter {text-transform:uppercase}
+      #tpPanelBody span:has(+#tpIPnordicStatus)::after {content:" ·"}
+      #tpPanelBody :is(#tpSMSOneBtn,#tpIPnordicSetupBtn) {
+        min-height:24px;margin-left:auto !important;padding:0 1px !important;flex:none;border:0 !important;
+        border-radius:5px !important;color:var(--tp-blue);font:600 12px/1.3 "Segoe UI",Arial,sans-serif !important;
+      }
+      #tpPanelBody button:enabled:hover {background:#e8f3fa !important}
+      #tpPanelBody :focus-visible {outline:2px solid #287ca5;outline-offset:1px}
+      #tpSmsCheck {
+        position:fixed;inset:auto 8px min(190px,32vh) auto;margin:0;
+        width:min(422px,100vw - 16px);max-height:62vh;box-sizing:border-box;
+        padding:0;border:1px solid #c1d3df;border-radius:10px;
+        background:white;color:#163249;box-shadow:0 6px 24px #12364c29;
+        font:14px/1.45 "Segoe UI",Arial,sans-serif;text-align:left;
+      }
+      #tpSmsCheck::backdrop {background:#13334a26}
+      #tpSmsCheck header {padding:15px 20px;font-size:18px;font-weight:700;border-bottom:1px solid #dbe4ea}
+      #tpSmsCheck section {margin:20px;padding:14px 16px;background:#fff6e3;border-radius:7px;color:#664000}
+      #tpSmsCheck p {margin:4px 0 0}
+      #tpSmsCheck footer {display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;padding:0 20px 16px}
+      #tpSmsCheck button {padding:6px 11px;background:white;color:#12547a;font:600 14px/1.45 "Segoe UI",Arial,sans-serif;
+        border:1px solid #c9d6de;min-height:36px;border-radius:6px;cursor:pointer}
+      #tpSmsCheck [data-check] {background:#12547a;color:white;border-color:#12547a}
+      #tpSmsCheck button:focus-visible {outline:2px solid #287ca5;outline-offset:1px}
+      #tpToast {
+        right:9px !important;padding:16px 19px !important;box-sizing:border-box;width:min(355px,100vw - 18px);
+        font:15px/1.4 "Segoe UI",Arial,sans-serif !important;text-align:left;overflow-wrap:anywhere;
+        background:#113752 !important;box-shadow:0 8px 26px #102f4640 !important;
+        border-radius:9px !important;border-left:5px solid #29bbab;color:#eff8ff !important;
+      }
+      #tpToast::first-line {font-weight:700;color:white}
+    ` + callStyles() + profileStyles() + settingsStyles();
+    (document.head || document.documentElement).appendChild(style);
+    initPanelSettings(panel);
+  }
   function pinPanelBottomRight(panel) {
     if (!panel) return;
     panel.style.right = '8px';
@@ -9400,6 +11849,8 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
     const header = panel.querySelector('#tpHeader');
 
     panel.dataset.collapsed = isCollapsed ? 'true' : 'false';
+    const size = document.getElementById('tpPanelSize');
+    if (size) size.textContent = isCollapsed ? 'Mini' : 'Kompakt';
     if (body) body.hidden = isCollapsed;
     if (header) header.style.marginBottom = isCollapsed ? '0' : '4px';
     panel.style.minWidth = isCollapsed ? '0' : '170px';
@@ -9478,11 +11929,11 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
         '<a id="tpUpdateQuick" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">Opdatér ↗</a>' +
       '</div>' +
       '<div style="display:flex;align-items:center;gap:6px;margin:2px 0;white-space:nowrap">' +
-        '<label style="display:flex;align-items:center;gap:6px;min-width:0"><input type="checkbox" id="tpEnableMsg"> <span>Besked</span></label>' +
+        '<label style="display:flex;align-items:center;gap:6px;min-width:0"><input type="checkbox" id="tpEnableMsg"> <span>Beskeder</span></label>' +
         '<span id="tpMsgCountBadge" style="display:flex;align-items:center;justify-content:center;margin-left:auto;min-width:18px;text-align:center;padding:1px 6px;border-radius:999px;background:#f0f0f0;border:1px solid #e3e3e3;font-size:11px">0</span>' +
       '</div>' +
       '<div style="display:flex;align-items:center;gap:6px;margin:2px 0 6px;white-space:nowrap">' +
-        '<label style="display:flex;align-items:center;gap:6px;min-width:0"><input type="checkbox" id="tpEnableInt"> <span>Interesse</span></label>' +
+        '<label style="display:flex;align-items:center;gap:6px;min-width:0"><input type="checkbox" id="tpEnableInt"> <span>Interesser</span></label>' +
         '<span id="tpIntCountBadge" style="display:flex;align-items:center;justify-content:center;margin-left:auto;min-width:18px;text-align:center;padding:1px 6px;border-radius:999px;background:#f0f0f0;border:1px solid #e3e3e3;font-size:11px">0</span>' +
       '</div>' +
       '<div style="display:flex;align-items:center;gap:6px;margin:2px 0 6px;white-space:nowrap">' +
@@ -9837,6 +12288,7 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
     });
     setInterval(paintPollingHealth, 30000);
     updater.start();
+    initPanelAppearance(panel);
   }
   // SMS-blokken er bevidst bevaret tæt på den fungerende 7.11.9-version.
   function hasDisplayBlock(element) {
@@ -9860,6 +12312,8 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
       doc.querySelector('#sms_notifikation_ikke_aktiv a[onclick*="activate_cell_sms_notifikationer"]')
       || doc.querySelector('#sms_notifikation_ikke_aktiv a[href*="activate_cell_sms_notifikationer"]')
     );
+    if ((activeShown && inactiveShown) || doc.querySelectorAll('#sms_notifikation_aktiv').length > 1 ||
+        doc.querySelectorAll('#sms_notifikation_ikke_aktiv').length > 1) return {state:'unknown',phone:''};
     let state = 'unknown';
     let phone = '';
     if (activeShown || (!inactiveShown && hasDeactivateLink && !hasActivateLink)) state = 'active';
@@ -9989,6 +12443,7 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
     const iframe = await ensureSmsFrameLoaded(Math.min(FETCH_TIMEOUT_MS, remaining()));
     remaining();
     const initialStatus = getIframeStatus(iframe);
+    if (!['active','inactive'].includes(initialStatus.state)) return {state:'unknown'};
     if ((wantOn && initialStatus.state === 'active') || (!wantOn && initialStatus.state === 'inactive')) {
       return initialStatus;
     }
@@ -10046,34 +12501,66 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
     }
   };
 
+  function showSmsCheck(button,check) {
+    if (document.getElementById('tpSmsCheck')) return;
+    const dialog = document.createElement('dialog');
+    dialog.id = 'tpSmsCheck';
+    dialog.setAttribute('aria-labelledby','tpSmsTitle');
+    dialog.innerHTML = '<header id="tpSmsTitle">SMS-notifikationer</header>' +
+      '<section role="status"><strong>Status ukendt</strong><p>Kontrollér den aktuelle indstilling, før du ændrer noget.</p></section>' +
+      '<footer><button type="button">Luk</button><button type="button" data-check>Kontrollér status</button></footer>';
+    dialog.querySelector('button').onclick = () => dialog.close();
+    dialog.querySelector('[data-check]').onclick = () => {dialog.close(); check();};
+    dialog.onclose = () => {dialog.remove(); if (!button.disabled) button.focus({preventScroll:true});};
+    document.body.append(dialog);
+    dialog.showModal();
+  }
+
   function initSMSControls(root) {
     const label = root.querySelector('#tpSMSStatus');
     const button = root.querySelector('#tpSMSOneBtn');
+    label.setAttribute('role','status');
     function setBusy(on, text) {
       button.disabled = on;
       button.style.opacity = on ? .6 : 1;
-      if (on && text) label.textContent = text;
+      if (on && text) {
+        label.dataset.state = 'checking';
+        label.removeAttribute('title');
+        label.textContent = text;
+      }
     }
     function paint(status) {
+      label.dataset.state = status.state;
+      const known = status.state === 'active' || status.state === 'inactive';
+      label.title = known ? [status.phone, 'Sidst kontrolleret kl. ' + new Date().toLocaleTimeString('da-DK')].filter(Boolean).join(' · ') : '';
       switch (status.state) {
         case 'active':
           button.textContent = 'Deaktiver';
-          label.textContent = 'SMS: Aktiv' + (status.phone ? ' - ' + status.phone : '');
-          label.style.color = '#0a7a35';
+          label.textContent = 'SMS · Aktiv';
           break;
         case 'inactive':
           button.textContent = 'Aktivér';
-          label.textContent = 'SMS: Ikke aktiv' + (status.phone ? ' - ' + status.phone : '');
-          label.style.color = '#a33';
+          label.textContent = 'SMS · Ikke aktiv';
           break;
         default:
-          button.textContent = 'Aktivér';
-          label.textContent = 'SMS: Ukendt';
-          label.style.color = '#666';
+          button.textContent = 'Kontrollér';
+          label.textContent = 'SMS · Ukendt';
       }
     }
     button.addEventListener('click', async () => {
-      const wantOn = sms._last?.state !== 'active';
+      if (button.disabled || sms._busy) return;
+      if (!['active','inactive'].includes(sms._last?.state)) {
+        showSmsCheck(button,async () => {
+          setBusy(true,'kontrollerer…');
+          try { await sms.refresh(paint); }
+          finally {
+            setBusy(false);
+            if (document.activeElement === document.body) button.focus({preventScroll:true});
+          }
+        });
+        return;
+      }
+      const wantOn = sms._last.state !== 'active';
       setBusy(true, wantOn ? 'aktiverer…' : 'deaktiverer…');
       await sms.setEnabled(wantOn, setBusy, paint);
     });
@@ -10084,17 +12571,6 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
     })();
   }
 
-  function tpTestPushoverBoth() {
-    if (!getUserKey()) {
-      showToast('Indsæt din USER-token i indstillingerne før test.');
-      return;
-    }
-    const time = new Date().toLocaleTimeString();
-    sendPushover('Besked-kanal OK - ' + time, '[TEST] Temponizer besked');
-    setTimeout(() => sendPushover('Interesse-kanal OK - ' + time, '[TEST] Temponizer interesse'), 800);
-    showToast('Sendte Pushover-test. Tjek Pushover.');
-  }
-
   function migrateUserKeyToGM() {
     try {
       const gmValue = String(GM_getValue('tpUserKey') || '').trim();
@@ -10102,9 +12578,115 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
       const localValue = String(localStorage.getItem('tpUserKey') || '').trim();
       if (localValue) {
         GM_setValue('tpUserKey', localValue);
-        localStorage.removeItem('tpUserKey');
+        // Keep the legacy copy if the manager did not persist the key.
+        if (getUserKey() === localValue && localStorage.getItem('tpUserKey')?.trim() === localValue) {
+          localStorage.removeItem('tpUserKey');
+        }
       }
     } catch (_) {}
+  }
+
+  function tpTestPushoverBoth() {
+    const active = document.getElementById('tpPushoverTestReport');
+    if (active) {
+      if (!active.open) active.showModal();
+      return;
+    }
+    const recipient = pushRecipientId();
+    if (!recipient) {
+      showToast('Indsæt din USER-token i indstillingerne før test.');
+      return;
+    }
+    const time = new Date().toLocaleTimeString();
+    const report = openPushoverTestReport();
+    async function test(channel, message, title) {
+      let result;
+      try {
+        if (recipient !== pushRecipientId() || hasNewerLeader()) {
+          result = {status:'stopped'};
+        } else {
+          result = await sendPushover(message, title);
+        }
+      } catch (_) {
+        result = {status:'unknown'};
+      }
+      report(channel, result);
+    }
+    void test('msg', 'Besked-kanal OK - ' + time, '[TEST] Temponizer besked');
+    setTimeout(() => void test('int', 'Interesse-kanal OK - ' + time, '[TEST] Temponizer interesse'), 800);
+  }
+
+  function openPushoverTestReport() {
+    const dialog = document.createElement('dialog');
+    dialog.id = 'tpPushoverTestReport';
+    dialog.setAttribute('aria-labelledby','tpPushoverTestTitle');
+    dialog.setAttribute('aria-busy','true');
+    dialog.innerHTML = `
+      <style>
+        #tpPushoverTestReport {
+          position:fixed;inset:auto 8px 190px auto;margin:0;padding:0;box-sizing:border-box;
+          width:min(430px,100vw - 16px);max-width:calc(100vw - 16px);max-height:calc(100vh - 200px);
+          overflow:auto;overscroll-behavior:contain;background:white;color:#163249;
+          border:1px solid #b5cddc;border-radius:11px;box-shadow:0 12px 40px #102f4640;
+          font:15px/1.45 "Segoe UI",Arial,sans-serif;text-align:left;overflow-wrap:anywhere;
+          &::backdrop{background:#13334a26}
+          & :is(header,section,footer){display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+          & header{background:#113752;color:white;font-size:17px;font-weight:650;padding:11px 18px}
+          & header svg,& footer svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+          & #tpPushoverTestTitle{margin-right:auto}
+          & section{margin:0 20px;padding:15px 0;font-weight:600}
+          & section+section{border-top:1px solid #d8e3ea}
+          & [data-channel]{font-size:14px;color:#52697b}
+          & [data-channel]::before{content:'';display:inline-block;width:8px;height:8px;background:currentColor;border-radius:50%;margin:0 7px 1px 0}
+          & [data-state=sent]{color:#126957}
+          & [data-state=unknown]{color:#8e5500}
+          & :is([data-state=blocked],[data-state=retry],[data-state=waiting],[data-state=stopped]){color:#972836}
+          & p{padding:13px 15px;margin:0 20px 18px;background:#fff6e3;color:#805000;border-radius:7px;font-size:14px}
+          & p strong{display:block;font-size:15px;margin-bottom:3px}
+          & footer{padding:13px 20px;background:#f3f7fa;border-top:1px solid #d8e3ea}
+          & button{display:inline-flex;align-items:center;gap:6px;color:#12547a;background:white;border:1px solid #bfd0dd;
+            border-radius:6px;min-height:36px;padding:7px 12px;font:600 14px/1.35 "Segoe UI",Arial,sans-serif;cursor:pointer}
+          & header button{color:white;background:none;border:0;padding:0 6px;font-size:22px;min-height:30px}
+          & [data-drift]{color:white;background:#12547a;border-color:#12547a}
+          & footer button:hover{filter:brightness(.93)}
+          & button:focus-visible{outline:2px solid #287ca5;outline-offset:1px}
+          & header button:focus-visible{outline-color:white}
+        }
+        @media(max-height:570px){#tpPushoverTestReport{bottom:8px;max-height:calc(100vh - 16px)}}
+      </style>
+      <header><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 10a7 7 0 0 1 14 0c0 5 2 6 2 7H3c0-1 2-2 2-7m5 10q2 3 4 0"/></svg>
+        <span id="tpPushoverTestTitle">Test af Pushover</span><button type="button" aria-label="Luk testvindue" data-close>×</button></header>
+      <div aria-live="polite">
+        <section>Beskeder <span data-channel="msg">Afventer</span></section>
+        <section>Interesser <span data-channel="int">Afventer</span></section>
+      </div>
+      <p><strong>Kontrollér telefonen</strong>Accepteret betyder, at Pushover tog imod testen. Kun på telefonen kan du se, om den blev vist.</p>
+      <footer><button type="button" data-close>Luk</button><button type="button" data-drift>Åbn drift</button></footer>`;
+    dialog.querySelector('[data-drift]').prepend(settingsIcon('pulse'));
+    for (const button of dialog.querySelectorAll('[data-close]')) button.onclick = () => dialog.close();
+    dialog.querySelector('[data-drift]').onclick = () => {
+      dialog.close();
+      showNotificationDeliveryStatus();
+    };
+    // Keep an unfinished test available on reopen without scheduling more sends.
+    let remaining = 2;
+    function cleanUp() { if (!remaining && !dialog.open) dialog.remove(); }
+    dialog.addEventListener('close',cleanUp);
+    document.body.append(dialog);
+    dialog.showModal();
+    return (channel, result) => {
+      const field = dialog.querySelector('[data-channel="' + channel + '"]');
+      const state = result?.status || 'unknown';
+      field.dataset.state = state;
+      const refused = state === 'retry' || (state === 'blocked' && result.reason?.startsWith('Pushover afviste'));
+      field.textContent = state === 'sent' ? 'Accepteret' : refused ? 'Afvist'
+        : state === 'stopped' ? 'Stoppet' : ['waiting','blocked'].includes(state) ? 'Ikke sendt' : 'Uafklaret';
+      if (state === 'stopped') {
+        dialog.querySelector('p').textContent = 'Testen blev stoppet. Kontrollér Pushover-modtageren og den aktive version før en ny test.';
+      }
+      if (--remaining === 0) dialog.setAttribute('aria-busy','false');
+      cleanUp();
+    };
   }
 
   function injectWorkerHoverStyles() {
@@ -10361,7 +12943,7 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
       href: buildWorkerProfileURL(context.workerId, '#vagter')
     });
     const completion = createWorkerHoverRow({
-      label: 'Gennemførelsesprocent',
+      label: 'Show-up score',
       value: data.historySource ? '…' : (data.completionText ?? '–')
     });
     completion.dataset.workerCompletion = 'true';
@@ -10412,8 +12994,17 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
   function findWorkerHoverContext(image, withCustomer = true) {
     const row = image.closest(WORKER_ROW_SELECTOR);
     const workerId = row?.id.match(/^row_(\d+)$/)?.[1];
-    if (!row || !workerId || !String(image.getAttribute('src') || '').includes('/vikarimages/' + workerId + '/')) return null;
+    const photo = String(image.getAttribute('src') || '').split('/vikarimages/');
+    if (!row || !workerId || photo.length !== 2 || !photo[1].startsWith(workerId + '/')) return null;
     const profileLinks = Array.from(row.querySelectorAll('a[href*="page=showvikaroplysninger"][href*="vikar_id="]'));
+    for (const link of profileLinks) {
+      let url;
+      try { url = new URL(link.href); } catch { return null; }
+      const pages = url.searchParams.getAll('page'), workers = url.searchParams.getAll('vikar_id');
+      if (url.origin !== ORIGIN || url.pathname !== '/index.php' ||
+          pages.length !== 1 || pages[0] !== 'showvikaroplysninger' ||
+          workers.length !== 1 || workers[0] !== workerId) return null;
+    }
     const nameLink = profileLinks.find(link => {
       const href = String(link.getAttribute('href') || '');
       const text = normalizeText(link.textContent);
@@ -10463,8 +13054,18 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
       hideTimer = null;
     };
     const hasFocus = () => popover.contains(document.activeElement) || document.activeElement === activeImage;
+    const hasCurrentIdentity = () => {
+      if (!activeImage?.isConnected || !activeContext) return false;
+      const live = findWorkerHoverContext(activeImage, false);
+      return live?.workerId === activeContext.workerId && live.name === activeContext.name;
+    };
+    // Only the opened row needs watching for in-place profile replacements.
+    const identityObserver = new MutationObserver(() => {
+      if (activeImage && !hasCurrentIdentity()) hide();
+    });
     const hide = (restoreFocus = false) => {
       cancelHide();
+      identityObserver.disconnect();
       const image = activeImage;
       requestGeneration++;
       popover.dataset.open = 'false';
@@ -10488,7 +13089,7 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
       positionWorkerHover(popover, activeImage);
       try {
         const context = activeContext;
-        const isCurrent = () => generation === requestGeneration && !!activeImage?.isConnected && !!activeContext;
+        const isCurrent = () => generation === requestGeneration && hasCurrentIdentity();
         const data = await getWorkerHoverData(context.workerId, isCurrent);
         if (!isCurrent() || !data) return;
         renderWorkerHoverData(popover, context, {...data, customerPending:!!context.customerNumber});
@@ -10510,13 +13111,16 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
         } else {
           customerShifts = await getWorkerCustomerHistory(context.workerId, context.customerNumber).catch(() => null);
           if (!isCurrent()) return;
+          if (customerShifts != null && data.totalCompletedShifts != null && customerShifts > data.totalCompletedShifts) {
+            popover.querySelector('.tp-worker-hover-count:last-child strong').textContent = '–';
+          }
         }
         popover.querySelector('[data-customer-history]')?.replaceWith(createWorkerCustomerHistoryRow(context, {customerShifts}));
         positionWorkerHover(popover, activeImage);
       } catch (error) {
-        if (generation !== requestGeneration || !activeImage || !activeContext) return;
+        if (generation !== requestGeneration || !hasCurrentIdentity()) return;
         diagnostics.record('worker','error',{outcome:diagnostics.errorKind(error)},true);
-        console.warn('[TP][VIKARHOVER] Kunne ikke hente data', error);
+        console.warn('[TP][VIKARHOVER] Kunne ikke hente data', diagnostics.errorKind(error));
         renderWorkerHoverError(popover, activeContext, loadActiveWorker);
         positionWorkerHover(popover, activeImage);
       }
@@ -10544,6 +13148,9 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
       activeImage?.setAttribute('aria-expanded', 'false');
       activeImage = image;
       activeContext = {...context, customerNumber:readWorkerCustomerNumber()};
+      identityObserver.disconnect();
+      identityObserver.observe(image.closest(WORKER_ROW_SELECTOR), {subtree:true, childList:true,
+        characterData:true, attributes:true, attributeFilter:['id','href','src']});
       popover.dataset.open = 'true';
       popover.setAttribute('aria-label', 'Vikaroverblik for ' + context.name);
       image.setAttribute('aria-expanded', 'true');
@@ -10640,6 +13247,194 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
     };
     openSubtab();
   }
+  function profileCompletionTarget() {
+    const url = new URL(location.href);
+    const workerId = url.searchParams.get('vikar_id');
+    if (url.pathname !== '/index.php' || url.searchParams.get('page') !== 'showvikaroplysninger' ||
+        url.searchParams.getAll('page').length !== 1 || !/^[1-9]\d*$/.test(workerId) ||
+        url.searchParams.getAll('vikar_id').length !== 1) return null;
+    const main = document.getElementById('themaincontent');
+    if (!main) return null;
+    // Same top-level profile heading as the annual check. Nested contact cards have their own h1.
+    const headings = main.querySelectorAll(':scope > h1, :scope > .contentpadding > h1');
+    const names = main.querySelectorAll('#navn'), numbers = main.querySelectorAll('#vikar_nr');
+    if (headings.length !== 1 || names.length !== 1 || numbers.length !== 1) return null;
+    const [anchor] = headings, [name] = names, [number] = numbers;
+    if (!name.value?.trim() || !number.value?.trim() || !anchor.getClientRects().length ||
+        anchor.closest('[hidden],[aria-hidden="true"]') || getComputedStyle(anchor).visibility !== 'visible') return null;
+    const label = normalizeAuthorizationName(Array.from(anchor.childNodes,n=>n.textContent).join(' '));
+    const fullName = normalizeAuthorizationName(name.value);
+    // A separate profession badge must not hide a different or longer name.
+    const nameParts = [...anchor.childNodes].filter(n=>!n.matches?.('small,button,svg,[aria-hidden="true"]'));
+    const titleName = normalizeAuthorizationName(nameParts.map(n=>n.textContent).join(' '));
+    if (!fullName || !(' '+titleName+' ').includes(' '+fullName+' ')) return null;
+    if (anchor.querySelector(':scope > small') && titleName !== fullName) return null;
+    // The personnel number is not vikar_id. Use it only to detect changes.
+    for (const id of main.querySelectorAll('input[name="vikar_id"],input#vikar_id')) {
+      if (id.value !== workerId) return null;
+    }
+    return {workerId, main, anchor, label, name, number};
+  }
+
+  function drawProfileCompletion(row, text) {
+    const label = document.createElement('span');
+    label.textContent = 'Show-up score';
+    const value = document.createElement('strong');
+    value.textContent = text || '–';
+    row.replaceChildren(label,value);
+    const match = /^([<>]?)(\d{1,3},\d) %$/.exec(text || '');
+    if (!match) return;
+    const percent = Number(match[2].replace(',','.'));
+    if (!(percent >= 0 && percent <= 100)) return;
+    // A continuous clip across five equal cells, never rounded to a rating.
+    const stars = document.createElement('span');
+    stars.dataset.fill = String(percent);
+    stars.setAttribute('aria-hidden','true');
+    stars.title = 'Show-up score på en skala fra 0 til 5 stjerner';
+    stars.style.cssText = 'display:block;position:relative;width:100px;height:20px;flex:none;color:#c6d6e0';
+    const ns = 'http://www.w3.org/2000/svg';
+    const track = document.createElementNS(ns,'svg');
+    track.setAttribute('viewBox','0 0 100 20');
+    track.setAttribute('width','100');
+    track.setAttribute('height','20');
+    track.setAttribute('fill','currentColor');
+    track.style.cssText = 'position:absolute;inset:0;display:block';
+    for (let i=0;i<5;i++) {
+      const star = document.createElementNS(ns,'path');
+      star.setAttribute('d','M10 1.1 12.8 6.8 19 7.7 14.5 12.1 15.6 18.4 10 15.4 4.4 18.4 5.5 12.1 1 7.7 7.2 6.8Z');
+      star.setAttribute('transform','translate('+(i*20)+' 0)');
+      track.append(star);
+    }
+    const filled = track.cloneNode(true);
+    filled.style.color = '#12547a';
+    filled.style.clipPath = 'inset(0 '+(100-percent)+'% 0 0)';
+    stars.append(track,filled);
+    row.append(stars);
+  }
+
+  function initProfileCompletion() {
+    if (document.getElementById('tpProfileCompletion')) return;
+    const target = profileCompletionTarget();
+    if (!target) return;
+    const {workerId,main,anchor,label,name,number} = target;
+    const initialName = name.value, initialNumber = number.value;
+    const row = document.createElement('div');
+    row.id = 'tpProfileCompletion';
+    row.setAttribute('role','status');
+    row.setAttribute('aria-live','polite');
+    row.style.cssText = 'display:flex;align-items:center;gap:6px 12px;flex-wrap:wrap;box-sizing:border-box;'+
+      'width:fit-content;max-width:100%;margin:0 0 14px;padding:0;'+
+      'font:600 14px/1.35 "Segoe UI",sans-serif;font-variant-numeric:tabular-nums;color:#163249;overflow-wrap:anywhere';
+    // The host can indent the heading itself, independently of the profile container.
+    const headingStyle = getComputedStyle(anchor);
+    const indent = ['marginLeft','borderLeftWidth','paddingLeft'].reduce((sum,key)=>sum+(parseFloat(headingStyle[key])||0),0);
+    if (indent > 0) row.style.paddingLeft = 'min('+indent+'px, 25%)';
+    anchor.after(row);
+
+    const types = [...WORKER_COMPLETED_TYPES,...WORKER_CANCELLED_TYPES];
+    const tabs = types.map(type=>'#'+type+'_link').join(',');
+    const identity = '#navn,#vikar_nr,input[name="vikar_id"],input#vikar_id';
+    const includes = (element,selector) => element.nodeType === 1 &&
+      (element.matches(selector) || (element.childElementCount && element.querySelector(selector)));
+    let expires = 0, pending = false, timer = null, previousCounts = null;
+    const events = new AbortController();
+    const observer = new MutationObserver(records => {
+      if (!anchor.isConnected || !name.isConnected || !number.isConnected || !row.isConnected) { dispose(); return; }
+      let checkTarget = false, checkCounts = false;
+      for (const record of records) {
+        if (row.contains(record.target)) continue;
+        const element = record.target.nodeType === 1 ? record.target : record.target.parentElement;
+        if (record.target === main || record.target === anchor.parentElement || anchor.contains(record.target) ||
+            (record.type === 'attributes' && element?.contains(anchor))) checkTarget = true;
+        if (element === name || element === number || element?.matches(identity)) checkTarget = true;
+        if (element?.closest(tabs)) checkCounts = true;
+        for (const node of [...record.addedNodes,...record.removedNodes]) {
+          if (includes(node,identity)) checkTarget = true;
+          if (includes(node,tabs)) checkCounts = true;
+        }
+      }
+      if (checkTarget && !current()) return;
+      if (checkCounts && !pending && previousCounts) {
+        const changed = workerHistoryCounts(main,types);
+        if (types.some(t=>previousCounts[t]!==changed[t])) {
+          expires = 0;
+          void refresh(true);
+        }
+      }
+    });
+    const dispose = () => {
+      events.abort();
+      clearTimeout(timer);
+      observer.disconnect();
+      row.remove();
+    };
+    const current = () => {
+      if (events.signal.aborted) return false;
+      const live = profileCompletionTarget();
+      if (live?.workerId !== workerId || live.name !== name || live.number !== number || live.anchor !== anchor || live.label !== label ||
+          row.previousElementSibling !== anchor ||
+          name.value !== initialName || number.value !== initialNumber || !row.isConnected) {
+        dispose();
+        return false;
+      }
+      return true;
+    };
+    const refresh = async (changed=false) => {
+      if (!current() || pending || now() < expires) return;
+      clearTimeout(timer);
+      if (document.hidden) {
+        drawProfileCompletion(row,null);
+        return;
+      }
+      pending = true;
+      let text = null;
+      const counts = workerHistoryCounts(main,types);
+      previousCounts = counts;
+      try {
+        const cached = workerOverviewMemory.get(workerId);
+        if (changed !== true && cached?.expires > now() && cached.data.completionText) {
+          text = cached.data.completionText;
+          expires = cached.expires;
+        } else if (types.every(t=>Number.isSafeInteger(counts[t])) && types.some(t=>counts[t]>0)) {
+          drawProfileCompletion(row,'…');
+          const cancellations = await fetchWorkerCancellationSummary(workerId);
+          if (!current()) return;
+          // Use the photo's exact verification, deduplication and Danish end time.
+          // A profile has no 90-day stats. Never cache it as a complete photo.
+          const history = await getWorkerCompletionHistory(workerId,{
+            completedShifts:null, historySource:{counts,cancellations}
+          });
+          text = history?.completionText;
+        }
+      } catch {
+        text = null;
+      } finally {
+        pending = false;
+        if (current()) {
+          // Compare once after the whole request, including failures. Coalesce
+          // intermediate changes and bypass any older photo result on retry.
+          const latest = workerHistoryCounts(main,types);
+          if (types.some(t=>latest[t]!==counts[t])) {
+            expires = 0;
+            void refresh(true);
+          } else {
+            if (expires <= now()) expires = now()+WORKER_HOVER_CACHE_MS;
+            drawProfileCompletion(row,text);
+            timer = setTimeout(refresh,Math.max(1,expires-now()));
+          }
+        }
+      }
+    };
+    const options = {signal:events.signal};
+    for (const field of [name,number]) {
+      for (const event of ['input','change']) field.addEventListener(event,current,options);
+    }
+    for (const event of ['popstate','pageshow','hashchange']) window.addEventListener(event,refresh,options);
+    document.addEventListener('visibilitychange',refresh,options);
+    observer.observe(main,{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['id','value','hidden','aria-hidden']});
+    void refresh();
+  }
+
   function parseCprBirthDate(value) {
     const digits = String(value || '').replace(/\D/g, '');
     if (digits.length !== 10 || /^(?:0{6}|9{6})/.test(digits)) return '';
@@ -12356,6 +15151,10 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
       const profile=readAnnualProfileHTML(await get('profile',row.id),row,snapshot.listValue,snapshot.account,true);
       if (profile.birthDate !== initial.profile.birthDate) throw new Error('TP_ANNUAL_CHANGED');
       const certificate=parseAnnualCertificateHTML(await get('certificate',row.id),row.id,true);
+      // The note format intentionally keeps only the last check. Never treat a
+      // skipped supervision lookup as clearing a prior finding. Do not retain it.
+      context.priorSupervisionFinding = splitAuthorizationCheckedNote(certificate.comment).footer
+        .includes('Offentligt tilsyn og begrænsninger: Oplysninger fundet - kræver gennemgang');
       // A visible native editor may otherwise autosave an old copy over the new note.
       const editorSnapshot = () => {
         const editors=document.querySelectorAll('#kursusrow_'+certificate.courseId+' textarea');
@@ -12411,7 +15210,11 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
         }
       });
       status.textContent=saved?'Seneste kontrol gemt i Autorisationsbevis.':'Kontrolnotat ikke opdateret.';
+      status.textContent += ' Tilsyn er ikke kontrolleret ved dette enkeltopslag.';
+      if (context?.priorSupervisionFinding) status.textContent += ' Et tidligere tilsynsfund kræver stadig gennemgang.';
+      status.dataset.outcome=context?.priorSupervisionFinding?'warning':saved?'saved':'unchanged';
     } catch (error) {
+      status.dataset.outcome='warning';
       status.textContent=error.message==='TP_ANNUAL_SAVE_UNKNOWN'?'Gemning uafklaret. Kontrollér Autorisationsbevis før et nyt forsøg.':
         error.message==='TP_ANNUAL_BUSY'?'Kontrolnotat ikke gemt: en anden kontrol er i gang.':'Kontrolnotat ikke gemt. Kontrollér Autorisationsbevis og profiloplysninger.';
     } finally {context?.dispose();positionAuthorizationLookupPopup(button,popup);}
@@ -12515,11 +15318,13 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
       },
       pause() { if (run.state === 'running') { run.state = 'paused'; notify(); } },
       resume() { if (run.state === 'paused') { run.state = 'running'; wake?.(); wake = null; notify(); } },
-      stop() {
+      stop(reason = 'manual') {
         if (['complete','busy','failed','stopped','invalidated'].includes(run.state)) return;
+        run.stopReason = reason;
         run.state = 'stopped'; controller.abort(); wake?.(); wake = null; notify();
       },
-      invalidate() {
+      invalidate(reason = 'scope') {
+        run.stopReason = reason;
         run.state = 'invalidated'; controller.abort(); wake?.(); wake = null;
         run.results.length = 0; run.rows.length = 0; notify();
       },
@@ -12527,7 +15332,7 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
       async start() {
         if (started) return;
         started = true;
-        deadline = setTimeout(() => run.stop(), 60 * 60 * 1000);
+        deadline = setTimeout(() => run.stop('deadline'), 60 * 60 * 1000);
         try {
           await dependencies.lock(async acquired => {
             if (controller.signal.aborted) return;
@@ -12538,18 +15343,30 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
               const result = await dependencies.process(row, mode, controller.signal, checkpoint);
               if (result.state === 'manual-save-unknown') {
                 if (controller.signal.aborted) return;
-                if (!dependencies.check()) { run.invalidate(); return; }
+                if (!dependencies.check()) { if (run.state !== 'invalidated') run.invalidate(); return; }
               } else await checkpoint();
               run.results.push({row, ...result});
               run.current += 1; notify();
-              if (result.state === 'manual-save-unknown') { run.stop(); return; }
+              if (result.state === 'manual-save-unknown') { run.stop('save'); return; }
             }
             await checkpoint(true);
           });
         } catch (error) {
           if (!controller.signal.aborted) {
-            if (!dependencies.check() || error?.code === 'ANNUAL_PROFILE_SOURCE_INVALID') run.invalidate();
-            else { run.state = 'failed'; controller.abort(); notify(); }
+            if (!dependencies.check()) {
+              if (run.state !== 'invalidated') run.invalidate();
+            } else if (error?.code === 'ANNUAL_PROFILE_SOURCE_INVALID') run.invalidate('profile');
+            else {
+              // Never copy an error message, URL or profile field to the status.
+              const causes = new Map([
+                ['TP_ANNUAL_NETWORK','network'], ['TP_ANNUAL_TIMEOUT','timeout'],
+                ['TP_ANNUAL_LIMIT','limit'], ['TP_ANNUAL_PRESSURE','pressure'],
+                ['TP_ANNUAL_HTTP','server'], ['TP_ANNUAL_SAVE_UNKNOWN','save'],
+                ['TP_ANNUAL_CHANGED','changed'], ['TP_ANNUAL_SCOPE','scope']
+              ]);
+              run.stopReason = causes.get(error?.message) || (error?.name === 'TypeError' ? 'network' : 'source');
+              run.state = 'failed'; controller.abort(); notify();
+            }
           }
         } finally { clearTimeout(deadline); }
       }
@@ -12560,7 +15377,7 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
         notify();
         const result = await job.action(job.signal);
         if (job.signal.aborted) throw new Error('TP_ANNUAL_STOP');
-        if (!dependencies.check()) { run.invalidate(); throw new Error('TP_ANNUAL_SCOPE'); }
+        if (!dependencies.check()) { if (run.state !== 'invalidated') run.invalidate(); throw new Error('TP_ANNUAL_SCOPE'); }
         job.resolve(result);
       } catch (error) { job.reject(error); }
       finally { job.cleanup();activeReview=null;run.reviewing=false;notify(); }
@@ -12568,7 +15385,7 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
     async function checkpoint(complete = false) {
       for (;;) {
         if (controller.signal.aborted) throw new Error('TP_ANNUAL_STOP');
-        if (!dependencies.check()) { run.invalidate(); throw new Error('TP_ANNUAL_SCOPE'); }
+        if (!dependencies.check()) { if (run.state !== 'invalidated') run.invalidate(); throw new Error('TP_ANNUAL_SCOPE'); }
         // No second lock or parallel transport: the batch lends its held lock here.
         if (reviewJob) { await performReview(); continue; }
         if (run.state !== 'paused') {
@@ -12840,11 +15657,34 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
     };
     const sameScope = () => {
       if (closed || scopeInvalid) return false;
+      let reason = 'account';
       try {
-        if (annualAccountIdentity(document) === snapshot.account && annualListFingerprint(document) === snapshot.fingerprint) return true;
+        if (annualAccountIdentity(document) === snapshot.account) {
+          reason = 'list';
+          if (annualListFingerprint(document) === snapshot.fingerprint) return true;
+        }
       } catch (_) {}
-      scopeInvalid = true; run?.invalidate(); return false;
+      scopeInvalid = true; run?.invalidate(reason); return false;
     };
+    const stopLabels = {
+      account:'Kontoen er ændret eller kan ikke bekræftes.', list:'Listen eller dens filter er ændret.',
+      deadline:'Tidsgrænsen på én time er nået.', manual:'Du har stoppet kontrollen.',
+      profile:'Profilens oplysninger kunne ikke bekræftes.', limit:'Grænsen for antal opslag er nået.',
+      timeout:'Et opslag overskred svartiden.', network:'Forbindelsen blev afbrudt.',
+      pressure:'Registeret bad om en længere pause. Prøv senere.', server:'Serveren afviste et opslag.',
+      scope:'Grundlaget for kontrollen har ændret sig.', changed:'Profilen eller attesten har ændret sig.',
+      source:'Svaret kunne ikke kontrolleres sikkert.', save:'Uafklaret gemning. Kontrollér attesten først.'
+    };
+    const loggedStops = new Set();
+    function stopDescription(current) {
+      const cause = current?.stopReason;
+      if (!Object.hasOwn(stopLabels,cause)) return '';
+      if (!loggedStops.has(cause)) {
+        loggedStops.add(cause);
+        try { diagnostics.record('authorization','finish',{annualStop:cause},true); } catch (_) {}
+      }
+      return ' ' + stopLabels[cause];
+    }
     const stateLabels = {running:'Kontrol i gang',paused:'Sat på pause',complete:'Kørslen er afsluttet; gennemgå resultaterne',
       stopped:'Stoppet. Resterende vikarer er ikke kontrolleret',failed:'Stoppet ved kilde- eller netværksfejl. Aktuel og resterende vikarer kræver ny kontrol',busy:'En anden fane kører allerede en kontrol'};
     const invalidStatus = () => 'Kontrolgrundlaget (liste, profil eller konto) er ændret eller kunne ikke bekræftes. Resultater er ryddet. Luk og åbn kontrollen igen.' +
@@ -12854,18 +15694,21 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
       if (closed) return;
       if (current.state === 'invalidated') {
         scopeInvalid = true; clearRows();
-        control('Status').textContent = invalidStatus();
+        control('Status').textContent = invalidStatus() + stopDescription(run);
         control('Pause').disabled = true; control('Stop').disabled = true;
         control('Progress').value = 0;
         return;
       }
       const active = ['running','paused'].includes(current.state);
-      for(const button of reviewButtons)button.disabled=!!dismissMatch || uncertainWrite;
+      const disableReview = !!dismissMatch || uncertainWrite;
+      for(const button of reviewButtons) if (button.disabled !== disableReview) button.disabled=disableReview;
       control('Pause').disabled = !active; control('Stop').disabled = !active;
       control('Pause').textContent = current.state === 'paused' ? 'Fortsæt' : 'Pause';
-      control('Status').textContent = (stateLabels[current.state] || '') + ' · ' + current.current + ' / ' + eligible.length;
-      if (current.reviewing) control('Status').textContent += ' · Behandler manuelt match';
-      if (uncertainWrite || (!active && autoWritePending)) control('Status').textContent += ' En gemning var allerede sendt; udfaldet er uafklaret. Kontrollér attesten før et nyt forsøg.';
+      let progressText = (stateLabels[current.state] || '') + ' · ' + current.current + ' / ' + eligible.length;
+      progressText += stopDescription(current);
+      if (current.reviewing) progressText += ' · Behandler manuelt match';
+      if (uncertainWrite || (!active && autoWritePending)) progressText += ' En gemning var allerede sendt; udfaldet er uafklaret. Kontrollér attesten før et nyt forsøg.';
+      if (control('Status').textContent !== progressText) control('Status').textContent = progressText;
       control('Progress').value = current.current;
       for(let index=0;index<current.results.length;index++) {
         const result=current.results[index],rowCells=cells[index];
@@ -12893,7 +15736,7 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
             if(dismissMatch || uncertainWrite || !sameScope() || !['running','paused','complete','stopped','failed'].includes(run?.state))return;
             dismissMatch=showAnnualConfirmation(control('MatchHost'),snapshot,eligible[index],run.results[index],run.mode,manualRequest,sameScope,result=>{
               if(!sameScope())return;run.results[index]=result;
-              if(result.state==='manual-save-unknown'){uncertainWrite=true;run.stop();}
+              if(result.state==='manual-save-unknown'){uncertainWrite=true;run.stop('save');}
               render(run);
             },()=>{dismissMatch=null;if(!closed && !scopeInvalid){render(run);(review.isConnected?review:rowCells[0].querySelector('a'))?.focus();}},executeReview);
             for(const button of reviewButtons)button.disabled=true;
@@ -12928,6 +15771,7 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
         finishedAt ||= new Date().toLocaleString('da-DK');
         const stats = summarizeAnnualAuthorization(current,eligible.length), report = control('Report');
         report.replaceChildren(); report.hidden = false;
+        report.dataset.phase = current.state;
         const title = document.createElement('strong'); title.textContent = current.state === 'complete' ? 'Slutrapport' : 'Delrapport: kørslen blev afbrudt'; report.appendChild(title);
         const lines = [snapshot.listLabel + ' · ' + finishedAt,
           'Behandlede: ' + stats.processed + ' af ' + eligible.length + ' · Ikke kontrolleret: ' + stats.remaining + ' · Udeladt: ' + current.excluded,
@@ -12937,10 +15781,16 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
             ' · Heraf med uafsluttet kontrol: ' + Math.max(0,autoSavedCount-stats.automaticallySaved),
           current.mode.supervision ? 'Offentligt tilsyn: Ingen bemærkninger: ' + stats.noPublished + ' · Fund: ' + stats.findings + ' · Uafklaret / ikke undersøgt: ' + stats.extraUnknown : 'Offentligt tilsyn og begrænsninger er fravalgt og ikke undersøgt.',
           'Manuel opfølgning: ' + stats.followup + ' af de behandlede. Ingen automatisk godkendelse.'];
+        if (current.stopReason) lines.splice(1,0,stopDescription(current).trim());
+        // A manual review can become uncertain after the batch itself completed.
+        // Keep its original terminal state and separately warn about the write.
+        if (uncertainWrite && current.stopReason !== 'save') {
+          lines.splice(1,0,stopDescription({stopReason:'save'}).trim());
+        }
         for (const line of lines) {const p = document.createElement('p'); p.textContent = line; report.appendChild(p);}
       }
     };
-    const manualRequest=createAnnualAuthorizationRequests(() => !uncertainWrite && sameScope(),() => run?.stop());
+    const manualRequest=createAnnualAuthorizationRequests(() => !uncertainWrite && sameScope(),() => run?.stop('pressure'));
     const executeReview=async(action,signal)=>{
       if(uncertainWrite)throw new Error('TP_ANNUAL_SAVE_UNKNOWN');
       if (['running','paused'].includes(run?.state)) return run.review(action,signal);
@@ -12970,7 +15820,7 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
       if (closed || sameScope()) return;
       run?.dispose(); clearRows();
       control('Pause').disabled = true; control('Stop').disabled = true;
-      control('Status').textContent = invalidStatus();
+      control('Status').textContent = invalidStatus() + stopDescription(run);
     };
     const timer = setInterval(expire,1000);
     document.addEventListener('change',expire,true);
@@ -13206,6 +16056,29 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
     (document.head || document.documentElement).appendChild(style);
   }
 
+  // Capture the meaning of this cell when its menu opens, not when it is clicked.
+  function quickCallSnapshot(cell) {
+    if (!cell.isConnected) return null;
+    const links = cell.querySelectorAll(QUICK_NO_ANSWER_LINK_SELECTOR);
+    if (links.length !== 1) return null;
+    const link = links[0], row = cell.closest('tr');
+    const action = link.getAttribute('onclick') || '';
+    if (action.match(/\bRingVikarOp\s*\(/g)?.length !== 1) return null;
+    const target = parseCallRegistrationTarget(action);
+    if (!row || !target || link.closest('td') !== cell) return null;
+    const rowWorker = row.id.match(/^row_(\d+)$/)?.[1];
+    if (rowWorker && rowWorker !== target.vikarId) return null;
+    const phone = document.getElementById('phonediv_' + target.vikarId);
+    if (!phone || phone.closest('tr') !== row) return null;
+    return {link, row, rowId:row.id, cell, phone, ...target};
+  }
+
+  function quickCallStillCurrent(before, button) {
+    if (!before || button.closest('td') !== before.cell) return false;
+    const after = quickCallSnapshot(before.cell);
+    return !!after && ['link','row','rowId','phone','vikarId','vagtId'].every(k => before[k] === after[k]);
+  }
+
   async function submitQuickCallRegistration(target, button, registrationText) {
     const { vikarId, vagtId } = target;
     const text = String(registrationText || '').trim();
@@ -13243,7 +16116,12 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
       });
       const parts = response.trim().split(';;;;;;');
       if (parts[0] !== 'succes' || parts[1]?.trim() !== String(vikarId)) throw new Error('Missing registration acknowledgement');
+      if (target.cell && !quickCallStillCurrent(target,button)) {
+        showDomToast('Vagten har ændret sig\nSvaret gælder det tidligere valg. Kontrollér registreringen i Temponizer.');
+        return;
+      }
       const icon = document.createElement('img');
+      icon.className = 'tp-quick-call-confirmed';
       icon.src = 'images/phone_accept.png';
       icon.alt = 'Opkald registreret';
       phoneDiv.replaceChildren(icon);
@@ -13272,10 +16150,34 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
     menu.style.top = Math.round(top) + 'px';
   }
 
+  const lazyQuickCells = new WeakSet();
+  function prepareQuickCell(event) {
+    this.removeEventListener('mouseenter', prepareQuickCell, true);
+    this.removeEventListener('focusin', prepareQuickCell, true);
+    lazyQuickCells.delete(this);
+    decorateQuickNoAnswerLinks(this);
+    const menu = this.querySelector('.tp-quick-no-answer-menu');
+    if (!event && menu && (this.contains(document.activeElement) || this.matches(':hover'))) positionQuickCallRegistrationMenu(this, menu);
+  }
+
   function decorateQuickNoAnswerLinks(root = document) {
     const finishDiagnostic = diagnostics.begin('html', 100, 'processing');
     const links = [...(root.querySelectorAll?.(QUICK_NO_ANSWER_LINK_SELECTOR) || [])];
     if (root.matches?.(QUICK_NO_ANSWER_LINK_SELECTOR)) links.unshift(root);
+    // Only the visited phone cells need menus. Keep small and individually
+    // inserted groups eager. Capture before the target handles the first hover.
+    if (links.length > 24 && root.tagName !== 'TD') {
+      for (const link of links) {
+        const cell = link.closest('td');
+        if (!cell || link.dataset.tpQuickNoAnswerReady === 'true' || lazyQuickCells.has(cell)) continue;
+        lazyQuickCells.add(cell);
+        cell.addEventListener('mouseenter', prepareQuickCell, true);
+        cell.addEventListener('focusin', prepareQuickCell, true);
+        if (cell.contains(document.activeElement) || cell.matches(':hover')) prepareQuickCell.call(cell);
+      }
+      finishDiagnostic(null,{count:links.length});
+      return;
+    }
     for (const link of links) {
       if (link.dataset.tpQuickNoAnswerReady === 'true') continue;
       const target = parseCallRegistrationTarget(link.getAttribute('onclick'));
@@ -13291,6 +16193,7 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
       menu.setAttribute('role', 'menu');
       menu.setAttribute('aria-label', 'Hurtig telefonregistrering');
 
+      let openedFor = quickCallSnapshot(cell);
       for (const registrationText of QUICK_CALL_REGISTRATION_OPTIONS) {
         const button = document.createElement('button');
         button.type = 'button';
@@ -13301,7 +16204,13 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
         button.addEventListener('click', event => {
           event.preventDefault();
           event.stopPropagation();
-          submitQuickCallRegistration(target, button, registrationText);
+          if (!quickCallStillCurrent(openedFor, button)) {
+            if (document.activeElement === button) button.blur();
+            cell.classList.remove('tp-quick-no-answer-open');
+            showDomToast('Vagten har ændret sig\nDer er ikke registreret noget. Kontrollér vagten, og åbn menuen igen.');
+            return;
+          }
+          submitQuickCallRegistration(openedFor, button, registrationText);
         });
         menu.appendChild(button);
       }
@@ -13321,7 +16230,18 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
           cell.classList.remove('tp-quick-no-answer-open');
         }, 50);
       };
-      cell.addEventListener('mouseenter', showMenu);
+      cell.addEventListener('mouseenter', () => {
+        if (!cell.classList.contains('tp-quick-no-answer-open') && !menu.contains(document.activeElement)) {
+          openedFor = quickCallSnapshot(cell);
+        }
+        showMenu();
+      });
+      cell.addEventListener('focusin', event => {
+        if (!menu.contains(event.target) && !cell.contains(event.relatedTarget) && !cell.matches(':hover')) {
+          openedFor = quickCallSnapshot(cell);
+          positionQuickCallRegistrationMenu(cell, menu);
+        }
+      });
       cell.addEventListener('mouseleave', hideMenuSoon);
       menu.addEventListener('mouseenter', showMenu);
       menu.addEventListener('mouseleave', hideMenuSoon);
@@ -13350,46 +16270,187 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
     observer.observe(document.body, { childList: true, subtree: true });
   }
   let pollingStarted = false, runtimeStarted = false;
+
+  // This optional clock only receives a delay and returns a single tick.
+  // One outstanding wake-up, no credentials, no network and no queue of missed ticks.
+  function createHiddenPollClock(wake, nextDelay) {
+    let worker = null, unavailable = false;
+    function stop() {
+      const current = worker;
+      worker = null;
+      current?.terminate();
+    }
+    function fail() {
+      unavailable = true;
+      stop();
+    }
+    function arm() {
+      try { worker.postMessage(Math.max(1, Math.ceil(nextDelay()))); }
+      catch (_) { fail(); }
+    }
+    function sync(enabled) {
+      if (!enabled) return stop();
+      if (worker || unavailable || typeof Worker !== 'function') return;
+      let url;
+      try {
+        const source = 'onmessage = e => setTimeout(() => postMessage(1), e.data)';
+        url = URL.createObjectURL(new Blob([source], {type:'text/javascript'}));
+        const active = worker = new Worker(url);
+        active.onerror = event => {
+          if (worker !== active) return;
+          event.preventDefault();
+          fail();
+        };
+        active.onmessage = event => {
+          if (worker !== active || event.data !== 1) return;
+          try { wake(); } catch (_) { fail(); }
+          if (worker === active) arm();
+        };
+        arm();
+      } catch (_) { fail(); }
+      finally { if (url) URL.revokeObjectURL(url); }
+    }
+    return {sync,stop};
+  }
+
   function startPolling() {
     if (pollingStarted) return;
     pollingStarted = true;
     if (!runtimeGuard.run('storage', assertRuntimeStorage)) return;
     runtimeGuard.run('phone', ensureIncomingCallQueueState);
     const actions = {
-      messages:pollMessages, interest:pollInterest, phone:pollIncomingCalls,
-      mail:refreshMailPushSetting, push:drainNotificationOutbox
+      phone:pollIncomingCalls, messages:pollMessages, interest:pollInterest,
+      mail:scheduleMailRead, push:drainNotificationOutbox
     };
-    const check = name => runtimeGuard.run(name, actions[name]);
-    const checkAll = () => { for (const name of Object.keys(actions)) check(name); };
-    runtimeGuard.run('leadership', heartbeatLeadership);
-    checkAll();
-    runtimeGuard.run('weeklyReport', initWeeklyReport);
+    const time = () => performance.now();
+    const started = time();
+    const periods = {phone:TP_CALL_QUEUE.pollMs,mail:TP_MAIL_PUSH.pollMs};
+    const firstMail = periods.mail - periods.phone / 2;
+    const due = {phone:started+periods.phone,mail:started+firstMail};
+    let suspended = false, lastHeartbeat = started, lastWake = -Infinity;
+    // Move one existing slot forward, never add a poll. A third 12s timeout
+    // will still cover the following two 5s slots, even at the earliest start.
+    function phoneRecoveryClock() {
+      function recover(current) {
+        const planned = due.phone, remaining = planned-time();
+        if (suspended || recover!==recoverPhone || remaining<500 || remaining>3100) return;
+        setTimeout(() => {
+          const left = planned-time();
+          if (suspended || recover!==recoverPhone || due.phone!==planned ||
+              left<250 || left>1500 || !current()) return;
+          advance('phone',planned);
+          check('phone','recovery',planned);
+        }, Math.max(250,Math.ceil(remaining-1500)));
+      }
+      return recover;
+    }
+    let recoverPhone = phoneRecoveryClock();
+    function check(name, reason, planned = null, leader) {
+      if (suspended) return;
+      if (name==='phone' || name==='mail') {
+        diagnostics.pollTick?.(name,planned,reason,leader);
+      }
+      if (name==='phone' && (reason==='timer' || reason==='worker')) {
+        return runtimeGuard.run(name,() => pollIncomingCalls(recoverPhone));
+      }
+      return runtimeGuard.run(name,name==='mail'
+        ? () => scheduleMailRead(reason==='timer'||reason==='worker'?'routine':reason==='takeover'?'leader':reason)
+        : actions[name]);
+    }
+    // Both clocks claim the same due time before running any asynchronous work.
+    // Preserve the phase after a long pause instead of replaying missed checks.
+    function advance(name, t) {
+      const period = periods[name];
+      due[name] += period * Math.max(1,1+Math.floor((t-due[name])/period));
+    }
+    function tick(name, reason) {
+      const t = time(), planned = due[name];
+      if (suspended || t+(reason==='timer'?10:0)<planned) return;
+      advance(name,t);
+      check(name,reason,planned);
+    }
+    function checkAll(reason,leader) {
+      recoverPhone = phoneRecoveryClock();
+      const t = time();
+      for (const name of Object.keys(actions)) {
+        const planned = Object.hasOwn(due,name) && due[name]<=t ? due[name] : null;
+        if (planned!==null) advance(name,t);
+        check(name,reason,planned,leader);
+      }
+    }
+    const hiddenClock = createHiddenPollClock(() => {
+      if (suspended || !document.hidden || !isLeader()) return hiddenClock.stop();
+      if (time()-lastHeartbeat >= HEARTBEAT_MS) {
+        lastHeartbeat = time();
+        if (!runtimeGuard.run('leadership',heartbeatLeadership)) return hiddenClock.stop();
+      }
+      tick('phone','worker');
+      tick('mail','worker');
+      runtimeGuard.run('mail',flushDueMailRead);
+    }, () => Math.min(due.phone,due.mail)-time());
+    const syncClock = () => hiddenClock.sync(!suspended && document.hidden && isLeader());
+    checkAll('startup',runtimeGuard.run('leadership', heartbeatLeadership));
+    syncClock();
+    runtimeGuard.run('weeklyReport', () => initWeeklyReport({startup:true}));
 
     setInterval(() => {
+      if (suspended) return;
+      runtimeGuard.run('phone',refreshPhoneFocus);
       const wasLeader = runtimeGuard.run('leadership', isLeader);
+      lastHeartbeat = time();
       const leaderNow = runtimeGuard.run('leadership', heartbeatLeadership);
-      if (!wasLeader && leaderNow) {
-        checkAll();
-      }
+      if (!wasLeader && leaderNow) checkAll('takeover',leaderNow);
+      syncClock();
     }, HEARTBEAT_MS);
-    setInterval(() => check('messages'), MESSAGE_POLL_MS);
-    setInterval(() => check('interest'), INTEREST_POLL_MS);
-    setInterval(() => check('phone'), TP_CALL_QUEUE.pollMs);
-    setInterval(() => check('push'), 5000);
+    setInterval(() => tick('phone','timer'), periods.phone);
+    setInterval(() => check('messages','timer'), MESSAGE_POLL_MS);
+    setInterval(() => check('interest','timer'), INTEREST_POLL_MS);
+    // A throttled first callback must not shift all subsequent mail checks.
+    function scheduleMailTimer() {
+      const ms = suspended ? periods.mail : Math.max(1,Math.ceil(due.mail-time()));
+      tpMailPushTimer = setTimeout(() => {
+        try { tick('mail','timer'); }
+        finally { scheduleMailTimer(); }
+      },ms);
+    }
+    scheduleMailTimer();
+    setInterval(() => check('push','timer'), 5000);
 
-    window.addEventListener('online', () => {
-      runtimeGuard.run('leadership', heartbeatLeadership);
-      checkAll();
-    });
-
+    function wake(reason) {
+      if (suspended) return;
+      const t = time();
+      const before = runtimeGuard.run('leadership',isLeader);
+      const leader = runtimeGuard.run('leadership',() => document.hidden ? heartbeatLeadership() : tryBecomeLeader(true));
+      syncClock();
+      // A restored page can report resume, pageshow and visibility in one turn.
+      if (reason!=='online' && t-lastWake<250 && before && leader) return;
+      lastWake = t;
+      checkAll(reason,leader);
+    }
+    window.addEventListener('online', () => wake('online'));
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) {
-        runtimeGuard.run('leadership', () => { if (isLeader()) writeLeadership(); });
+        recoverPhone = phoneRecoveryClock();
+        runtimeGuard.run('leadership', () => { if (!suspended && isLeader()) writeLeadership(); });
+        syncClock();
         return;
       }
-      runtimeGuard.run('leadership', () => tryBecomeLeader(true));
-      checkAll();
+      wake('visible');
     });
+    function suspend() {
+      suspended = true;
+      recoverPhone = phoneRecoveryClock();
+      hiddenClock.stop();
+    }
+    function restore() {
+      if (!suspended) return;
+      suspended = false;
+      wake('resume');
+    }
+    window.addEventListener('pagehide', suspend);
+    window.addEventListener('pageshow', event => { if (event.persisted) restore(); });
+    document.addEventListener('freeze', suspend);
+    document.addEventListener('resume', restore);
 
     window.addEventListener('beforeunload', () => {
       const leader = getLeader();
@@ -13414,7 +16475,9 @@ async function weeklyReportDependencies({site,request,digest,readRange,readBooki
     runtimeGuard.run('annualAuthorization', initAnnualAuthorization);
     runtimeGuard.run('cpr', initCprLookupActions);
     runtimeGuard.run('hover', initWorkerProfileHover);
+    runtimeGuard.run('profileCompletion', initProfileCompletion);
     runtimeGuard.run('quick', initQuickNoAnswer);
+    runtimeGuard.run('phone', initIncomingCallFocus);
     startPolling();
     runtimeGuard.run('sharing', () => diagnosticSharing.init());
     paintRuntimeWarning();
