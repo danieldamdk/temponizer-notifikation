@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Temponizer -> Pushover + Toast + Mail + SMS + Quick "Intet Svar" (AjourCare)
 // @namespace    ajourcare.dk
-// @version      8.0.16
+// @version      8.0.17
 // @description  Notifikation ved nye indgaaende vikarbeskeder, interesse og IPnordic-opkald, Pushover/Toast, Mail-status, SMS, hurtig telefonregistrering, vikaroverblik og autorisationskontrol.
 // @match        https://ajourcare.temponizer.dk/*
 // @grant        GM_xmlhttpRequest
@@ -24,7 +24,7 @@
 
 (() => {
   'use strict';
-  const TP_VERSION = '8.0.16';
+  const TP_VERSION = '8.0.17';
   const IS_TEST = globalThis.__TP_TEST_MODE__ === true;
 
   const PUSHOVER_CONFIG_KEY = 'tpPushoverAppConfigV1';
@@ -1178,8 +1178,15 @@
     changed:() => { paintRuntimeWarning(); paintPollingHealth(); }
   });
 
+  function criticalRuntimeFailures() {
+    const critical = [runtimeFeatures.panel, runtimeFeatures.broadcast, runtimeFeatures.leadership,
+      runtimeFeatures.messages, runtimeFeatures.interest, runtimeFeatures.phone, runtimeFeatures.receiver,
+      runtimeFeatures.mail, runtimeFeatures.push];
+    return runtimeGuard.failures().filter(item => item.blocked || critical.includes(item.label));
+  }
+
   function paintRuntimeWarning() {
-    const failures = runtimeGuard.failures();
+    const failures = criticalRuntimeFailures();
     let warning = document.getElementById('tpRuntimeWarning');
     if (!failures.length) { warning?.remove(); return; }
     const parent = document.getElementById('tpPanelBody');
@@ -1189,10 +1196,12 @@
     }
     warning.style.cssText = 'box-sizing:border-box;max-width:240px;padding:8px;color:#a12626;background:#fff;font:11px/1.4 sans-serif;overflow-wrap:anywhere';
     if (!parent) warning.style.cssText += ';position:fixed;right:8px;bottom:12px;z-index:2147483646;border:1px solid #a12626';
-    (parent || document.body)?.appendChild(warning);
-    warning.textContent = failures.some(item => item.blocked)
+    const container = parent || document.body;
+    if (container && warning.parentNode !== container) container.appendChild(warning);
+    const text = failures.some(item => item.blocked)
       ? 'Notifikationer er sat på pause: browserlageret virker ikke. Genindlæs siden.'
       : failures.map(item => item.label).join(', ') + ' fejlede. Genindlæs siden.';
+    if (warning.textContent !== text) warning.textContent = text;
   }
 
   function assertRuntimeStorage() {
@@ -3329,16 +3338,8 @@
   function setBadge(element, count) {
     if (!element) return;
     const value = clampInteger(count, 0);
-    element.textContent = String(value);
+    if (element.textContent !== String(value)) element.textContent = String(value);
     element.style.opacity = value > 0 ? '1' : '.45';
-  }
-
-  function badgePulse(element) {
-    if (!element?.animate) return;
-    element.animate(
-      [{ transform: 'scale(1)', offset: 0 }, { transform: 'scale(1.12)', offset: .35 }, { transform: 'scale(1)', offset: 1 }],
-      { duration: 320, easing: 'ease-out' }
-    );
   }
 
   function messageBadgeTotal(state) {
@@ -3349,55 +3350,171 @@
   }
 
   function updateMessageBadge(total) {
-    const badge = document.getElementById('tpMsgCountBadge');
-    const previous = clampInteger(badge?.textContent, 0);
-    setBadge(badge, total);
-    if (total > previous) badgePulse(badge);
+    setBadge(document.getElementById('tpMsgCountBadge'), total);
   }
 
   function updateInterestBadge(total) {
-    const badge = document.getElementById('tpIntCountBadge');
-    const previous = clampInteger(badge?.textContent, 0);
-    setBadge(badge, total);
-    if (total > previous) badgePulse(badge);
+    setBadge(document.getElementById('tpIntCountBadge'), total);
+  }
+
+  function readPendingDeliveries(skipReceipts = false) {
+    let available = true;
+    try {
+      const jobs = getNotificationOutbox(skipReceipts, () => { available = false; })
+        .filter(job => !['sent', 'cancelled'].includes(job.status));
+      return {jobs, available, inaccessible:false};
+    } catch (_) {
+      // One failed enumeration does not prove that the profile has lost storage.
+      try { localStorage.getItem('tpPushEnableMsg'); }
+      catch (_) { return {jobs:[], available:false, inaccessible:true}; }
+      return {jobs:[], available:false, inaccessible:false};
+    }
+  }
+
+  const DRIFT_OUTAGE_MS = 5 * 60 * 1000;
+  const DRIFT_MAX_GAP_MS = 120000;
+  let driftWatchStarted = 0, lastDriftPaint = 0;
+  const lastUsablePoll = {msg:0, int:0};
+  const missingPushKeyAction = 'Angiv din Pushover-nøgle i indstillingerne.';
+
+  function observedInDrift(at, time) {
+    return !!driftWatchStarted && at >= driftWatchStarted && at <= time &&
+      !document.hidden && time >= lastDriftPaint && time - lastDriftPaint <= DRIFT_MAX_GAP_MS;
+  }
+
+  function recentPollFailure(state, time, observed = false) {
+    return state.error && !state.partial && Number.isSafeInteger(state.checkedAt) &&
+      state.checkedAt > 0 && state.checkedAt <= time &&
+      (time - state.checkedAt <= DRIFT_MAX_GAP_MS || (observed && observedInDrift(state.checkedAt,time)));
+  }
+
+  function pollFailureStart(state, time, observed = false) {
+    return recentPollFailure(state, time, observed) && Number.isSafeInteger(state.failureSince) &&
+      state.failureSince > 0 && state.failureSince <= state.checkedAt ? state.failureSince : 0;
+  }
+
+  // Share two timestamps in memory only. Never compete for the space needed
+  // by a sending marker or receipt. Delivery does not depend on the channel.
+  let queueHealthChannel, queueFailure = null;
+  function currentQueueFailure(time, state = queueFailure) {
+    return Number.isSafeInteger(state?.since) && Number.isSafeInteger(state.at) && state.since > 0 &&
+      state.since <= state.at && state.at <= time && time - state.at <= DRIFT_MAX_GAP_MS ? state : null;
+  }
+
+  function initQueueHealthChannel() {
+    if (queueHealthChannel !== undefined) return;
+    try {
+      queueHealthChannel = new BroadcastChannel('tpDriftQueueHealthV1');
+      queueHealthChannel.onmessage = ({data}) => {
+        const time = now();
+        if (!Number.isSafeInteger(data?.at) || data.at > time || time - data.at > DRIFT_MAX_GAP_MS ||
+            data.at < (queueFailure?.at || 0) || (data.since !== 0 && !currentQueueFailure(time,data))) return;
+        const before = queueFailure;
+        queueFailure = data.since ? {since:data.since,at:data.at} : null;
+        if (queueFailure || before) paintPollingHealth();
+      };
+    } catch (_) { queueHealthChannel = null; }
+  }
+
+  function observeOutboxPass(failed) {
+    if (!failed && !queueFailure) return;
+    const time = now(), previous = currentQueueFailure(time);
+    if (failed && previous && time - previous.at < 15000 && (previous.at - previous.since >= DRIFT_OUTAGE_MS ||
+        time - previous.since < DRIFT_OUTAGE_MS)) return;
+    queueFailure = failed ? {since:previous?.since || time,at:time} : null;
+    initQueueHealthChannel();
+    try { queueHealthChannel?.postMessage(queueFailure || {since:0,at:time}); } catch (_) {}
+  }
+
+  let setupFailureSince = 0, setupFailureRetry = 0;
+  function setupOutage(retry,time) {
+    // Only a new retry deadline proves another unsuccessful setup read.
+    if (!retry || retry < setupFailureRetry || retry - setupFailureRetry > DRIFT_MAX_GAP_MS ||
+        time - retry > DRIFT_MAX_GAP_MS) setupFailureSince = retry;
+    setupFailureRetry = retry;
+    return retry - setupFailureSince >= DRIFT_OUTAGE_MS;
+  }
+
+  function pushSetupAction(job, time) {
+    if (job.status !== 'waiting' || typeof job.reason !== 'string' || job.createdAt > time ||
+        time - job.createdAt > 86400000 || !['tpPushEnableMsg','tpPushEnableInt',TP_MAIL_PUSH.key].includes(job.enableKey)) return '';
+    let action = '';
+    if (job.reason === 'Pushover-nøgle mangler' && !getUserKey()) action = missingPushKeyAction;
+    else if (job.reason.startsWith('PushoverSetup mangler')) action = 'Pushover er sat på pause. Kontakt den ansvarlige for opsætningen.';
+    else if (job.reason.includes('Log ind på SharePoint')) action = 'Log ind på SharePoint for at aktivere Pushover.';
+    if (!action) return '';
+    try { return outboxChoice(job) ? action : ''; } catch (_) { return ''; }
+  }
+
+  // Only an active block can interrupt work. An individual delivery outcome
+  // (including unknown, expired and blocked) belongs in the manual details.
+  function criticalDriftIssues(pending, failures = criticalRuntimeFailures()) {
+    const time = now(), issues = [];
+    if (criticalPhoneIssue) issues.push('Telefon · ' + criticalPhoneIssue);
+    const mail = criticalMailIssue();
+    if (mail) issues.push(mail);
+    for (const item of failures) issues.push(item.label + ' er stoppet. Genindlæs siden.');
+    if (pending.inaccessible) issues.push('Afsendelseskøen kan ikke læses. Genindlæs siden.');
+    const queue = currentQueueFailure(time);
+    if (queue && queue.at - queue.since >= DRIFT_OUTAGE_MS) issues.push('Pushover-køen er stoppet. Genindlæs siden.');
+    let setupRetry = 0;
+    for (const job of pending.jobs) {
+      const action = pushSetupAction(job,time);
+      if (action && !issues.includes(action)) issues.push(action);
+      if (!action && job.status === 'waiting' && typeof job.reason === 'string' && job.reason.includes('Pushover-opsætning') &&
+          Number.isSafeInteger(job.nextAttemptAt) && job.nextAttemptAt <= time + 60000) {
+        setupRetry = Math.max(setupRetry,job.nextAttemptAt);
+      }
+    }
+    if (setupOutage(setupRetry,time)) issues.push('Pushover-opsætningen kan ikke hentes. Kontrollér adgangen til SharePoint.');
+    for (const [kind,label] of [['msg','Beskeder'],['int','Interesser']]) {
+      const state = loadJson('tpPollHealthV1_' + kind, {}) || {};
+      const since = pollFailureStart(state, time, true);
+      const checked = Number.isSafeInteger(state.checkedAt) && state.checkedAt <= time ? state.checkedAt : 0;
+      if (!state.error || state.partial) lastUsablePoll[kind] = checked;
+      if (recentPollFailure(state,time,true) && state.error === 'Log ind på Temponizer igen') {
+        issues.push(label + ' · Log ind på Temponizer igen.');
+      } else if ((since && checked - since >= DRIFT_OUTAGE_MS) ||
+          (observedInDrift(driftWatchStarted,time) && time - Math.max(driftWatchStarted,lastUsablePoll[kind]) >= DRIFT_OUTAGE_MS)) {
+        issues.push(label + ' har ikke kunnet kontrolleres i fem minutter. Genindlæs siden.');
+      }
+    }
+    return issues;
   }
 
   function paintPollingHealth() {
     const indicator = document.getElementById('tpPollingHealth');
     if (!indicator) return;
-    const entries = [['msg', 'Beskeder'], ['int', 'Interesser']].map(([kind, label]) => {
-      const state = loadJson('tpPollHealthV1_' + kind, {});
-      const checkedAt = state.checkedAt || state.lastSuccess;
-      const checked = checkedAt ? new Date(checkedAt).toLocaleTimeString('da-DK') : 'ikke kontrolleret';
-      const stale = !checkedAt || now() - checkedAt > 120000;
-      return { warning: !!state.error || stale, text: label + ': ' + (state.error || (stale ? 'Afventer frisk kontrol' : 'OK')) + '. Seneste kontrol: ' + checked };
-    });
-    const failures = runtimeGuard.failures();
-    const critical = !!criticalPhoneIssue || failures.some(item =>
+    initQueueHealthChannel();
+    // Time asleep, away from the tab or before startup is not evidence of a stopped reader.
+    const time = now();
+    if (document.hidden || time < lastDriftPaint || time - lastDriftPaint > DRIFT_MAX_GAP_MS) {
+      driftWatchStarted = 0;
+      lastUsablePoll.msg = lastUsablePoll.int = 0;
+    }
+    if (!document.hidden && !driftWatchStarted) driftWatchStarted = time;
+    lastDriftPaint = time;
+    const failures = criticalRuntimeFailures();
+    const phone = !!criticalPhoneIssue || failures.some(item =>
       item.label === runtimeFeatures.phone || item.label === runtimeFeatures.receiver);
-    if (criticalPhoneIssue) entries.push({warning:true,text:'Telefon · ' + criticalPhoneIssue});
-    indicator.dataset.phoneCritical = String(critical);
-    for (const item of failures) entries.push({warning:true,text:item.label + ': fejl. Genindlæs siden.'});
-    let outstanding = [];
-    let unreadable = false;
-    try {
-      outstanding = getNotificationOutbox(true, () => { unreadable = true; })
-        .filter(job => !['sent', 'cancelled'].includes(job.status));
-    } catch (_) { unreadable = true; }
-    if (unreadable) entries.push({warning:true,text:'Browserlager: afsendelseskøen kunne ikke læses.'});
-    if (outstanding.length) entries.push({ warning: true, text: `Pushover: ${outstanding.length} afsendelse(r) afventer eller kræver kontrol. Klik for status.` });
-    const warning = entries.some(entry => entry.warning);
-    indicator.textContent = warning ? '!' : '\u00b7';
-    indicator.style.color = warning ? '#a33' : '#777';
-    indicator.dataset.state = warning ? 'warning' : 'ok';
-    indicator.title = 'Drift og notifikationer\n' + entries.map(entry => entry.text).join('\n');
-    indicator.setAttribute('aria-label', indicator.title);
+    const issues = criticalDriftIssues(readPendingDeliveries(true), failures);
+    const title = ['Drift og notifikationer', ...issues].join('\n');
+    const dialog = document.getElementById('tpDeliveryStatus');
+    if (dialog?.open) paintDriftActions(dialog,issues);
+    if (indicator.dataset.phoneCritical !== String(phone)) indicator.dataset.phoneCritical = String(phone);
+    if (indicator.title === title) return;
+    indicator.textContent = issues.length ? '!' : '·';
+    indicator.dataset.state = issues.length ? 'warning' : 'ok';
+    indicator.title = title;
+    indicator.setAttribute('aria-label', title);
   }
 
   function setPollingHealth(kind, error = '', partial = false) {
     const key = 'tpPollHealthV1_' + kind;
-    const previous = loadJson(key, {});
-    saveJson(key, { error, partial: !!partial, checkedAt: now(), lastSuccess: error ? previous.lastSuccess || 0 : now() });
+    const previous = loadJson(key, {}) || {};
+    const checkedAt = now();
+    saveJson(key, { error, partial: !!partial, checkedAt, lastSuccess: error ? previous.lastSuccess || 0 : checkedAt,
+      ...(error && !partial ? {failureSince:pollFailureStart(previous, checkedAt) || checkedAt} : {}) });
     paintPollingHealth();
   }
 
@@ -4316,7 +4433,9 @@
       if (completed && outboxAdded && runtimeGuard.canNotify() && isCurrentLeadership(generation)) {
         await withCrossTabProcessLock('push-outbox',runPass);
       }
+      if (completed) observeOutboxPass(false);
     } catch (error) {
+      observeOutboxPass(true);
       diagnostics.record('push','error',{outcome:'failed'},true);
       console.warn('[TP][PUSHOVER] Køen kunne ikke behandles', diagnostics.errorKind(error));
     } finally {
@@ -4375,25 +4494,22 @@
     if (waitingForSource) {
       const note = document.createElement('p');
       note.dataset.sourceNote = 'true';
-      note.textContent = 'Afsendelse kræver en kontrol inden for 60 sekunder. Panelet advarer om gamle data efter 120 sekunder.';
+      note.textContent = 'Afsendelse kræver en kontrol inden for 60 sekunder.';
       dialog.append(note);
     }
     sourceWarnings.push(...runtimeGuard.failures().map(item => item.label + ': fejl. Genindlæs siden.'));
     for (const text of sourceWarnings) {
-      const row = document.createElement('p'); row.textContent = text; row.style.color = '#a12626'; dialog.appendChild(row);
+      const row = document.createElement('p'); row.dataset.sourceNote = 'true'; row.textContent = text; dialog.appendChild(row);
     }
-    let jobs = [], queueAvailable = true;
-    try {
-      jobs = getNotificationOutbox(false, () => { queueAvailable = false; })
-        .filter(job => !['sent', 'cancelled'].includes(job.status));
-    } catch (_) { queueAvailable = false; }
+    const pending = readPendingDeliveries();
+    const {jobs, available:queueAvailable} = pending;
     if (!queueAvailable) {
       const row = document.createElement('p'); row.textContent = 'Browserlageret kunne ikke læses. Genindlæs siden.'; dialog.appendChild(row);
     }
     if (!jobs.length) {
       const text = document.createElement('p');
       text.textContent = !queueAvailable ? 'Afsendelsernes status er ukendt.'
-        : sourceWarnings.length || waitingForSource ? 'Ingen kendte afsendelser i kø. Kontrollen ovenfor skal afklares.' : 'Ingen afsendelser afventer.';
+        : sourceWarnings.length || waitingForSource ? 'Ingen kendte afsendelser i kø. Se Tekniske detaljer under Kanaler.' : 'Ingen afsendelser afventer.';
       dialog.appendChild(text);
     }
     for (const job of jobs.slice(-20).reverse()) {
@@ -4455,7 +4571,7 @@
       }
       dialog.appendChild(row);
     }
-    const checkAccount = driftLayout(dialog,jobs,queueAvailable,waitingForSource || sourceWarnings.length > 0);
+    const checkAccount = driftLayout(dialog,pending,waitingForSource || sourceWarnings.length > 0);
     dialog.addEventListener('close', () => dialog.remove());
     document.body.appendChild(dialog);
     dialog.showModal();
@@ -5788,6 +5904,9 @@
         const id = event.key === 'tpPushEnableMsg' ? 'tpEnableMsg' : 'tpEnableInt';
         const checkbox = document.getElementById(id);
         if (checkbox) checkbox.checked = event.newValue === 'true';
+        const choice = document.getElementById('tpDriftChoice_' + event.key);
+        if (choice) choice.textContent = driftPushChoice(event.key);
+        paintPollingHealth();
       }
       if (event.key?.startsWith('tpPollHealthV1_') || event.key?.startsWith(OUTBOX_PREFIX)) paintPollingHealth();
     });
@@ -5851,62 +5970,110 @@
     return readMailChoice() === true;
   }
 
-  function paintMailPushUI(enabled, statusText, color, showLogin = false) {
+  // The main panel shows the personal choice. Keep individual read results in Drift.
+  // Do not touch storage on every repaint of the common health indicator.
+  let mailPanelAction = '', mailPanelCheckedAt = 0, mailLastReadOrEnable = 0;
+  const mailStoppedAction = 'Mailoversigten kunne ikke læses i fem minutter. Tjek Drift.';
+  function criticalMailIssue() {
+    const time = now();
+    if (mailLastReadOrEnable && observedInDrift(driftWatchStarted,time) &&
+        time - Math.max(mailLastReadOrEnable,driftWatchStarted) >= DRIFT_OUTAGE_MS && !mailPanelAction) return mailStoppedAction;
+    if (mailPanelCheckedAt) {
+      const age = time - mailPanelCheckedAt;
+      if (age < 0 || (age > TP_MAIL_PUSH.pollMs * 3 && !observedInDrift(mailPanelCheckedAt,time))) return '';
+    }
+    return mailPanelAction;
+  }
+
+  function recentMailFailure(state, current, observed = false) {
+    return state?.confirmed === false && ['login', 'failed', 'delayed'].includes(state.issue) &&
+      Number.isSafeInteger(state.checkedAt) && state.checkedAt > 0 && state.checkedAt <= current &&
+      (current - state.checkedAt <= TP_MAIL_PUSH.pollMs * 3 || (observed && observedInDrift(state.checkedAt,current)));
+  }
+
+  function mailFailureStart(state, current, observed = false) {
+    if (!recentMailFailure(state, current, observed)) return 0;
+    const start = state.failureSince;
+    return Number.isSafeInteger(start) && start > 0 && start <= state.checkedAt &&
+      start >= state.writtenAt ? start : 0;
+  }
+
+  function paintMailPushUI(choice, state, missingKey = false) {
     const checkbox = document.getElementById('tpEnableMail');
     const status = document.getElementById('tpMailStatus');
-    const blocked = mailPreferenceBlocked();
+    const blocked = choice === null;
+    const current = now();
+    const previousAction = criticalMailIssue();
+    const since = mailFailureStart(state, current, true);
+    if (!choice || missingKey) mailLastReadOrEnable = 0;
+    else {
+      if (!mailLastReadOrEnable || current < mailLastReadOrEnable) mailLastReadOrEnable = current;
+      if (Number.isSafeInteger(state?.writtenAt) && state.writtenAt <= current) mailLastReadOrEnable = Math.max(mailLastReadOrEnable,state.writtenAt);
+      if (state?.confirmed === true && !state.issue && Number.isSafeInteger(state.checkedAt) && state.checkedAt <= current)
+        mailLastReadOrEnable = Math.max(mailLastReadOrEnable,state.checkedAt);
+    }
+    let enabled = choice, text = enabled ? 'til' : 'fra', action = '', showLogin = false;
     if (blocked) {
       // The next deliberate click retries exactly the failed choice.
-      let choice = mailWriteFailed && mailRetryChoice;
+      let retry = mailWriteFailed && mailRetryChoice;
       try {
         const pending = localStorage.getItem(MAIL_PREFERENCE_PENDING) || mailBackupMarker();
-        if (pending) choice = pending.endsWith(':on');
+        if (pending) retry = pending.endsWith(':on');
       } catch (_) {}
-      enabled = !choice; statusText = 'ikke gemt'; color = '#a33'; showLogin = false;
+      enabled = !retry;
+      text = 'ikke gemt';
+      action = 'Mail er sat på pause. Prøv at gemme dit valg igen.';
+    } else if (enabled && missingKey) {
+      text = 'mangler nøgle';
+      action = missingPushKeyAction;
+    } else if (enabled && recentMailFailure(state, current, true) && state.issue === 'login') {
+      text = 'fejl';
+      action = 'Log ind på SharePoint.';
+      showLogin = true;
+    } else if (enabled && since && state.checkedAt - since >= DRIFT_OUTAGE_MS) {
+      // Only a new failed read can cross the threshold. A sleeping tab cannot.
+      text = 'Tjek Drift';
+      action = mailStoppedAction;
     }
     if (checkbox) checkbox.indeterminate = blocked;
     const loginLink = document.getElementById('tpMailLoginLink');
     if (checkbox && typeof enabled === 'boolean') checkbox.checked = enabled;
     if (status) {
-      status.textContent = statusText || (enabled ? 'til' : 'fra');
-      status.style.color = color || (enabled ? '#0a7a35' : '#a33');
-      if (blocked) {
-        status.removeAttribute('data-delayed');
-        status.title = 'Mail er sat på pause. Prøv at gemme dit valg igen.';
-      } else if (statusText === 'forsinket') {
-        status.dataset.delayed = 'true';
-        status.title = 'Forsinket · prøver igen';
-      } else {
-        status.removeAttribute('data-delayed');
-        status.removeAttribute('title');
-      }
+      if (status.textContent !== text) status.textContent = text;
+      status.style.color = action ? '#a33' : '#505f75';
+      status.title = action || 'Dit valg af mailnotifikationer. Se kontrolstatus i Drift.';
     }
     if (loginLink) loginLink.style.display = showLogin ? 'inline' : 'none';
+    const changed = mailPanelAction !== action || previousAction !== criticalMailIssue();
+    mailPanelAction = action;
+    mailPanelCheckedAt = action && !blocked && !missingKey ? state.checkedAt : 0;
+    if (status && changed) paintPollingHealth();
     const drift = document.querySelector('dialog[open] .tpDriftChannel#tpDriftMail');
     if (drift) paintDriftMail(drift);
   }
 
   function paintSharedMailStatus() {
-    const enabled = getLocalMailPushEnabled();
+    const choice = readMailChoice();
     const state = loadJson(MAIL_STATUS_KEY, {}) || {};
-    const stale = enabled && (!state.checkedAt || state.checkedAt > now() || now() - state.checkedAt > TP_MAIL_PUSH.pollMs * 3);
-    paintMailPushUI(enabled, !enabled ? 'fra' : stale ? 'afventer synk…' : state.statusText,
-      stale ? '#888' : state.color, enabled && !stale && state.issue === 'login');
+    paintMailPushUI(choice, state, choice === true && !getUserKey());
   }
 
   function publishMailStatus(enabled, error = null, written = false) {
     const previous = loadJson(MAIL_STATUS_KEY, {}) || {};
     const issue = !error ? '' : isIncomingCallLoginError(error) ? 'login' : temporaryReadError(error) ? 'delayed' : 'failed';
+    const checkedAt = now();
     const state = {
       issue, confirmed:enabled && !written && !issue,
       statusText: issue === 'delayed' ? 'forsinket' : issue ? 'fejl' : enabled ? 'til' : 'fra',
       color: issue === 'delayed' ? '#915600' : issue ? '#a33' : enabled ? '#0a7a35' : '#a33',
-      showLogin: issue === 'login', checkedAt: now(),
-      writtenAt: written ? now() : previous.writtenAt || 0,
+      showLogin: issue === 'login', checkedAt,
+      ...(issue ? {failureSince:mailFailureStart(previous, checkedAt) || checkedAt} : {}),
+      writtenAt: written ? checkedAt : previous.writtenAt || 0,
       ...(written ? {choiceId:written} : {})
     };
     saveJson(MAIL_STATUS_KEY, state);
-    paintMailPushUI(enabled, state.statusText, state.color, state.showLogin);
+    // A choice is repainted only after the pending marker has been settled.
+    if (!written) paintMailPushUI(readMailChoice(), state);
   }
 
   async function getSharePointDigest() {
@@ -6160,7 +6327,7 @@
     const epoch = loadJson(MAIL_STATUS_KEY, {}).writtenAt || 0;
     const recipient = pushRecipientId();
     if (!recipient) {
-      paintMailPushUI(true, 'mangler nøgle', '#a33');
+      paintMailPushUI(true, null, true);
       return;
     }
     const checkId = diagnostics.nextCheck();
@@ -12235,20 +12402,23 @@ async function weeklyReportDependencies({site,request,digest,checkAccess,readRan
         & .tpDriftGrid :is(.tpSourceState,.tpDriftChannel,#tpDriftAccount) > div {min-width:0}
         & #tpDriftAccount span {display:block;font-size:14px;overflow-wrap:anywhere}
         & .tpDriftChannel span {color:#505f75;font-weight:600;font-size:13px}
-        & .tpDriftChannel [data-current=true]{color:#126957}
+        & .tpDriftGrid #tpIPnordicStatus {color:#505f75 !important}
+        & .tpSourceDetails .tpDriftChannel [data-current=true]{color:#126957}
         & .tpDriftGrid footer {border-top:1px solid var(--tp-stroke);justify-content:space-between}
         & .tpDriftGrid p {font-size:14px;margin:6px 0 11px}
         & .tpDriftGrid > section > section > p {color:#805000;font-size:13px;margin:8px 16px}
         & .tpDriftGrid > section:last-child > :is(div,p) {margin:0 16px 12px}
         & .tpDriftGrid .tpDriftHead {margin:0 0 14px !important;padding:13px 16px;border-bottom:1px solid var(--tp-stroke);font-size:18px;font-weight:700}
-        & .tpDriftAnswer {background:#eaf6f3;color:#075b50;padding:12px;border-radius:7px}
-        & .tpDriftAnswer[data-warning=true] {background:#fff4db;color:#815000}
-        & .tpDriftAnswer small {color:inherit;margin-top:3px;font-size:14px}
+        & .tpDriftAnswer {background:#f2f7fa;color:#29485f;padding:12px;border-radius:7px}
+        & .tpDriftCritical {margin:12px 16px 0;padding:12px;border-radius:7px;background:#fff0ee;color:#972836;font-weight:600}
+        & .tpDriftGrid :is(.tpSourceDetails,.tpDeliveryDetails) {margin:10px 16px 14px;overflow-wrap:anywhere;color:#163249}
+        & .tpDriftGrid summary {padding:6px 0;color:#12547a}
+        & .tpDriftGrid details > summary:focus-visible {outline:2px solid #127bb0}
         & .tpDriftGrid .tpDriftIncoming {border-top:1px solid var(--tp-stroke);padding-top:12px;color:#163249}
         & .tpDriftIncoming > strong {display:block;margin-bottom:6px;font-size:16px}
-        & .tpDriftIncoming > div {display:flex;flex-wrap:wrap;justify-content:space-between;gap:2px 12px;padding:3px 0;font-size:14px}
-        & .tpDriftIncoming > div > :last-child {margin-left:auto;font-variant-numeric:tabular-nums;font-weight:600}
-        & .tpDriftIncoming small[data-waiting=true] {margin-top:5px;padding:6px 9px;border-radius:6px;background:#fff4db;color:#815000}
+        & .tpDriftIncoming div {display:flex;flex-wrap:wrap;justify-content:space-between;gap:2px 12px;padding:3px 0;font-size:14px}
+        & .tpDriftIncoming div > :last-child {margin-left:auto;font-variant-numeric:tabular-nums;font-weight:600}
+        & .tpDriftIncoming summary {font-size:14px}
         & details {margin:9px 0;color:#12547a}
         & details summary {cursor:pointer;font-size:14px;font-weight:600}
         & details > div {padding:9px 0}
@@ -12397,6 +12567,8 @@ async function weeklyReportDependencies({site,request,digest,checkAccess,readRan
   }
 
   function driftPhoneSnapshot(calls,phone,health,verified) {
+    const expanded = calls.querySelector('details')?.open;
+    const focused = calls.querySelector('summary:focus');
     const heading = document.createElement('strong');
     heading.textContent = 'Indgående opkald';
     calls.replaceChildren(heading);
@@ -12423,7 +12595,7 @@ async function weeklyReportDependencies({site,request,digest,checkAccess,readRan
       queue:'Køen kunne ikke læses',login:'Log ind på SharePoint',lookup:'Nummeropslag mislykkedes',
       busy:'Flerfanelåsen var optaget',missing:'Nummer mangler',time:'Opkaldstidspunkt mangler eller er ugyldigt',exhausted:'Ingen flere forsøg'
     };
-    const line = (label,at) => {
+    const line = (label,at,container=calls) => {
       const row = document.createElement('div'), title = document.createElement('span');
       title.textContent = label;
       const stamp = document.createElement(valid(at)?'time':'span');
@@ -12434,28 +12606,38 @@ async function weeklyReportDependencies({site,request,digest,checkAccess,readRan
         stamp.textContent = (today?'':date.toLocaleDateString('da-DK')+' ') + date.toLocaleTimeString('da-DK');
       } else stamp.textContent = '–';
       row.append(title,stamp);
-      calls.append(row);
+      container.append(row);
     };
     line('Seneste køkontrol',health.checkedAt);
     line('Seneste opkald i køen',health.receivedAt);
     line('Senest behandlet',health.handledAt);
-    line('Seneste fejl',health.errorAt);
     if (health.waiting || valid(health.errorAt)) {
+      const history = document.createElement('details'), label = document.createElement('summary');
+      label.textContent = 'Tekniske opkaldsdetaljer';
+      history.open = !!expanded;
+      history.append(label);
+      line('Seneste fejl',health.errorAt,history);
       const detail = document.createElement('small');
       detail.textContent = Object.hasOwn(issue,health.error)?issue[health.error]:'Ukendt fejl';
       detail.dataset.waiting = String(!!health.waiting && !health.pendingLookup);
-      calls.append(detail);
+      detail.dataset.delayed = String(!!health.delayed);
+      history.append(detail);
+      calls.append(history);
+      if (focused) label.focus({preventScroll:true});
     }
   }
 
   function paintDriftMail(line) {
-    const mail = loadJson(MAIL_STATUS_KEY,{}) || {}, enabled = getLocalMailPushEnabled();
+    const mail = loadJson(MAIL_STATUS_KEY,{}) || {}, enabled = readMailChoice();
     clearTimeout(line._tpMailExpiry);
     const age = now()-mail.checkedAt;
     const recent = Number.isSafeInteger(mail.checkedAt) && mail.checkedAt>0 &&
       age>=0 && age<=TP_MAIL_PUSH.pollMs*3;
     const flag = line.querySelector('span'), detail = line.querySelector('small');
-    const status = mailPreferenceBlocked() ? 'Valg ikke gemt' : !enabled ? 'Fra' : !recent ? 'Afventer' : mail.issue === 'login' ? 'Log ind på SharePoint'
+    const choice = document.getElementById('tpDriftMailChoice');
+    const selection = enabled === null ? '–' : enabled ? 'Til' : 'Fra';
+    if (choice && choice.textContent !== selection) choice.textContent = selection;
+    const status = enabled === null ? 'Valg ikke gemt' : !enabled ? 'Fra' : !recent ? 'Afventer' : mail.issue === 'login' ? 'Log ind på SharePoint'
       : mail.issue === 'delayed' ? 'Forsinket · prøver igen'
       : mail.issue || mail.showLogin || mail.statusText === 'fejl' ? 'Kontrol fejlede'
       : mail.statusText === 'til' && mail.confirmed === true ? 'Opdateret' : 'Afventer';
@@ -12519,7 +12701,29 @@ async function weeklyReportDependencies({site,request,digest,checkAccess,readRan
     });
   }
 
-  function driftLayout(dialog, jobs, available, warnings) {
+  function paintDriftActions(dialog,issues) {
+    let action = dialog.querySelector('.tpDriftCritical');
+    if (!issues.length) { action?.remove(); return; }
+    if (!action) {
+      action = document.createElement('section');
+      action.className = 'tpDriftCritical';
+      dialog.querySelector('.tpDriftIntro').after(action);
+    }
+    const text = issues.join(' ');
+    if (action.textContent !== text) action.textContent = text;
+  }
+
+  function driftPushChoice(key) {
+    try {
+      const choice = localStorage.getItem(key);
+      if (choice === 'true') return 'Til';
+      if (choice === null || choice === 'false') return 'Fra';
+    } catch (_) {}
+    return '–';
+  }
+
+  function driftLayout(dialog, snapshot, warnings) {
+    const {jobs,available} = snapshot;
     dialog.setAttribute('aria-label','Drift og notifikationer');
     const heading = dialog.querySelector(':scope > strong');
     heading.remove();
@@ -12560,12 +12764,19 @@ async function weeklyReportDependencies({site,request,digest,checkAccess,readRan
     const summary = document.createElement('div');
     summary.className = 'tpDriftHead';
     summary.textContent = 'Pushover-afsendelser';
-    right.append(summary);
-    for (const item of [...dialog.children]) {
-      if (item === bar) continue;
-      if (item.classList.contains('tpSourceState') || item.hasAttribute('style') && item.tagName==='P' || item.dataset.sourceNote) channels.append(item);
-      else right.append(item);
-    }
+    const fold = (name,text) => {
+      const details = document.createElement('details'), label = document.createElement('summary');
+      details.className = name;
+      label.textContent = text;
+      details.append(label);
+      return details;
+    };
+    const sources = fold('tpSourceDetails','Tekniske detaljer');
+    const deliveries = fold('tpDeliveryDetails','Afsendelsesdetaljer');
+    const lead = document.createElement('div');
+    lead.className = 'tpDriftAnswer';
+    lead.textContent = 'Du kan se modtagne notifikationer i Pushover på telefonen.';
+    right.append(summary,lead,deliveries);
     const add = (kind,status,description,active=false,container=channels)=>{
       const line=document.createElement('div');
       line.className='tpDriftChannel';
@@ -12576,12 +12787,18 @@ async function weeklyReportDependencies({site,request,digest,checkAccess,readRan
       return line;
     };
     const count = jobs.length;
-    if(count > 20) summary.textContent += ' · Viser de seneste 20 af ' + count;
     const expired = jobs.filter(j=>j.status==='expired').length;
     const pending = jobs.some(j=>j.status==='unknown' || j.status==='blocked');
     add('Pushover',!available?'Ukendt':pending?'Kræver kontrol':expired?'Udløbet':count?'Afventer':'Ingen i kø',
-      !available?'Køen kunne ikke læses':expired ? expired + ' udløbet' + (count>expired ? ' · ' + (count-expired) + ' øvrige' : '') : count ? count+' i kø eller til kontrol':'Ingen kendte afsendelser afventer',available&&!count);
-    const mail = add('Mailnotifikationer','Afventer','Dit personlige valg');
+      !available?'Køen kunne ikke læses':expired ? expired + ' udløbet' + (count>expired ? ' · ' + (count-expired) + ' øvrige' : '') : count ? count+' i kø eller til kontrol':'Ingen kendte afsendelser afventer',available&&!count,deliveries);
+    for (const [label,key] of [['Beskeder','tpPushEnableMsg'],['Interesser','tpPushEnableInt']]) {
+      const line = add(label,driftPushChoice(key),'Dit valg af Pushover-notifikationer');
+      line.querySelector('span').id = 'tpDriftChoice_' + key;
+    }
+    const mailChoice = readMailChoice();
+    add('Mailnotifikationer',mailChoice === null ? '–' : mailChoice ? 'Til' : 'Fra',
+      'Dit valg af Pushover-notifikationer').querySelector('span').id = 'tpDriftMailChoice';
+    const mail = add('Mailoversigt','Afventer','Dit personlige valg',false,sources);
     mail.id = 'tpDriftMail';
     dialog.addEventListener('close',()=>clearTimeout(mail._tpMailExpiry),{once:true});
     paintDriftMail(mail);
@@ -12594,6 +12811,7 @@ async function weeklyReportDependencies({site,request,digest,checkAccess,readRan
     setupButton.title = 'Åbn telefonopsætning og telefontest';
     const envelope=document.getElementById('tpHandoverBtn')?.title;
     add('Overlevering',/Kunne ikke opdatere/.test(envelope||'')?'Afventer':'Konvolut',envelope||'Ingen bekræftet status');
+    channels.append(sources);
     add('Ugerapport',weeklyStatusLabels[weeklyStatus] || 'Ukendt','Seneste status i denne fane',['current','published'].includes(weeklyStatus),week);
     const footer = document.createElement('footer');
     button(footer,'Vis teknisk log',open(()=>diagnostics.show()));
@@ -12601,9 +12819,6 @@ async function weeklyReportDependencies({site,request,digest,checkAccess,readRan
     left.append(nav,channels,week,footer);
     select(false);
     const check = driftAccount(dialog,nav,phone,right);
-    const lead = document.createElement('div');
-    lead.className = 'tpDriftAnswer';
-    lead.dataset.warning = String(pending||expired>0||warnings||!available);
     const title = document.createElement('strong'), hint = document.createElement('small');
     const unknown = jobs.some(j=>j.status==='unknown');
     title.textContent = !available?'Køen kan ikke læses':unknown?'Kvitteringen mangler':pending?'En afsendelse er stoppet':
@@ -12611,8 +12826,16 @@ async function weeklyReportDependencies({site,request,digest,checkAccess,readRan
     hint.textContent = unknown?'Tjek Pushover på telefonen. Scriptet sender ikke automatisk igen.':
       pending?'Kontrollér årsagen og Pushover, før du prøver igen.':expired?'Udløbne afsendelser sendes ikke igen. Kontrollér den oprindelige hændelse i Temponizer.':warnings?'Vent på næste kontrol. Se også den tekniske log, hvis problemet fortsætter.':
       'Modtagelse på telefonen kan kun bekræftes dér.';
-    lead.append(title,hint);summary.after(lead);
-    grid.append(left,right);dialog.append(intro,grid);
+    deliveries.append(title,hint);
+    if(count > 20) deliveries.append('Viser de seneste 20 af ' + count);
+    for (const item of [...dialog.children]) {
+      if (item === bar) continue;
+      const source = item.classList.contains('tpSourceState') || item.dataset.sourceNote;
+      (source ? sources : deliveries).append(item);
+    }
+    dialog.append(intro);
+    paintDriftActions(dialog,criticalDriftIssues(snapshot));
+    grid.append(left,right);dialog.append(grid);
     return check;
   }
 
@@ -12672,18 +12895,13 @@ async function weeklyReportDependencies({site,request,digest,checkAccess,readRan
       #tpPanel #tpPollingHealth {width:25px !important}
       #tpPanel[data-collapsed=true] #tpPollingHealth {width:30px !important}
       #tpPanel #tpPollingHealth::before {
-        content:"";width:15px;height:15px;background:#ffdc89;
+        content:"";width:15px;height:15px;background:#d8e8f2;
         mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M2 12h5L10 3l4 18 3-9h5' stroke='black' stroke-width='1.8' fill='none' stroke-linejoin='round' stroke-linecap='round'/%3E%3C/svg%3E") center/contain no-repeat;
       }
-      #tpPanel #tpPollingHealth[data-state=ok]::before {background:#89e2cc}
       #tpPanel #tpPollingHealth[data-state=warning]::after {
-        content:"!";position:absolute;top:-2px;right:0;color:#113752;background:#ffdc89;
-        border-radius:50%;width:10px;height:10px;font:700 9px/10px "Segoe UI",sans-serif;text-align:center;
-        forced-color-adjust:none;
-      }
-      #tpPanel #tpPollingHealth[data-phone-critical=true]::after {
-        color:#fff;background:#bf2635;width:13px;height:13px;font-size:11px;line-height:13px;
-        box-shadow:0 0 0 1px #fff;
+        content:"!";position:absolute;top:-2px;right:0;color:#fff;background:#bf2635;
+        border-radius:50%;width:13px;height:13px;font:700 11px/13px "Segoe UI",sans-serif;text-align:center;
+        box-shadow:0 0 0 1px #fff;forced-color-adjust:none;
       }
       #tpPanel #tpCollapseBtn::before,#tpPanel[data-collapsed=true] #tpCollapseBtn::after {
         content:"";width:11px;height:1.5px;border-radius:2px;background:currentColor;grid-area:1/1;position:absolute;inset:0;margin:auto
@@ -12760,7 +12978,6 @@ async function weeklyReportDependencies({site,request,digest,checkAccess,readRan
       #tpPanelBody #tpSMSStatus {color:#505f75 !important}
       #tpPanelBody #tpSMSStatus[data-state=active] {color:#126957 !important}
       #tpPanelBody #tpSMSStatus[data-state=inactive] {color:#a62635 !important}
-      #tpPanelBody #tpMailStatus[data-delayed=true] {color:#915600 !important}
       #tpPanelBody #tpSMSOneBtn {
         min-height:24px;margin-left:auto !important;padding:0 1px !important;flex:none;border:0 !important;
         border-radius:5px !important;color:var(--tp-blue);font:600 12px/1.3 "Segoe UI",Arial,sans-serif !important;
@@ -12859,7 +13076,7 @@ async function weeklyReportDependencies({site,request,digest,checkAccess,readRan
     panel.innerHTML =
       '<div id="tpHeader" style="display:flex;align-items:center;gap:6px;margin-bottom:4px">' +
         '<div style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">TP Notifikationer</div>' +
-        '<span id="tpPollingHealth" role="status" style="width:10px;flex:0 0 10px;text-align:center;font-weight:bold">!</span>' +
+        '<span id="tpPollingHealth" role="button" aria-label="Drift og notifikationer" style="width:10px;flex:0 0 10px;text-align:center;font-weight:bold">·</span>' +
         '<div style="margin-left:auto;display:flex;align-items:center;gap:6px">' +
           '<button id="tpHandoverBtn" type="button" title="Overlevering" aria-label="Overlevering" aria-haspopup="dialog" aria-expanded="false">' +
             '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="4.5" width="19" height="15" rx="2.5"/><path d="m3 6 9 7 9-7"/></svg>' +
@@ -13043,6 +13260,8 @@ async function weeklyReportDependencies({site,request,digest,checkAccess,readRan
         try {
           GM_setValue('tpUserKey', value);
           if (getUserKey() !== value) throw new Error('Token storage unconfirmed');
+          paintSharedMailStatus();
+          paintPollingHealth();
           closeUserKeyEditor();
           edit.focus();
           showToast('USER-token gemt.');
@@ -13204,9 +13423,11 @@ async function weeklyReportDependencies({site,request,digest,checkAccess,readRan
     interestCheckbox.checked = localStorage.getItem('tpPushEnableInt') === 'true';
     messageCheckbox.addEventListener('change', () => {
       localStorage.setItem('tpPushEnableMsg', messageCheckbox.checked ? 'true' : 'false');
+      paintPollingHealth();
     });
     interestCheckbox.addEventListener('change', () => {
       localStorage.setItem('tpPushEnableInt', interestCheckbox.checked ? 'true' : 'false');
+      paintPollingHealth();
     });
 
     initMailPushControls(panel);
