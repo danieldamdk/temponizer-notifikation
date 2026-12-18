@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Temponizer -> Pushover + Toast + Mail + SMS + Quick "Intet Svar" (AjourCare)
 // @namespace    ajourcare.dk
-// @version      8.0.15
+// @version      8.0.16
 // @description  Notifikation ved nye indgaaende vikarbeskeder, interesse og IPnordic-opkald, Pushover/Toast, Mail-status, SMS, hurtig telefonregistrering, vikaroverblik og autorisationskontrol.
 // @match        https://ajourcare.temponizer.dk/*
 // @grant        GM_xmlhttpRequest
@@ -24,7 +24,7 @@
 
 (() => {
   'use strict';
-  const TP_VERSION = '8.0.15';
+  const TP_VERSION = '8.0.16';
   const IS_TEST = globalThis.__TP_TEST_MODE__ === true;
 
   const PUSHOVER_CONFIG_KEY = 'tpPushoverAppConfigV1';
@@ -3372,7 +3372,12 @@
       const stale = !checkedAt || now() - checkedAt > 120000;
       return { warning: !!state.error || stale, text: label + ': ' + (state.error || (stale ? 'Afventer frisk kontrol' : 'OK')) + '. Seneste kontrol: ' + checked };
     });
-    for (const item of runtimeGuard.failures()) entries.push({warning:true,text:item.label + ': fejl. Genindlæs siden.'});
+    const failures = runtimeGuard.failures();
+    const critical = !!criticalPhoneIssue || failures.some(item =>
+      item.label === runtimeFeatures.phone || item.label === runtimeFeatures.receiver);
+    if (criticalPhoneIssue) entries.push({warning:true,text:'Telefon · ' + criticalPhoneIssue});
+    indicator.dataset.phoneCritical = String(critical);
+    for (const item of failures) entries.push({warning:true,text:item.label + ': fejl. Genindlæs siden.'});
     let outstanding = [];
     let unreadable = false;
     try {
@@ -3385,7 +3390,7 @@
     indicator.textContent = warning ? '!' : '\u00b7';
     indicator.style.color = warning ? '#a33' : '#777';
     indicator.dataset.state = warning ? 'warning' : 'ok';
-    indicator.title = entries.map(entry => entry.text).join('\n');
+    indicator.title = 'Drift og notifikationer\n' + entries.map(entry => entry.text).join('\n');
     indicator.setAttribute('aria-label', indicator.title);
   }
 
@@ -4877,7 +4882,7 @@
     if (changed) {
       removeIncomingCallCard();
       invalidateIPnordicGuideAccount();
-      paintIPnordicSetupStatus('ready');
+      paintIPnordicSetupStatus('account');
     }
     return email;
   }
@@ -4949,16 +4954,49 @@
     return Number.isSafeInteger(at) && at > 0 && at <= current && current - at <= TP_CALL_QUEUE.pollMs * 3;
   }
 
+  // A delay or an unresolved single row is not a failure of the phone service.
+  // Keep the indicator local and free of account and call data.
+  let criticalPhoneIssue = '';
+  function phoneIssueForDrift(state) {
+    if (state === 'login') return 'Log ind på SharePoint';
+    if (state === 'blocked') return 'Adgangen til opkaldskøen kan ikke bekræftes';
+    if (state === 'delayed') return '';
+    if (!incomingCallUserEmail) return state === 'storage' ? criticalPhoneIssue : '';
+    // A pending lookup can keep the display waiting after a queue error
+    // has cleared. Only the recorded, unresolved error can raise the badge.
+    const health = readPhoneHealth(incomingCallUserEmail);
+    if (!health.waiting || health.delayed || !health.errorAt || health.errorAt > now()) return '';
+    switch (health.error) {
+      case 'login': return 'Log ind på SharePoint';
+      case 'queue': return 'Adgangen til opkaldskøen kan ikke bekræftes';
+      case 'exhausted': return 'Nummeropslaget mislykkedes efter sidste forsøg';
+      default: return '';
+    }
+  }
+
   function paintIPnordicSetupStatus(state = 'idle') {
+    const issue = phoneIssueForDrift(state);
+    if (criticalPhoneIssue !== issue) {
+      criticalPhoneIssue = issue;
+      paintPollingHealth();
+    }
     const status = document.getElementById('tpIPnordicStatus');
-    const button = document.getElementById('tpIPnordicSetupBtn');
     if (!status) return;
+    if (status.closest('#tpDeliveryStatus')) {
+      // Only Drift's independently confirmed account can populate its row.
+      status._tpRefresh?.(state);
+      return;
+    }
+    renderPhoneSetup(status,document.getElementById('tpIPnordicSetupBtn'),incomingCallUserEmail,state);
+  }
+
+  function renderPhoneSetup(status, button, email, state = 'idle') {
     const verified = getIPnordicVerification();
     status.removeAttribute('title');
     clearTimeout(status._tpExpiry);
     status.dataset.current = 'false';
-    const own = !!(verified && verified.verifiedAt <= now() && incomingCallUserEmail && verified.email === incomingCallUserEmail);
-    const health = own && getPhoneHealth(incomingCallUserEmail);
+    const own = !!(verified && verified.verifiedAt <= now() && email && verified.email === email);
+    const health = own && getPhoneHealth(email);
     status.removeAttribute('data-delayed');
     if (state === 'delayed' || (state !== 'login' && state !== 'error' && health?.delayed)) {
       status.dataset.delayed = 'true';
@@ -4974,12 +5012,12 @@
       const recent = phoneStatusFresh(verified.verifiedAt,current);
       const ready = recent && (checked || !health.checkedAt);
       const ok = !health.waiting && checked;
-      status.textContent = health.waiting ? 'tjek drift' : ready ? 'klar' : ok ? 'OK' : 'afventer';
+      status.textContent = health.pendingLookup ? 'afventer' : health.waiting ? 'kræver kontrol' : ready ? 'klar' : ok ? 'OK' : 'afventer';
       status.title = (ok ? 'Forbindelse til SharePoint OK. ' : '') +
-        'Sidst behandlet ' + new Date(verified.verifiedAt).toLocaleString('da-DK') + '. Se Drift for detaljer.';
+        'Sidst behandlet ' + new Date(verified.verifiedAt).toLocaleString('da-DK') + '.';
       status.dataset.current = String(ok);
       status.style.color = health.waiting ? '#9a6a0d' : ok ? '#126957' : '#505f75';
-      if (ok || (ready && !health.waiting)) {
+      if (!status._tpRefresh && (ok || (ready && !health.waiting))) {
         const last = ready ? Math.min(verified.verifiedAt, health.checkedAt || Infinity) : health.checkedAt;
         status._tpExpiry = setTimeout(() => {
           if (status.isConnected) paintIPnordicSetupStatus('ready');
@@ -5310,6 +5348,7 @@
     return {checkedAt:time(data?.checkedAt),receivedAt:time(data?.receivedAt),
       handledAt:Math.max(time(data?.handledAt),time(handled)),errorAt:time(data?.errorAt),
       ...(error==='queue' && data.waiting===true && data.delayed===true ? {delayed:true} : {}),
+      ...(pending && data?.waiting!==true ? {pendingLookup:true} : {}),
       error,waiting:!!pending || (!!error && data?.waiting===true)};
   }
 
@@ -5455,7 +5494,7 @@
         if (job === outstandingPhoneLookup) {
           job.queueFailure = {error:'queue',errorAt:now(),waiting:true,...(delayed ? {delayed:true} : {})};
         }
-        paintIPnordicSetupStatus(delayed ? 'delayed' : 'error');
+        paintIPnordicSetupStatus(delayed ? 'delayed' : 'blocked');
       }
     } finally { newerPhoneReadInFlight=false; }
   }
@@ -5650,7 +5689,7 @@
         if (account) clearIncomingCallAccess(++incomingCallIdentityRequest);
         notifyIncomingCallQueueError(error);
       } else {
-        paintIPnordicSetupStatus(temporaryReadError(error) ? 'delayed' : 'error');
+        paintIPnordicSetupStatus(temporaryReadError(error) ? 'delayed' : 'blocked');
       }
       if (typeof recover==='function' && error?.message==='Timeout' && !error.status &&
           now()-started >= FETCH_TIMEOUT_MS-50) {
@@ -6427,6 +6466,7 @@
 
     const close = () => {
       backdrop.hidden = true;
+      document.getElementById('tpPollingHealth')?.focus({preventScroll:true});
       ipnordicGuideConfigs.delete(backdrop);
       if (backdrop._tpTestTimer) diagnostics.record('phone','test',{outcome:'cancelled'},true);
       resetIPnordicGuideTest(backdrop);
@@ -6554,6 +6594,7 @@
     backdrop._tpOpening = opening;
     backdrop._tpAccount = null;
     backdrop.hidden = false;
+    backdrop.querySelector('#tpIPnordicGuideClose').focus({preventScroll:true});
     connectionState.dataset.state = 'warning';
     connectionState.textContent = 'Kontrollerer…';
     connectionText.textContent = 'Kontrollerer SharePoint-adgangen.';
@@ -6605,18 +6646,20 @@
     } catch (error) {
       if (backdrop.hidden || backdrop._tpOpening !== opening || (account && !isIncomingCallAccountCurrent(account))) return;
       showIPnordicGuideProblem(backdrop, error);
-      if (error?.message !== 'TP_CALL_ACCOUNT_CHANGED') paintIPnordicSetupStatus(isIncomingCallLoginError(error) ? 'login' : 'error');
+      // A setup-list refusal is local to this guide. A failed account
+      // authentication already invalidates the phone session at its source.
     }
   }
 
   function initIPnordicSetupGuide(root = document) {
     const button = root.querySelector?.('#tpIPnordicSetupBtn') || document.getElementById('tpIPnordicSetupBtn');
-    if (!button || button.dataset.tpReady === '1') return;
-    button.dataset.tpReady = '1';
-    button.addEventListener('click', openIPnordicSetupGuide);
+    const host = root === document ? document.documentElement : root;
+    if (host.dataset.tpPhoneReady === '1') return;
+    host.dataset.tpPhoneReady = '1';
+    button?.addEventListener('click', openIPnordicSetupGuide);
     globalThis.addEventListener('storage', event => {
       if (event.key === TP_IPNORDIC_SETUP.verifiedKey || event.key === PHONE_HEALTH_KEY || event.key === null) {
-        paintIPnordicSetupStatus('ready');
+        paintIPnordicSetupStatus('storage');
       }
     });
     paintIPnordicSetupStatus('idle');
@@ -12281,6 +12324,8 @@ async function weeklyReportDependencies({site,request,digest,checkAccess,readRan
     calls.setAttribute('role','group');
     calls.setAttribute('aria-label','Indgående opkald');
     right.append(calls);
+    const setup = phone.querySelector('#tpIPnordicStatus');
+    const setupButton = phone.querySelector('#tpIPnordicSetupBtn');
     let revision = 0, expiry, refreshTimer, confirmedEmail = '', validUntil = 0;
     const invalidate = () => {
       revision++;
@@ -12289,6 +12334,7 @@ async function weeklyReportDependencies({site,request,digest,checkAccess,readRan
       confirmedEmail = '';
       validUntil = 0;
       driftPhoneSnapshot(calls,phone,null,false);
+      renderPhoneSetup(setup,setupButton,'');
       value.textContent = 'Konto ikke bekræftet';
       when.textContent = '';
       button.disabled = false;
@@ -12299,6 +12345,12 @@ async function weeklyReportDependencies({site,request,digest,checkAccess,readRan
       let health;
       try { health = getPhoneHealth(confirmedEmail); } catch (_) { health = null; }
       driftPhoneSnapshot(calls,phone,health,true);
+      renderPhoneSetup(setup,setupButton,confirmedEmail,'ready');
+    };
+    setup._tpRefresh = state => {
+      // A late response from a previous identity must not restore its details.
+      if (state === 'login' || (state === 'account' && confirmedEmail !== incomingCallUserEmail)) invalidate();
+      else refresh();
     };
     const onStorage = event => {
       if (event.key === null) invalidate();
@@ -12306,6 +12358,7 @@ async function weeklyReportDependencies({site,request,digest,checkAccess,readRan
     };
     const close = () => {
       invalidate();
+      delete setup._tpRefresh;
       document.removeEventListener('visibilitychange', invalidate);
       window.removeEventListener('pagehide', invalidate);
       window.removeEventListener('storage', onStorage);
@@ -12360,7 +12413,7 @@ async function weeklyReportDependencies({site,request,digest,checkAccess,readRan
       return;
     }
     const recent = phoneStatusFresh(health.checkedAt,current);
-    flag.textContent = health.waiting ? (health.delayed ? 'Forsinket · prøver igen' : 'Kræver kontrol')
+    flag.textContent = health.pendingLookup ? 'Afventer nummeropslag' : health.waiting ? (health.delayed ? 'Forsinket · prøver igen' : 'Kræver kontrol')
       : recent ? 'Kø læst' : 'Afventer kontrol';
     if (recent && !health.waiting) {
       flag.dataset.current = 'true';
@@ -12390,7 +12443,7 @@ async function weeklyReportDependencies({site,request,digest,checkAccess,readRan
     if (health.waiting || valid(health.errorAt)) {
       const detail = document.createElement('small');
       detail.textContent = Object.hasOwn(issue,health.error)?issue[health.error]:'Ukendt fejl';
-      detail.dataset.waiting = String(!!health.waiting);
+      detail.dataset.waiting = String(!!health.waiting && !health.pendingLookup);
       calls.append(detail);
     }
   }
@@ -12533,6 +12586,12 @@ async function weeklyReportDependencies({site,request,digest,checkAccess,readRan
     dialog.addEventListener('close',()=>clearTimeout(mail._tpMailExpiry),{once:true});
     paintDriftMail(mail);
     const phone = add('Telefon','Afventer konto','Opkaldskø i SharePoint');
+    const setup = document.createElement('b');
+    setup.id = 'tpIPnordicStatus';
+    phone.querySelector('strong').append(' · ',setup);
+    const setupButton = button(phone,'Opsæt',open(()=>void openIPnordicSetupGuide()));
+    setupButton.id = 'tpIPnordicSetupBtn';
+    setupButton.title = 'Åbn telefonopsætning og telefontest';
     const envelope=document.getElementById('tpHandoverBtn')?.title;
     add('Overlevering',/Kunne ikke opdatere/.test(envelope||'')?'Afventer':'Konvolut',envelope||'Ingen bekræftet status');
     add('Ugerapport',weeklyStatusLabels[weeklyStatus] || 'Ukendt','Seneste status i denne fane',['current','published'].includes(weeklyStatus),week);
@@ -12583,8 +12642,6 @@ async function weeklyReportDependencies({site,request,digest,checkAccess,readRan
     if (reminder) reminder.replaceWith(glyph('M5 10a7 7 0 0 1 14 0c0 5 2 6 2 7H3c0-1 2-2 2-7m5 10q2 3 4 0','tpReminderIcon'));
     const sms = panel.querySelector('#tpSMSStatus');
     sms.before(glyph('M3 6a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3v9a3 3 0 0 1-3 3H9l-6 4z M7 8h10M7 12h7','tpChannelIcon'));
-    const tel = panel.querySelector('#tpIPnordicStatus');
-    tel.parentElement.prepend(glyph('M7 3H4Q1 3 3 9c2 6 6 10 12 12q6 2 6-1v-4l-5-2-2 2q-4-2-6-6l2-2z','tpChannelIcon'));
     const style = document.createElement('style');
     style.id = 'tpAppearanceStyles';
     style.textContent = `
@@ -12623,6 +12680,10 @@ async function weeklyReportDependencies({site,request,digest,checkAccess,readRan
         content:"!";position:absolute;top:-2px;right:0;color:#113752;background:#ffdc89;
         border-radius:50%;width:10px;height:10px;font:700 9px/10px "Segoe UI",sans-serif;text-align:center;
         forced-color-adjust:none;
+      }
+      #tpPanel #tpPollingHealth[data-phone-critical=true]::after {
+        color:#fff;background:#bf2635;width:13px;height:13px;font-size:11px;line-height:13px;
+        box-shadow:0 0 0 1px #fff;
       }
       #tpPanel #tpCollapseBtn::before,#tpPanel[data-collapsed=true] #tpCollapseBtn::after {
         content:"";width:11px;height:1.5px;border-radius:2px;background:currentColor;grid-area:1/1;position:absolute;inset:0;margin:auto
@@ -12687,45 +12748,25 @@ async function weeklyReportDependencies({site,request,digest,checkAccess,readRan
         color:var(--tp-ink);font:600 12px/15px "Segoe UI",Arial,sans-serif !important;
         border:0 !important;border-radius:6px !important;background:#e8f0f5 !important;
       }
-      #tpPanelBody :is(#tpMailStatus,#tpMailLoginLink,#tpIPnordicStatus) {font-size:12px !important;text-transform:capitalize}
+      #tpPanelBody :is(#tpMailStatus,#tpMailLoginLink) {font-size:12px !important;text-transform:capitalize}
       #tpPanelBody #tpMailStatus {font-weight:600;white-space:normal}
       #tpPanelBody :is(#tpMailStatus,#tpSMSStatus)::before {
         content:"";display:inline-block;width:8px;height:8px;border-radius:50%;background:currentColor;margin-right:7px;
       }
       #tpPanelBody #tpMailLoginLink {flex:none;text-transform:none;color:var(--tp-blue) !important}
-      #tpPanelBody #tpSMSStatus, #tpPanelBody #tpIPnordicStatus, #tpPanelBody .tpChannelIcon + span {
+      #tpPanelBody #tpSMSStatus {
         font:650 12px/1.3 "Segoe UI",Arial,sans-serif !important;color:var(--tp-ink) !important;overflow-wrap:anywhere;
       }
       #tpPanelBody #tpSMSStatus {color:#505f75 !important}
-      #tpPanelBody #tpSMSStatus[data-state=active],
-      #tpPanelBody #tpIPnordicStatus[data-current=true] {color:#126957 !important}
+      #tpPanelBody #tpSMSStatus[data-state=active] {color:#126957 !important}
       #tpPanelBody #tpSMSStatus[data-state=inactive] {color:#a62635 !important}
-      #tpPanelBody :is(#tpMailStatus,#tpIPnordicStatus)[data-delayed=true] {color:#915600 !important}
-      #tpPanelBody #tpIPnordicStatus {margin-left:-4px !important;text-transform:none}
-      #tpPanelBody #tpIPnordicStatus::first-letter {text-transform:uppercase}
-      #tpPanelBody span:has(+#tpIPnordicStatus)::after {content:" ·"}
-      #tpPanelBody :is(#tpSMSOneBtn,#tpIPnordicSetupBtn) {
+      #tpPanelBody #tpMailStatus[data-delayed=true] {color:#915600 !important}
+      #tpPanelBody #tpSMSOneBtn {
         min-height:24px;margin-left:auto !important;padding:0 1px !important;flex:none;border:0 !important;
         border-radius:5px !important;color:var(--tp-blue);font:600 12px/1.3 "Segoe UI",Arial,sans-serif !important;
       }
       #tpPanelBody button:enabled:hover {background:#e8f3fa !important}
       #tpPanelBody :focus-visible {outline:2px solid #287ca5;outline-offset:1px}
-      #tpSmsCheck {
-        position:fixed;inset:auto 8px min(190px,32vh) auto;margin:0;
-        width:min(422px,100vw - 16px);max-height:62vh;box-sizing:border-box;
-        padding:0;border:1px solid #c1d3df;border-radius:10px;
-        background:white;color:#163249;box-shadow:0 6px 24px #12364c29;
-        font:14px/1.45 "Segoe UI",Arial,sans-serif;text-align:left;
-      }
-      #tpSmsCheck::backdrop {background:#13334a26}
-      #tpSmsCheck header {padding:15px 20px;font-size:18px;font-weight:700;border-bottom:1px solid #dbe4ea}
-      #tpSmsCheck section {margin:20px;padding:14px 16px;background:#fff6e3;border-radius:7px;color:#664000}
-      #tpSmsCheck p {margin:4px 0 0}
-      #tpSmsCheck footer {display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;padding:0 20px 16px}
-      #tpSmsCheck button {padding:6px 11px;background:white;color:#12547a;font:600 14px/1.45 "Segoe UI",Arial,sans-serif;
-        border:1px solid #c9d6de;min-height:36px;border-radius:6px;cursor:pointer}
-      #tpSmsCheck [data-check] {background:#12547a;color:white;border-color:#12547a}
-      #tpSmsCheck button:focus-visible {outline:2px solid #287ca5;outline-offset:1px}
       #tpToast {
         right:9px !important;padding:16px 19px !important;box-sizing:border-box;width:min(355px,100vw - 18px);
         font:15px/1.4 "Segoe UI",Arial,sans-serif !important;text-align:left;overflow-wrap:anywhere;
@@ -12851,11 +12892,6 @@ async function weeklyReportDependencies({site,request,digest,checkAccess,readRan
       '<div style="display:flex;align-items:center;gap:6px;margin:0 0 2px">' +
         '<span id="tpSMSStatus" style="font-size:11px;color:#666">SMS: …</span>' +
         '<button id="tpSMSOneBtn" type="button" style="margin-left:auto;padding:4px 8px;font-size:11px;border:1px solid #ccc;border-radius:6px;background:#fff;cursor:pointer;flex:0 0 auto">Aktivér</button>' +
-      '</div>' +
-      '<div style="display:flex;align-items:center;gap:6px;margin:6px 0 0;padding-top:6px;border-top:1px solid #eee;white-space:nowrap">' +
-        '<span style="font-size:11px;color:#555">Telefon</span>' +
-        '<span id="tpIPnordicStatus" style="margin-left:auto;font-size:10px;color:#9a6a0d">ikke testet</span>' +
-        '<button id="tpIPnordicSetupBtn" type="button" style="padding:4px 8px;font-size:11px;border:1px solid #ccc;border-radius:3px;background:#fff;cursor:pointer;flex:0 0 auto">Opsæt</button>' +
       '</div>' +
       '</div>';
 
@@ -13205,23 +13241,47 @@ async function weeklyReportDependencies({site,request,digest,checkAccess,readRan
     return false;
   }
 
-  function parseSmsStatusFromDoc(doc) {
-    const activeElement = doc.getElementById('sms_notifikation_aktiv');
-    const inactiveElement = doc.getElementById('sms_notifikation_ikke_aktiv');
-    const activeShown = hasDisplayBlock(activeElement);
-    const inactiveShown = hasDisplayBlock(inactiveElement);
+  function smsPhone(text) {
+    const candidates = normalizeText(text).match(/\+?\d(?:[ .()-]*\d){5,}/g) || [];
+    return candidates.length === 1 ? normalizePhoneNumber(candidates[0]) : '';
+  }
+
+  function parseSmsStatusFromDoc(doc, inFrame = false) {
+    const unknown = {state:'unknown',phone:''};
     const account = annualAccountIdentity(doc);
-    if (activeShown === inactiveShown || doc.querySelectorAll('#sms_notifikation_aktiv').length > 1 ||
-        doc.querySelectorAll('#sms_notifikation_ikke_aktiv').length > 1 ||
-        doc.querySelector('#login-form, #password') || annualSourceHidden(activeShown ? activeElement : inactiveElement)) {
-      return {state:'unknown',phone:''};
+    if (!account || doc.querySelector('#login-form, #password')) return unknown;
+    const active = doc.querySelectorAll('#sms_notifikation_aktiv');
+    const inactive = doc.querySelectorAll('#sms_notifikation_ikke_aktiv');
+    if (active.length !== 1 || inactive.length !== 1) return unknown;
+    const on = active[0], off = inactive[0];
+
+    // Detached HTML has no computed layout. In the private frame Temponizer
+    // starts on a different tab. Expand only the verified SMS pane there.
+    if (doc.querySelector('#settings-container, #sms-notifications, #sms_notificationsform')) {
+      const pane = doc.getElementById('sms-notifications');
+      const form = pane?.querySelector('form#sms_notificationsform');
+      if (doc.querySelectorAll('#settings-container').length !== 1 ||
+          doc.querySelectorAll('#sms-notifications').length !== 1 ||
+          doc.querySelectorAll('#sms_notificationsform').length !== 1 ||
+          !pane?.closest('#settings-container') || !form?.contains(on) || !form.contains(off)) return unknown;
+      if (inFrame) pane.classList.remove('tn-d-none');
     }
-    const state = activeShown ? 'active' : 'inactive';
-    const reference = normalizeText((activeShown ? activeElement : inactiveElement).textContent);
-    const candidates = reference.match(/\+?\d(?:[ .()-]*\d){5,}/g) || [];
-    const phone = candidates.length === 1 ? normalizePhoneNumber(candidates[0]) : '';
-    if (!phone || !account) return {state:'unknown',phone:''};
-    return { state, phone, account };
+    const hidden = node => node.style.display === 'none' &&
+      (!inFrame || doc.defaultView.getComputedStyle(node).display === 'none');
+    for (const warning of doc.querySelectorAll('[id^="sms_notifikation_kan_ikke_aktiveres_"]')) {
+      if (!hidden(warning)) return unknown;
+    }
+    const phone = smsPhone(on.textContent);
+    if (!phone || phone !== smsPhone(off.textContent)) return unknown;
+    const onHidden = hidden(on), offHidden = hidden(off);
+    if (inFrame && onHidden && offHidden) {
+      // Neither row during a native transition. Allow readback, never a click.
+      return {state:'unknown', phone, account};
+    }
+    const shown = offHidden ? on : off;
+    if (onHidden === offHidden || shown.style.display !== 'block' ||
+        annualSourceHidden(shown) || (inFrame && smsPhone(shown.innerText) !== phone)) return unknown;
+    return {state:shown === on ? 'active' : 'inactive', phone, account};
   }
 
   function parseSmsStatusFromHTML(html) {
@@ -13314,7 +13374,7 @@ async function weeklyReportDependencies({site,request,digest,checkAccess,readRan
       const url = new URL(doc.URL);
       if (url.origin !== ORIGIN || url.pathname !== '/index.php' || url.searchParams.get('page') !== 'showmy_settings' ||
           url.searchParams.getAll('page').length !== 1) return {state:'unknown'};
-      return parseSmsStatusFromDoc(doc);
+      return parseSmsStatusFromDoc(doc, true);
     } catch (_) {
       return { state: 'unknown' };
     }
@@ -13368,6 +13428,7 @@ async function weeklyReportDependencies({site,request,digest,checkAccess,readRan
     while (now() < pollDeadline) {
       const status = getIframeStatus(iframe);
       if (!sameSmsAccount(expected, status)) return {state:'unknown'};
+      if (status.state === 'unknown') return status;
       if (wantOn && status.state === 'active') return status;
       if (!wantOn && status.state === 'inactive') return status;
       await sleep(Math.min(pollMs, Math.max(1, pollDeadline - now())));
@@ -13400,7 +13461,7 @@ async function weeklyReportDependencies({site,request,digest,checkAccess,readRan
         const remaining = deadline - now();
         const current = remaining > 0 && (!result || sameSmsAccount(expected,result))
           ? await getSmsStatus(Math.min(FETCH_TIMEOUT_MS, remaining)) : null;
-        const confirmed = sameSmsAccount(expected, current) &&
+        const confirmed = now() < deadline && sameSmsAccount(expected, current) &&
           current.state === (wantOn ? 'active' : 'inactive');
         this._last = confirmed ? current : {state:'unknown'};
         if (callback) callback(this._last);
@@ -13411,74 +13472,65 @@ async function weeklyReportDependencies({site,request,digest,checkAccess,readRan
     }
   };
 
-  function showSmsCheck(button,check) {
-    if (document.getElementById('tpSmsCheck')) return;
-    const dialog = document.createElement('dialog');
-    dialog.id = 'tpSmsCheck';
-    dialog.setAttribute('aria-labelledby','tpSmsTitle');
-    dialog.innerHTML = '<header id="tpSmsTitle">SMS-notifikationer</header>' +
-      '<section role="status"><strong>Status ukendt</strong><p>Kontrollér den aktuelle indstilling, før du ændrer noget.</p></section>' +
-      '<footer><button type="button">Luk</button><button type="button" data-check>Kontrollér status</button></footer>';
-    dialog.querySelector('button').onclick = () => dialog.close();
-    dialog.querySelector('[data-check]').onclick = () => {dialog.close(); check();};
-    dialog.onclose = () => {dialog.remove(); if (!button.disabled) button.focus({preventScroll:true});};
-    document.body.append(dialog);
-    dialog.showModal();
-  }
-
   function initSMSControls(root) {
     const label = root.querySelector('#tpSMSStatus');
     const button = root.querySelector('#tpSMSOneBtn');
+    const retryDelays = [1500, 5000];
+    let retries = 0, retryTimer, nextReadAt = 0;
     label.setAttribute('role','status');
+
+    function known() {
+      return sms._last?.state === 'active' || sms._last?.state === 'inactive';
+    }
     function setBusy(on, text) {
-      button.disabled = on;
-      button.style.opacity = on ? .6 : 1;
-      if (on && text) {
+      // Keep the last action visible but never infer a choice from a failed read.
+      button.disabled = on || !known();
+      button.style.opacity = button.disabled ? .6 : 1;
+      if (on) {
         label.dataset.state = 'checking';
         label.removeAttribute('title');
         label.textContent = text;
       }
     }
     function paint(status) {
+      clearTimeout(retryTimer);
       label.dataset.state = status.state;
-      const known = status.state === 'active' || status.state === 'inactive';
-      label.title = known ? [status.phone, 'Sidst kontrolleret kl. ' + new Date().toLocaleTimeString('da-DK')].filter(Boolean).join(' · ') : '';
-      switch (status.state) {
-        case 'active':
-          button.textContent = 'Deaktiver';
-          label.textContent = 'SMS · Aktiv';
-          break;
-        case 'inactive':
-          button.textContent = 'Aktivér';
-          label.textContent = 'SMS · Ikke aktiv';
-          break;
-        default:
-          button.textContent = 'Kontrollér';
-          label.textContent = 'SMS · Ukendt';
-      }
-    }
-    button.addEventListener('click', async () => {
-      if (button.disabled || sms._busy) return;
-      if (!['active','inactive'].includes(sms._last?.state)) {
-        showSmsCheck(button,async () => {
-          setBusy(true,'kontrollerer…');
-          try { await sms.refresh(paint); }
-          finally {
-            setBusy(false);
-            if (document.activeElement === document.body) button.focus({preventScroll:true});
-          }
-        });
+      if (known()) {
+        retries = 0;
+        label.title = [status.phone, 'Sidst kontrolleret kl. ' + new Date().toLocaleTimeString('da-DK')].filter(Boolean).join(' · ');
+        button.textContent = status.state === 'active' ? 'Deaktiver' : 'Aktivér';
+        label.textContent = status.state === 'active' ? 'SMS · Aktiv' : 'SMS · Ikke aktiv';
         return;
       }
-      const wantOn = sms._last.state !== 'active';
-      setBusy(true, wantOn ? 'aktiverer…' : 'deaktiverer…');
-      await sms.setEnabled(wantOn, setBusy, paint);
+      label.textContent = 'SMS · Afventer';
+      label.title = 'Status kunne ikke hentes. Se SMS-notifikationer i dine indstillinger i Temponizer.';
+      const delay = retryDelays[retries++];
+      nextReadAt = performance.now() + (delay ?? 30000);
+      if (delay) retryTimer = setTimeout(readStatus, delay);
+    }
+    async function readStatus() {
+      if (!button.isConnected || sms._busy || known() || label.dataset.state === 'checking') return;
+      clearTimeout(retryTimer);
+      const wait = nextReadAt - performance.now();
+      if (wait > 0) {
+        retryTimer = setTimeout(readStatus, Math.ceil(wait));
+        return;
+      }
+      setBusy(true, 'Henter SMS…');
+      try { await sms.refresh(paint); }
+      finally { setBusy(false); }
+    }
+    // Only re-read an unresolved setting. No automatic path calls setEnabled.
+    window.addEventListener('online',readStatus);
+    document.addEventListener('visibilitychange',()=>{ if (!document.hidden) void readStatus(); });
+    root.querySelector('#tpCollapseBtn')?.addEventListener('click',()=> {
+      if (button.getClientRects().length) void readStatus();
     });
-    (async () => {
-      setBusy(true, 'indlæser…');
-      await sms.refresh(paint);
-      setBusy(false);
-    })();
+    button.addEventListener('click', async () => {
+      if (button.disabled || sms._busy || !known()) return;
+      await sms.setEnabled(sms._last.state !== 'active', setBusy, paint);
+    });
+    void readStatus();
   }
 
   function migrateUserKeyToGM() {
