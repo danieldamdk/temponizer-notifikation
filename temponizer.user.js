@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Temponizer -> Pushover + Toast + Mail + SMS + Quick "Intet Svar" (AjourCare)
 // @namespace    ajourcare.dk
-// @version      8.0.14
+// @version      8.0.15
 // @description  Notifikation ved nye indgaaende vikarbeskeder, interesse og IPnordic-opkald, Pushover/Toast, Mail-status, SMS, hurtig telefonregistrering, vikaroverblik og autorisationskontrol.
 // @match        https://ajourcare.temponizer.dk/*
 // @grant        GM_xmlhttpRequest
@@ -24,7 +24,7 @@
 
 (() => {
   'use strict';
-  const TP_VERSION = '8.0.14';
+  const TP_VERSION = '8.0.15';
   const IS_TEST = globalThis.__TP_TEST_MODE__ === true;
 
   const PUSHOVER_CONFIG_KEY = 'tpPushoverAppConfigV1';
@@ -622,17 +622,25 @@
       }
       keep(ticks,sample);
     }
+    const pendingWaits = [];
+    function lockElapsed(sample,start) {
+      return Math.min(spMax,Math.max(spElapsed(start),Date.now()-sample.at));
+    }
     function lockTiming(name) {
       const channel = name==='incoming-call-queue' ? 'queue' : name==='mail-state' ? 'mail' : null;
       if (!channel) return;
       const sample = {...moment(),channel}, start = tick();
+      const pending = {sample,start};
+      keep(pendingWaits,pending);
       let done = false;
       return outcome => {
-        if (done || !['acquired','fallback','failed'].includes(outcome)) return;
+        if (done || !['acquired','fallback','failed','timeout','cancelled'].includes(outcome)) return;
         done = true;
+        const index = pendingWaits.indexOf(pending);
+        if (index >= 0) pendingWaits.splice(index,1);
         const row = tally(lockTotals,channel,sample);
         spCount(row,outcome);
-        sample.durationMs = spElapsed(start);
+        sample.durationMs = lockElapsed(sample,start);
         row.maxWaitMs = Math.max(row.maxWaitMs || 0,sample.durationMs);
         keep(waits,{...sample,outcome,end:Date.now(),endHidden:hiddenNow(),endLeader:leaderHint()});
       };
@@ -642,11 +650,28 @@
       spCount(delayTotals,reason);
       keep(delays,{...moment(),reason,elapsedMs});
     }
+    const badgeDelays = {};
+    function badgeDelay(reason,elapsedMs) {
+      if (!['released','limit','cancelled'].includes(reason) || !safeCount(elapsedMs) || !Number.isInteger(elapsedMs)) return;
+      spCount(badgeDelays,reason);
+      badgeDelays.totalMs = Math.min(spMax,(badgeDelays.totalMs || 0)+elapsedMs);
+      badgeDelays.maxMs = Math.max(badgeDelays.maxMs || 0,elapsedMs);
+    }
+    function slowAutomaticRead() {
+      const current = Date.now();
+      for (const sample of activeReads) {
+        if (!sample.automatic || !['queue','account','mail'].includes(sample.step)) continue;
+        const age = current-sample.at;
+        if (age >= 1500 && age < sample.timeoutMs) return true;
+      }
+      return false;
+    }
     function timingReport() {
       const copy = items => items.map(row=>({...row}));
       const totals = rows => Object.fromEntries(Object.entries(rows).map(([name,value])=>[name,{...value}]));
       return {scope:'currentTab',from:spFrom,until:Date.now(),limit:spLimit,
-        polls:totals(pollTotals),locks:totals(lockTotals),references:totals(referenceTotals),mailDelays:{...delayTotals},
+        pendingWaits:pendingWaits.map(({sample,start})=>({...sample,durationMs:lockElapsed(sample,start)})),
+        polls:totals(pollTotals),locks:totals(lockTotals),references:totals(referenceTotals),mailDelays:{...delayTotals},badgeDelays:{...badgeDelays},
         ticks:copy(ticks),waits:copy(waits),delays:copy(delays),requests:copy(references),states:copy(states)};
     }
     function tpPage(url) {
@@ -814,7 +839,7 @@
         })};
       }
       const row = spSource(step);
-      const sample = {...moment(),step,method,automatic,concurrent:spActive,serverMs:null,retrySeconds:null,
+      const sample = {...moment(),step,method,automatic:automatic && !options.spManual,concurrent:spActive,serverMs:null,retrySeconds:null,
         transport:'gm', dispatchMs:null};
       // A slow call can begin alone and only overlap a later call. Record both
       // directions locally, without retaining any URL, headers or identity.
@@ -836,7 +861,7 @@
       spPeak = Math.max(spPeak,++spActive);
       row.peak = Math.max(row.peak,row.started-row.finished);
       let dispatchAt;
-      return {step, events:probe.events,
+      return {step, automatic, events:probe.events,
         dispatch(alternate) {
           sample.transport = alternate===true ? 'gm-fetch' : 'gm';
           dispatchAt = tick();
@@ -844,14 +869,19 @@
         dispatched() {
           if (sample.end===undefined && dispatchAt!==undefined) sample.dispatchMs = spElapsed(dispatchAt);
         },
-        finish(error,response,source) {
+        finish(error,response,source,signalAtTimeout) {
         const status = response?.status ?? error?.status;
         if (!probe.finish(error,status,source)) return;
         activeReads.delete(sample);
         spActive--;
         spCount(row,'finished');
         const timedOut = source==='timer' || source==='transport';
-        if (timedOut) spCount(row,source);
+        if (timedOut) {
+          spCount(row,source);
+          // Timeout metadata is evidence of activity, not a received response.
+          // No status, timestamp or header is inferred from this flag.
+          sample.signalAtTimeout = signalAtTimeout === true ? true : null;
+        }
         if (sample.overlap) spCount(row,'overlapFinished');
         if (sample.overlap && timedOut) spCount(row,'overlapTimeouts');
         if (sample.withMail) spCount(row,'overlapMail');
@@ -1095,7 +1125,7 @@
       window.addEventListener('storage',event=>{if(event.key===controlKey) configure(Number(event.newValue));});
     }
     return { init, record, begin, nextCheck, detail, active, report, show, download, paint, leadership, requestScope, errorKind, flush,
-      spRequest, spSkip, spWait, spConfirmed, pollTick, lockTiming, mailDelay, nativeRead };
+      spRequest, spSkip, spWait, spConfirmed, pollTick, lockTiming, mailDelay, slowAutomaticRead, badgeDelay, nativeRead };
   }
   /** @typedef {{label: string, blocked: boolean}} RuntimeFailure */
   /** @typedef {{record: function(string): void, changed: function(): void}} RuntimeHooks */
@@ -3022,12 +3052,13 @@
     return leader;
   }
 
-  async function withLocalStorageMutex(name, task) {
+  async function withLocalStorageMutex(name, task, stillWaiting) {
     const key = 'tpMutexV1_' + name;
     const token = `${TAB_ID}:${Date.now()}:${Math.random().toString(36).slice(2)}`;
     const deadline = Date.now() + MUTEX_WAIT_MS;
 
     while (Date.now() < deadline) {
+      if (stillWaiting && !stillWaiting()) return;
       let current = null;
       try { current = JSON.parse(localStorage.getItem(key) || 'null'); } catch (_) {}
       if (!current || clampInteger(current.until, 0) <= Date.now()) {
@@ -3059,48 +3090,85 @@
       }
       await sleep(40 + Math.floor(Math.random() * 60));
     }
+    if (stillWaiting && !stillWaiting()) return;
     console.warn('[TP] Springer en poll over, fordi flerfanelåsen var optaget:', name);
     diagnostics.record('lock','error',{outcome:'timeout'},true);
     return undefined;
   }
 
   async function withCrossTabProcessLock(name, task) {
-    let started = false;
+    const bounded = name === 'incoming-call-queue' || name === 'mail-state';
+    const generation = bounded && getLeadershipGeneration();
+    const wall = bounded && Date.now(), tick = bounded && globalThis.performance?.now();
     const timing = diagnostics.lockTiming?.(name);
     const finishWait = diagnostics.begin('lock', 1000, 'wait');
-    try {
-      if (globalThis.navigator?.locks?.request) {
-        return await globalThis.navigator.locks.request(
-          'ajourcare-temponizer-' + name,
-          { mode: 'exclusive' },
-          () => {
-            started = true;
-            timing?.('acquired');
-            finishWait();
-            return task(() => true);
-          }
-        );
+    let waiting = true, started = false, timer, controller, releaseWait;
+    function finish(outcome,error) {
+      if (!waiting) return;
+      waiting = false;
+      if (timer !== undefined) clearTimeout(timer);
+      if (outcome === 'timeout' || outcome === 'cancelled') releaseWait?.();
+      timing?.(outcome);
+      finishWait(error);
+    }
+    // A suspended tab may receive the grant before its delayed timer runs.
+    function stillWaiting() {
+      if (!waiting) return false;
+      if (bounded && (Date.now()-wall >= MUTEX_WAIT_MS || globalThis.performance?.now()-tick >= MUTEX_WAIT_MS)) {
+        finish('timeout',new Error('Timeout'));
+      } else if (generation && !isCurrentLeadership(generation)) {
+        finish('cancelled',new Error('Lost leadership'));
       }
-    } catch (error) {
-      if (started) throw error;
-      diagnostics.record('lock', 'error', { outcome:'fallback' }, true);
-      console.warn('[TP] Browserens flerfanelås fejlede; bruger lokal reserve.', diagnostics.errorKind(error));
+      return waiting;
     }
-    try {
-      const result = await withLocalStorageMutex(name, ownsLock => {
-        started = true;
-        timing?.('fallback');
-        finishWait();
-        return task(ownsLock);
-      });
-      if (!started) finishWait(new Error('Timeout'));
-      return result;
-    } catch (error) {
-      if (!started) finishWait(error);
-      throw error;
-    } finally {
-      if (!started) timing?.('failed');
+    function start(outcome,owns) {
+      if (!stillWaiting()) return;
+      started = true;
+      finish(outcome);
+      return task(owns);
     }
+    async function acquire() {
+      let web = true;
+      try {
+        if (globalThis.navigator?.locks?.request) {
+          const options = {mode:'exclusive'};
+          if (bounded && typeof AbortController === 'function') {
+            controller = new AbortController();
+            options.signal = controller.signal;
+          }
+          const result = await globalThis.navigator.locks.request('ajourcare-temponizer-' + name,options,
+            () => web ? start('acquired',()=>true) : undefined);
+          if (!started) return finish('failed',new Error('No grant'));
+          return result;
+        }
+      } catch (error) {
+        if (started) throw error;
+        if (!stillWaiting()) return;
+        if (bounded && error?.name === 'AbortError') return finish('cancelled',error);
+        diagnostics.record('lock', 'error', { outcome:'fallback' }, true);
+        console.warn('[TP] Browserens flerfanelås fejlede; bruger lokal reserve.', diagnostics.errorKind(error));
+      } finally { web = false; }
+      try {
+        const result = await withLocalStorageMutex(name,owns=>start('fallback',owns),bounded ? stillWaiting : undefined);
+        if (waiting) finish('failed',new Error('Timeout'));
+        return result;
+      } catch (error) {
+        finish('failed',error);
+        throw error;
+      }
+    }
+    if (!bounded) return acquire();
+    // Abort the browser request, but release this poll even if the manager
+    // ignores AbortSignal. Never time out work that already owns the lock.
+    const deadline = new Promise(resolve=>{
+      releaseWait = resolve;
+      timer = setTimeout(()=>{
+        if (!waiting) return;
+        finish('timeout',new Error('Timeout'));
+        controller?.abort();
+      },MUTEX_WAIT_MS);
+    });
+    return Promise.race([acquire(),deadline]);
   }
 
   function takeChannelLock(kind) {
@@ -3702,7 +3770,6 @@
   }
   function reserveReadError(response,url) {
     try {
-      if (isSharePointLoginRedirect(response)) return new Error('SP_LOGIN_REQUIRED');
       if (response.status===200 && !response.redirected && typeof response.finalUrl==='string' &&
           new URL(response.finalUrl).href===new URL(url).href) return null;
     } catch (_) { /* Missing or ambiguous destination. */ }
@@ -3717,8 +3784,12 @@
       const route = automaticReadRoute(options,sp?.step);
       const began = Date.now();
       const alternate = !!route && !route.active && route.eligibleUntil>began && route.blockedUntil<=began;
-      const started = alternate ? globalThis.performance?.now() : 0;
-      const expired = () => Date.now()-began>=timeout || globalThis.performance?.now()-started>=timeout;
+      // A suspended tab may dispatch a late load before its timeout timer.
+      // Keep genuine HTTP errors and all write acknowledgements intact.
+      const bounded = alternate || (sp?.automatic === true && !options.spManual && options.data == null);
+      const started = bounded ? globalThis.performance?.now?.() : undefined;
+      const expired = () => bounded && (Date.now()-began>=timeout ||
+        (Number.isFinite(started) && globalThis.performance?.now?.()-started>=timeout));
       if (route) {
         route.eligibleUntil = 0;
         route.overlapped = route.active>0;
@@ -3726,7 +3797,7 @@
       }
       const events = {...sp?.events};
       let received = false;
-      if (route && !alternate) {
+      if (bounded) {
         // A missing event alone does not prove a missing response. Also rule
         // out a visible status, body progress or headers supplied at timeout.
         const state = events.onreadystatechange, progress = events.onprogress;
@@ -3744,7 +3815,7 @@
         if (settled) return;
         // A stopped redirect can surface as an error or as a 3xx reply.
         // Leave genuine HTTP errors and Retry-After intact.
-        if (alternate && error && !timeoutSource && response &&
+        if (bounded && error && !timeoutSource && response &&
             (!response.status || (response.status>=300 && response.status<400)) &&
             isSharePointLoginRedirect(response)) error=new Error('SP_LOGIN_REQUIRED');
         settled = true;
@@ -3757,7 +3828,7 @@
             route.eligibleUntil = end+60000;
           }
         }
-        try { sp?.finish(error,response,timeoutSource); } catch (_) {}
+        try { sp?.finish(error,response,timeoutSource,received); } catch (_) {}
         finishDiagnostic(error, {timeoutSource,httpStatus:response?.status || error?.status});
         if (error) reject(error); else resolve(response);
       };
@@ -3780,15 +3851,20 @@
         ...(alternate ? {fetch:true,redirect:'error'} : {}),
         onload: response => {
           if (settled) return;
-          if (alternate && response?.status>=200 && response.status<300) {
-            if (expired()) return expire();
-            const error = reserveReadError(response,options.url);
-            if (error) return finish(error,response);
+          if (response?.status>=200 && response.status<300) {
+            // A confirmed login challenge revokes access even when the
+            // callback arrives after the deadline and before a delayed timer.
+            if (bounded && isSharePointLoginRedirect(response)) return finish(new Error('SP_LOGIN_REQUIRED'),response);
+            if (expired()) { received=true; return expire(); }
+            if (alternate) {
+              const error = reserveReadError(response,options.url);
+              if (error) return finish(error,response);
+            }
+            return finish(null,response);
           }
           if (alternate && !response?.status) return finish(Object.assign(new TypeError('Netværksfejl'),{transportUnavailable:true}),response);
-          if (response.status >= 200 && response.status < 300) return finish(null, response);
-          const error = new Error('HTTP ' + response.status);
-          error.status = response.status;
+          const error = new Error('HTTP ' + response?.status);
+          error.status = response?.status;
           finish(error,response);
         },
         onerror: error => finish(options.trace && !error?.status
@@ -3805,7 +3881,7 @@
         request = GM_xmlhttpRequest(details);
         sp?.dispatched?.();
         if (abortOnReturn) request?.abort();
-        else if (alternate && !settled && expired()) expire();
+        else if (!settled && expired()) expire();
       } catch (error) { finish(error); }
     });
   }
@@ -3840,10 +3916,12 @@
 
   async function getPushoverAppToken() {
     const cached = GM_getValue(PUSHOVER_CONFIG_KEY, null);
-    const validCached = cached && /^[a-zA-Z0-9]{30}$/.test(cached.appToken || '');
-    if (validCached && now() - cached.checkedAt < 300000) return cached.appToken;
+    const validCached = () => cached && Number.isSafeInteger(cached.checkedAt) &&
+      cached.checkedAt > 0 && cached.checkedAt <= now() && typeof cached.appToken === 'string' &&
+      /^[a-zA-Z0-9]{30}$/.test(cached.appToken);
+    if (validCached() && now() - cached.checkedAt < 300000) return cached.appToken;
     if (pushoverConfigRetryAt > now()) {
-      if (validCached && pushoverConfigTransient) return cached.appToken;
+      if (validCached() && pushoverConfigTransient) return cached.appToken;
       throw new Error(pushoverConfigFailure);
     }
     if (pushoverConfigInFlight) return pushoverConfigInFlight;
@@ -3851,20 +3929,11 @@
       let received = false;
       try {
         const filter = encodeURIComponent("Title eq '" + odataQuote(PUSHOVER_CONFIG_TITLE) + "'");
-        const response = await gmRequest({ spStep:'pushSetup', url: spListBaseUrl() + '/items?$select=Title,Enabled,SetupData&$filter=' + filter + '&$top=2',
+        const url = spListBaseUrl() + '/items?$select=Title,Enabled,SetupData&$filter=' + filter + '&$top=2';
+        const response = await gmRequest({ spStep:'pushSetup', url,
           headers: { Accept: 'application/json;odata=nometadata' } });
         received = true;
-        const json = readPhoneSharePointJson(response);
-        const rows = json?.value ?? json?.d?.results;
-        const incomplete = [json,json?.d].some(page => page && (
-          ['@odata.nextLink','odata.nextLink','__next'].some(key => Object.hasOwn(page,key)) ||
-          ['@odata.count','odata.count','__count'].some(key => Object.hasOwn(page,key) && ![1,'1'].includes(page[key]))
-        ));
-        if (response.status !== 200 || !Array.isArray(rows) || incomplete ||
-            (Object.hasOwn(json,'value') && Object.hasOwn(json,'d')) ||
-            rows.some(row => !row || typeof row !== 'object' || Array.isArray(row))) {
-          throw new Error('SharePoint-svaret kunne ikke læses');
-        }
+        const rows = readSettingsRows(response,url,PUSHOVER_CONFIG_TITLE);
         let config;
         try { config = JSON.parse(rows[0]?.SetupData || '{}'); } catch (_) {}
         if (rows.length !== 1 || rows[0].Enabled !== true || config?.version !== 1 ||
@@ -3888,7 +3957,7 @@
           : pushoverConfigTransient
             ? 'SharePoint er midlertidigt forsinket. Pushover-opsætningen kunne ikke hentes.'
             : 'Pushover-opsætningen kunne ikke læses. Kontrollér SharePoint.';
-        if (validCached && pushoverConfigTransient) return cached.appToken;
+        if (validCached() && pushoverConfigTransient) return cached.appToken;
         throw new Error(pushoverConfigFailure);
       } finally { pushoverConfigInFlight = null; }
     })();
@@ -3958,7 +4027,7 @@
   }
 
   const OUTBOX_PREFIX = 'tpPushOutboxV1_';
-  let outboxInFlight = false;
+  let outboxInFlight = false, outboxAdded = false;
 
   // Only immutable terminal receipts can be skipped. Never cache payloads,
   // unresolved deliveries, or a parent whose split still needs recovery.
@@ -3966,7 +4035,15 @@
   let receiptScanAt = 0;
   globalThis.addEventListener?.('storage', event => {
     if (event.key == null) outboxReceipts.clear();
-    else if (event.key.startsWith(OUTBOX_PREFIX)) outboxReceipts.delete(event.key);
+    else if (event.key.startsWith(OUTBOX_PREFIX)) {
+      outboxReceipts.delete(event.key);
+      if (outboxInFlight && !outboxAdded && event.oldValue === null && event.newValue) {
+        try {
+          const job = JSON.parse(event.newValue);
+          if (job?.status === 'queued' && event.key === OUTBOX_PREFIX + job.id) outboxAdded = true;
+        } catch (_) { /* A damaged receipt is not a new job. */ }
+      }
+    }
   });
 
   function getNotificationOutbox(skipReceipts = false, onUnreadable) {
@@ -4016,14 +4093,15 @@
     return key ? notificationDeliveryId('recipient', { title: key }) : '';
   }
 
-  function enqueueNotification(kind, enableKey, notification, eventIds, events = [], recipient = pushRecipientId()) {
+  function enqueueNotification(kind, enableKey, notification, eventIds, events = [], recipient = pushRecipientId(), mailEpoch) {
     const id = notificationDeliveryId(kind, notification, eventIds);
     // A read error or a damaged receipt cannot prove that a send is new.
     if (localStorage.getItem(OUTBOX_PREFIX + id) === null) {
       const status = recipient && recipient !== pushRecipientId() ? 'blocked' : 'queued';
-      saveOutboxJob({ id, kind, enableKey, notification, events, recipient,
+      saveOutboxJob({ id, kind, enableKey, notification, events, recipient, mailEpoch,
         createdAt: now(), status, attempts: 0, nextAttemptAt: 0,
         reason: status === 'blocked' ? 'Pushover-modtageren er ændret. Ikke sendt.' : undefined });
+      if (outboxInFlight && status === 'queued') outboxAdded = true;
       diagnostics.record('push','queue',{outcome:status,count:events?.length || 0});
     }
     void drainNotificationOutbox();
@@ -4035,13 +4113,35 @@
     return (!health.error || health.partial) && Number.isSafeInteger(at) && at>0 && age>=0 && age<=60000;
   }
 
+  function mailJobCurrent(job) {
+    const epoch = loadJson(MAIL_STATUS_KEY, {}).writtenAt || 0;
+    const age = now() - job.createdAt;
+    // Older queued mail predates explicit consent stamps and only has its creation time.
+    return (!Object.hasOwn(job,'mailEpoch') || job.mailEpoch === epoch) &&
+      job.createdAt > epoch && age >= 0 && age <= MAIL_MAX_AGE_MS;
+  }
+
+  function outboxChoice(job) {
+    if (job.kind !== 'mail') return localStorage.getItem(job.enableKey) === 'true';
+    return readMailChoice() && job.enableKey === TP_MAIL_PUSH.key && mailJobCurrent(job);
+  }
+
+  function confirmOutboxChoice(job, marked = false) {
+    const choice = outboxChoice(job);
+    if (choice === true) return true;
+    if (choice === false) {
+      saveOutboxJob({ ...job, status: 'cancelled', notification: undefined, events: undefined });
+    } else if (marked) {
+      // The marker was saved but nothing was sent. Restore the paused job.
+      saveOutboxJob(job);
+    }
+    return false;
+  }
+
   function refreshQueuedNotification(job) {
-    if (job.kind === 'mail') {
-      const epoch = loadJson(MAIL_STATUS_KEY, {}).writtenAt || 0;
-      if (job.createdAt < epoch || now() - job.createdAt > MAIL_MAX_AGE_MS) {
-        return { ...job, status: 'cancelled', notification: undefined, events: undefined,
-          reason: 'Mailen er ikke længere aktuel' };
-      }
+    if (job.kind === 'mail' && !mailJobCurrent(job)) {
+      return { ...job, status: 'cancelled', notification: undefined, events: undefined,
+        reason: 'Mailen er ikke længere aktuel' };
     }
     if (!job.events?.length) return job;
     const health = loadJson('tpPollHealthV1_' + job.kind, {});
@@ -4103,11 +4203,18 @@
     if (!runtimeGuard.canNotify() || !generation || outboxInFlight) return;
     outboxInFlight = true;
     try {
-      await withCrossTabProcessLock('push-outbox', async ownsLock => {
+      // Include children restored during a split. Even if a retry becomes due
+      // while another POST is pending, the next ordinary poll owns that retry.
+      const visited = new Set();
+      const runPass = async ownsLock => {
         const current = () => runtimeGuard.canNotify() && isCurrentLeadership(generation) && ownsLock();
+        if (!current()) return false;
+        outboxAdded = false;
         const jobs = getNotificationOutbox(true);
         for (const saved of jobs) {
           if (!current()) break;
+          if (visited.has(saved.id)) continue;
+          visited.add(saved.id);
           const key = OUTBOX_PREFIX + saved.id;
           const original = localStorage.getItem(key);
           let job;
@@ -4138,16 +4245,13 @@
             continue;
           }
           job = refreshed;
-          if (localStorage.getItem(job.enableKey) !== 'true') {
-            saveOutboxJob({ ...job, status: 'cancelled', notification: undefined, events: undefined });
-            continue;
-          }
+          if (!confirmOutboxChoice(job)) continue;
           const recipient = pushRecipientId();
           if (!recipient) {
             saveOutboxJob({ ...job, status: 'waiting', reason: 'Pushover-nøgle mangler' });
             continue;
           }
-          if (job.recipient && job.recipient !== recipient) {
+          if ((job.kind === 'mail' || job.recipient) && job.recipient !== recipient) {
             saveOutboxJob({ ...job, status: 'blocked', reason: 'Pushover-modtageren er ændret. Ikke sendt.' });
             continue;
           }
@@ -4171,11 +4275,7 @@
             saveOutboxJob(job);
             continue;
           }
-          if (localStorage.getItem(job.enableKey) !== 'true') {
-            saveOutboxJob({ ...job, status: 'cancelled', notification: undefined, events: undefined });
-            continue;
-          }
-          if (job.kind === 'mail' && mailPreferenceBlocked()) continue;
+          if (!confirmOutboxChoice(job)) continue;
           // A malformed legacy payload is a local error, not an ambiguous send.
           let body;
           try { body = encodePushover(job.notification.body,job.notification.title,appToken,userKey); }
@@ -4188,14 +4288,7 @@
             attemptId:crypto.randomUUID() };
           const marker = saveOutboxJob(sending);
           if (!current() || localStorage.getItem(key)!==marker) continue;
-          if (job.kind === 'mail' && mailPreferenceBlocked()) {
-            saveOutboxJob(job);
-            continue;
-          }
-          if (localStorage.getItem(job.enableKey) !== 'true') {
-            saveOutboxJob({ ...job, status:'cancelled', notification:undefined, events:undefined });
-            continue;
-          }
+          if (!confirmOutboxChoice(job,true)) continue;
           if (getUserKey()!==userKey) {
             saveOutboxJob({ ...job, status:'blocked', reason:'Pushover-modtageren er ændret. Ikke sendt.' });
             continue;
@@ -4210,14 +4303,27 @@
             notification: status === 'sent' ? undefined : job.notification,
             events: status === 'sent' ? undefined : job.events });
         }
-      });
+        return current();
+      };
+      const completed = await withCrossTabProcessLock('push-outbox',runPass);
+      // Yield the lock, then handle arrivals since the first snapshot once.
+      // Further arrivals wait for an ordinary poll, even under continuous load.
+      if (completed && outboxAdded && runtimeGuard.canNotify() && isCurrentLeadership(generation)) {
+        await withCrossTabProcessLock('push-outbox',runPass);
+      }
     } catch (error) {
       diagnostics.record('push','error',{outcome:'failed'},true);
       console.warn('[TP][PUSHOVER] Køen kunne ikke behandles', diagnostics.errorKind(error));
     } finally {
       outboxInFlight = false;
+      outboxAdded = false;
       paintPollingHealth();
     }
+  }
+
+  function canRetryDelivery(job) {
+    return ['blocked', 'unknown'].includes(job.status) && job.notification &&
+      (job.kind !== 'mail' || (job.recipient && job.recipient === pushRecipientId() && outboxChoice(job)));
   }
 
   function showNotificationDeliveryStatus() {
@@ -4302,7 +4408,7 @@
         login.style.cssText = 'display:block;margin:6px 0;color:#1769aa';
         row.appendChild(login);
       }
-      if (['blocked', 'unknown'].includes(job.status) && job.notification) {
+      if (canRetryDelivery(job)) {
         const note = document.createElement('p');
         note.className = 'tpRetryNote';
         note.innerHTML = '<strong>Kontrollér Pushover først</strong>Et nyt forsøg kan give en dublet, hvis du allerede har modtaget notifikationen.';
@@ -4315,8 +4421,10 @@
           if (!confirm('Send denne notifikation igen? Hvis den allerede er modtaget, kommer den to gange.')) return;
           await withCrossTabProcessLock('push-outbox', () => {
             const current = loadJson(OUTBOX_PREFIX + job.id, null);
-            if (current && ['blocked', 'unknown'].includes(current.status)) {
-              saveOutboxJob({ ...current, recipient: pushRecipientId(), status: 'queued', attempts: 0, reason: '', nextAttemptAt: 0 });
+            if (current?.id === job.id && current.kind === job.kind && current.attemptId === job.attemptId &&
+                current.recipient === job.recipient && current.status === job.status && canRetryDelivery(current)) {
+              const recipient = current.kind === 'mail' ? current.recipient : pushRecipientId();
+              saveOutboxJob({ ...current, recipient, status: 'queued', attempts: 0, reason: '', nextAttemptAt: 0 });
             }
           });
           dialog.close();
@@ -4408,6 +4516,19 @@
     clearTimeout(card._tpTimer);
     card.remove();
     positionDomToast();
+  }
+
+  function showOtherCallCount(card, count) {
+    // At most four pages, excluding the newest call shown on the card.
+    if (!Number.isSafeInteger(count) || count < 1 || count >= 4 * TP_CALL_QUEUE.batchSize) return 0;
+    const note = document.createElement('small');
+    note.id = 'tpIncomingCallOtherCount';
+    note.style.cssText = 'display:block;padding:0 9px 8px;font-size:12px;color:#48555c';
+    note.textContent = count + (count === 1 ? ' øvrigt opkald' : ' øvrige opkald');
+    card.appendChild(note);
+    card.setAttribute('aria-describedby',note.id);
+    positionDomToast();
+    return count;
   }
 
   function showIncomingCallCard({ phone, matches = [], state = 'ready' }) {
@@ -4639,8 +4760,12 @@
 
   function ensureIncomingCallQueueState(email = incomingCallUserEmail) {
     const saved = loadJson(INCOMING_CALL_QUEUE_STATE_KEY, null);
-    const previousEmail = saved?.email || getIPnordicVerification()?.email || '';
-    if (saved && typeof saved === 'object' && (!email || !previousEmail || email === previousEmail)) {
+    // Older cursors can lack an owner. Only a prior verification can tie
+    // those to this account. Otherwise start quietly at its own queue.
+    const legacy = saved && !saved.email ? getIPnordicVerification() : null;
+    const previousEmail = saved?.email || (Number.isSafeInteger(legacy?.verifiedAt) &&
+      legacy.verifiedAt > 0 && legacy.verifiedAt <= now() ? legacy.email : '');
+    if (saved && typeof saved === 'object' && (!email || email === previousEmail)) {
       return {
         lastId: clampInteger(saved.lastId, 0),
         initializedAt: clampInteger(saved.initializedAt, now()),
@@ -4661,11 +4786,33 @@
     return error?.status === 401 || error?.status === 403 || error?.message === 'SP_LOGIN_REQUIRED';
   }
 
-  function readPhoneSharePointJson(response) {
-    if (isSharePointLoginRedirect(response)) {
-      throw new Error('SP_LOGIN_REQUIRED');
-    }
-    return JSON.parse(response.responseText || '{}');
+  function requireCompleteSharePointRead(response, expectedUrl) {
+    if (response && isSharePointLoginRedirect(response)) throw new Error('SP_LOGIN_REQUIRED');
+    const invalid = () => { throw new Error('SP_UNVERIFIED_RESPONSE'); };
+    if (response?.status !== 200 || response.redirected || typeof response.finalUrl !== 'string' ||
+        /^[ \t]*content-range[ \t]*:/im.test(response.responseHeaders || '') ||
+        typeof response.responseText !== 'string') invalid();
+    let json;
+    try {
+      // Require a reported destination. Normalize query encoding, preserving
+      // parameter order, duplicates and the distinction between '+' and '%2B'.
+      const actual = new URL(response.finalUrl), expected = new URL(expectedUrl);
+      if (actual.username || actual.password || actual.hash || actual.origin !== expected.origin ||
+          actual.pathname !== expected.pathname || actual.searchParams.toString() !== expected.searchParams.toString()) invalid();
+      json = JSON.parse(response.responseText);
+    } catch (_) { invalid(); } // Never propagate an address or response fragment.
+
+    const record = value => value && typeof value === 'object' && !Array.isArray(value) &&
+      !['error','odata.error','@odata.error'].some(key => Object.hasOwn(value,key));
+    if (!record(json) || Object.hasOwn(json,'results') ||
+        (Object.hasOwn(json,'d') && (!record(json.d) || Object.hasOwn(json,'value') ||
+          Object.hasOwn(json,'Email') || Object.hasOwn(json.d,'value')))) invalid();
+    const data = json.d ?? json;
+    const list = json.d ? 'results' : 'value';
+    if (Object.hasOwn(data,list)) {
+      if (Object.hasOwn(data,'Email') || !Array.isArray(data[list]) || !data[list].every(record)) invalid();
+    } else if (!Object.hasOwn(data,'Email')) invalid();
+    return json;
   }
 
   function isSharePointLoginRedirect(response) {
@@ -4682,21 +4829,33 @@
     paintIPnordicSetupStatus('login');
   }
 
+  function phoneAccountFresh() {
+    const at = incomingCallUserEmailCheckedAt, current = now();
+    return Number.isSafeInteger(at) && at > 0 && at <= current && current - at < 60000;
+  }
+
+  function sharePointAccountEmail(response,url) {
+    const json = requireCompleteSharePointRead(response,url);
+    const raw = (json.d ?? json).Email;
+    if (typeof raw !== 'string' || raw.length > 254 || /[\u0000-\u001f\u007f]/.test(raw) ||
+        !/^[^\s@<>,;]+@[^\s@<>,;.]+(?:\.[^\s@<>,;.]+)+$/u.test(raw.trim()) ||
+        [json,json.d].some(page => page && ['__next','odata.nextLink','@odata.nextLink','__count','odata.count','@odata.count']
+          .some(key=>Object.hasOwn(page,key)))) throw new Error('TP_CALL_INCOMPLETE');
+    return raw.trim();
+  }
+
   async function getIncomingCallUserEmail(force = false, checkId) {
-    if (!force && incomingCallUserEmail && now() - incomingCallUserEmailCheckedAt < 60000) return incomingCallUserEmail;
+    if (!force && incomingCallUserEmail && phoneAccountFresh()) return incomingCallUserEmail;
     const started = getIncomingCallAccount();
     const requestId = ++incomingCallIdentityRequest;
     let email;
     try {
+      const url = TP_CALL_QUEUE.spSite.replace(/\/$/, '') + '/_api/web/currentuser?$select=Email';
       const response = await gmRequest({
-        spAuto:!force, trace:{step:'account',checkId:checkId || diagnostics.nextCheck()},
-        url: TP_CALL_QUEUE.spSite.replace(/\/$/, '') + '/_api/web/currentuser?$select=Email',
+        url, spAuto:!force, trace:{step:'account',checkId:checkId || diagnostics.nextCheck()},
         headers: { 'Accept': 'application/json;odata=nometadata', 'Cache-Control': 'no-cache' }
       });
-      const json = readPhoneSharePointJson(response);
-      if (response.status !== 200) throw new Error('TP_CALL_INCOMPLETE');
-      email = normalizeText(json.Email || json?.d?.Email).toLocaleLowerCase('da');
-      if (!email || !email.includes('@')) throw new Error('SharePoint-brugerens e-mail mangler');
+      email = sharePointAccountEmail(response,url).toLocaleLowerCase('da');
     } catch (error) {
       if (requestId < incomingCallIdentityApplied) throw new Error('TP_CALL_IDENTITY_SUPERSEDED');
       if (isIncomingCallLoginError(error)) clearIncomingCallAccess(requestId);
@@ -4707,7 +4866,7 @@
       // Initial discovery advances the generation once. A switch or sign-out ends that session.
       if (!incomingCallUserEmail) throw new Error('SP_LOGIN_REQUIRED');
       const sameGeneration = started.generation + (started.email ? 0 : 1) === incomingCallAccountGeneration;
-      if (email === incomingCallUserEmail && sameGeneration) return email;
+      if (email === incomingCallUserEmail && sameGeneration && phoneAccountFresh()) return email;
       throw new Error('TP_CALL_ACCOUNT_CHANGED');
     }
     incomingCallIdentityApplied = requestId;
@@ -4766,14 +4925,8 @@
       url, trace:{step:'setup',checkId:diagnostics.nextCheck()},
       headers: { 'Accept': 'application/json;odata=nometadata' }
     });
-    const json = readPhoneSharePointJson(response);
-    const rows = json?.value ?? json?.d?.results;
-    if (response.status !== 200 || !Array.isArray(rows) || rows.length !== 1 || !rows[0] ||
-        (Object.hasOwn(json,'value') && Object.hasOwn(json,'d')) ||
-        (Object.hasOwn(rows[0],'Title') && rows[0].Title !== TP_IPNORDIC_SETUP.itemTitle) ||
-        [json,json.d].some(page=>page && (page.error || page['odata.error'] ||
-          ['__next','odata.nextLink','@odata.nextLink'].some(k=>page[k]) ||
-          ['__count','odata.count','@odata.count'].some(k=>Object.hasOwn(page,k) && ![1,'1'].includes(page[k]))))) {
+    const rows = readSettingsRows(response,url,TP_IPNORDIC_SETUP.itemTitle);
+    if (rows.length !== 1) {
       throw new Error('IPnordicSetup kunne ikke bekræftes entydigt i SharePoint');
     }
     ipnordicSetupConfigCache = validateIPnordicSetupConfig(rows[0][TP_IPNORDIC_SETUP.dataField]);
@@ -4785,6 +4938,7 @@
     if (!saved || !clampInteger(saved.verifiedAt, 0)) return null;
     return {
       verifiedAt: clampInteger(saved.verifiedAt, 0),
+      ...(Number.isSafeInteger(saved.createdAt) && saved.createdAt > 0 ? {createdAt:saved.createdAt} : {}),
       email: normalizeText(saved.email).toLocaleLowerCase('da'),
       eventId: normalizeText(saved.eventId)
     };
@@ -4847,9 +5001,10 @@
     if (button) button.textContent = 'Opsæt';
   }
 
-  function markIPnordicVerified(email = incomingCallUserEmail, eventId = '') {
+  function markIPnordicVerified(email = incomingCallUserEmail, eventId = '', createdAt) {
     const verification = {
       verifiedAt: now(),
+      ...(Number.isSafeInteger(createdAt) && createdAt > 0 ? {createdAt} : {}),
       email: normalizeText(email).toLocaleLowerCase('da'),
       eventId: normalizeText(eventId)
     };
@@ -4887,21 +5042,34 @@
         phoneQueueReadFinished();
       }
     }
-    const json = readPhoneSharePointJson(response);
-    const rows = json?.value ?? json?.d?.results;
+    const json = requireCompleteSharePointRead(response,url);
+    const rows = json.value ?? json.d?.results;
     const limit = exactId ? 2 : TP_CALL_QUEUE.batchSize;
     // A continuation is usable only on a full page, where phoneBatch advances by Id.
     // A partial response must never move the cursor or count as a successful poll.
-    if (response.status !== 200 || !Array.isArray(rows) || rows.length > limit ||
-        (Object.hasOwn(json,'value') && Object.hasOwn(json,'d')) ||
-        [json,json.d].some(page => page && (page.error || page['odata.error'] ||
-          (rows.length < limit && ['__next','odata.nextLink','@odata.nextLink'].some(k=>page[k])) ||
-          ['__count','odata.count','@odata.count'].some(k=>Object.hasOwn(page,k) &&
-            (!/^\d+$/.test(String(page[k])) || !Number.isSafeInteger(Number(page[k])) ||
-              (rows.length===limit ? Number(page[k])<limit : Number(page[k])!==rows.length))))) ||
+    if (!Array.isArray(rows) || rows.length > limit ||
         rows.some(r=>!Number.isSafeInteger(r?.Id) || r.Id<=0) || new Set(rows.map(r=>r.Id)).size!==rows.length) {
       throw new Error('TP_CALL_INCOMPLETE');
     }
+    let count, next;
+    for (const page of [json,json.d].filter(Boolean)) {
+      for (const key of ['__count','odata.count','@odata.count']) {
+        if (!Object.hasOwn(page,key)) continue;
+        const value = page[key];
+        const total = typeof value==='string' && /^\d+$/.test(value) ? Number(value) : value;
+        if (!Number.isSafeInteger(total) || total < rows.length || (rows.length < limit && total !== rows.length) ||
+            (count !== undefined && count !== total)) throw new Error('TP_CALL_INCOMPLETE');
+        count = total;
+      }
+      for (const key of ['__next','odata.nextLink','@odata.nextLink']) {
+        if (!Object.hasOwn(page,key)) continue;
+        const link = page[key];
+        if (rows.length < limit || typeof link !== 'string' || !link.trim() ||
+            (next && next !== link)) throw new Error('TP_CALL_INCOMPLETE');
+        next = link;
+      }
+    }
+    if (next && count === rows.length) throw new Error('TP_CALL_INCOMPLETE');
     // Validate the entire batch before computing its cursor. Filtering individual
     // rows could silently skip an earlier event on the next poll.
     const recipient = normalizeText(email).toLocaleLowerCase('da');
@@ -4913,8 +5081,9 @@
     return rows
       .map(row => ({
         id: clampInteger(row.Id, 0),
-        phone: normalizePhoneNumber(row.CallerNumber),
-        queueTagged: hasIncomingQueueSuffix(row.CallerNumber),
+        phone: typeof row.CallerNumber === 'string' ? normalizePhoneNumber(row.CallerNumber) : '',
+        missingNumber: row.CallerNumber == null || (typeof row.CallerNumber === 'string' && !row.CallerNumber.trim()),
+        queueTagged: typeof row.CallerNumber === 'string' && hasIncomingQueueSuffix(row.CallerNumber),
         createdAt: phoneCreatedAt(row.Created)
       }))
       .filter(row => row.id > 0);
@@ -4982,11 +5151,14 @@
     saveJson(PHONE_CARD_KEY, marker);
   }
 
-  function publishPhoneCard(result, row, verification) {
-    if (!phoneFocusReady || !result.card?.isConnected) return;
+  function publishPhoneCard(result, row, verification, otherCount = 0) {
+    if (!result.card?.isConnected) return;
+    const count = showOtherCallCount(result.card,otherCount);
+    if (!phoneFocusReady) return;
+    phoneTransfer = null;
     const token = TAB_ID + ':' + row.id + ':' + verification.verifiedAt;
     bindPhoneCard(result.card, {
-      token, id:row.id, at:verification.verifiedAt, owner:TAB_ID, initial:true,
+      token, id:row.id, at:verification.verifiedAt, owner:TAB_ID, initial:true, otherCount:count,
       until:verification.verifiedAt + (result.matches ? INCOMING_CALL_CARD_MS : 8000)
     });
   }
@@ -5004,48 +5176,95 @@
       queue.lastId >= marker.id && !queue.retry;
   }
 
-  async function takePhoneCard(marker) {
+  function stopPhoneTransfer() {
+    // Drop in-flight results and any retry. Refocusing must not start another
+    // lookup for this owner, even if the previous POST never answered.
+    const marker = phoneTransfer?.marker;
+    if (!marker || marker.until <= now()) phoneTransfer = null;
+    else if (phoneTransfer.account) {
+      phoneTransfer = {marker:{token:marker.token,owner:marker.owner,until:marker.until}};
+    }
+  }
+
+  async function takePhoneCard(marker, retry = null) {
+    if (!marker || typeof marker.token !== 'string') return;
+    if (!retry && phoneTransfer?.marker.token === marker.token && phoneTransfer.marker.owner === marker.owner) return;
+    const transfer = retry || {marker,email:getIPnordicVerification()?.email,account:getIncomingCallAccount()};
     const current = () => {
       const latest = loadJson(PHONE_CARD_KEY, null);
-      return phoneHasFocus() && latest?.token === marker.token && latest.owner === marker.owner &&
-        marker.until > now() && !hasNewerLeader();
+      return phoneHasFocus() && !hasNewerLeader() && latest?.token === marker.token && latest.owner === marker.owner &&
+        latest.id === marker.id && latest.at === marker.at && latest.until === marker.until &&
+        validPhoneMarker(latest,transfer.email);
     };
-    if (!current() || marker.owner === TAB_ID || !validPhoneMarker(marker, getIPnordicVerification()?.email)) return;
-    if (phoneTransfer === marker.token) return;
-    phoneTransfer = marker.token;
+    if (marker.owner === TAB_ID || !current() || (retry && phoneTransfer !== retry)) return;
+    phoneTransfer = transfer;
     const checkId = diagnostics.nextCheck();
+    let mayRetry = !retry;
     try {
+      if (retry && (retry.account.generation !== incomingCallAccountGeneration ||
+          retry.account.email !== incomingCallUserEmail)) return;
       const email = await getIncomingCallUserEmail(true,checkId);
-      const account = getIncomingCallAccount();
-      const confirmed = () => current() && isIncomingCallAccountCurrent(account) && validPhoneMarker(marker,email);
+      transfer.account = getIncomingCallAccount();
+      const confirmed = () => phoneTransfer === transfer && current() && email === transfer.email &&
+        isIncomingCallAccountCurrent(transfer.account);
       if (!confirmed()) return;
       const [row] = await fetchIncomingCallQueueItems(email, {}, marker.id, checkId);
       if (!confirmed() || !row?.phone || row.id !== marker.id || !knownPhoneTime(row) ||
           row.createdAt < now() - TP_CALL_QUEUE.notificationMaxAgeMs) return;
+      // Only the two SharePoint GETs can be retried. Never repeat the lookup POST.
+      mayRetry = false;
       const matches = await fetchIncomingCallMatches(row.phone,checkId);
       if (!confirmed()) return;
       const card = showIncomingCallCard({phone:row.phone,matches});
-      bindPhoneCard(card, {...marker, owner:TAB_ID, initial:false});
+      const otherCount = showOtherCallCount(card,marker.otherCount);
+      bindPhoneCard(card, {token:marker.token,id:marker.id,at:marker.at,until:marker.until,
+        owner:TAB_ID,initial:false,otherCount});
+      phoneTransfer = null;
     } catch (error) {
       // No new event, claim, OS notification or verification on a focus change.
-      if (current()) diagnostics.record('phone','error',{checkId,outcome:diagnostics.errorKind(error)},true);
-    } finally { if (phoneTransfer === marker.token) phoneTransfer = null; }
+      if (phoneTransfer !== transfer || !current()) return;
+      // These explicit reads do not retain a server's Retry-After header.
+      transfer.waiting = mayRetry && temporaryReadError(error) && !error?.spDeferred && ![429,503].includes(error?.status);
+      diagnostics.record('phone','error',{checkId,outcome:diagnostics.errorKind(error)},true);
+    } finally {
+      if (phoneTransfer === transfer && !transfer.waiting) stopPhoneTransfer();
+    }
+  }
+
+  function expirePhoneTransfer(latest) {
+    const marker = phoneTransfer?.marker;
+    if (marker && (marker.until <= now() || marker.token !== latest?.token || marker.owner !== latest?.owner)) {
+      phoneTransfer = null;
+    }
   }
 
   function refreshPhoneFocus() {
-    if (!phoneFocusReady || !phoneHasFocus() || hasNewerLeader()) return;
+    if (!phoneFocusReady || !phoneHasFocus() || hasNewerLeader()) {
+      stopPhoneTransfer();
+      return;
+    }
     const active = loadJson(PHONE_FOCUS_KEY,null);
     if (active?.owner !== TAB_ID || now()-active.at >= 9000) saveJson(PHONE_FOCUS_KEY,{owner:TAB_ID,at:now()});
+    if (phoneTransfer) expirePhoneTransfer(loadJson(PHONE_CARD_KEY,null));
+    if (phoneTransfer?.waiting) {
+      phoneTransfer.waiting = false;
+      if (!diagnostics.spWait('account') && !diagnostics.spWait('queue')) {
+        return takePhoneCard(phoneTransfer.marker,phoneTransfer);
+      }
+      stopPhoneTransfer();
+    }
   }
 
   function initIncomingCallFocus() {
     if (phoneFocusReady) return;
     phoneFocusReady = true;
     const leave = () => {
+      stopPhoneTransfer();
       if (loadJson(PHONE_FOCUS_KEY,null)?.owner === TAB_ID) localStorage.removeItem(PHONE_FOCUS_KEY);
     };
     const sync = (allowTransfer = true) => {
       const marker = loadJson(PHONE_CARD_KEY,null);
+      expirePhoneTransfer(marker);
       const card = document.getElementById('tpIncomingCallCard');
       if (card?._tpCallToken && (marker?.owner !== TAB_ID || marker.token !== card._tpCallToken ||
           !validPhoneMarker(marker,incomingCallUserEmail))) removeIncomingCallCard();
@@ -5112,15 +5331,22 @@
 
   // A full first page is not proof that we have seen the newest call.
   // Read forward from its last id. Limit a single cycle even on a broken feed.
-  async function phoneBatch(email, current, checkId) {
-    const state = ensureIncomingCallQueueState(email);
+  async function phoneBatch(email, current, checkId, previous = []) {
+    // When a number lookup is still pending, only ask for newer ids. Reusing
+    // the original rows avoids counting or fetching unresolved ids twice.
+    const state = previous.length
+      ? {ready:true,lastId:Math.max(...previous.map(r=>r.id))}
+      : ensureIncomingCallQueueState(email);
+    const pages = 4 - Math.ceil(previous.length / TP_CALL_QUEUE.batchSize);
+    if (!pages) return [];
     // Re-read uncertain ids within the regular bounded poll. A newer card
     // remains the high-water mark, so re-reading it cannot replay it.
     let after = (state.timeChecks || []).reduce((last,c)=>Math.min(last,c.id-1),state.lastId);
     const rows = await fetchIncomingCallQueueItems(email,{...state,lastId:after},0,checkId);
+    if (previous.length && rows.some(r=>r.id<=after)) throw new Error('TP_CALL_NO_PROGRESS');
     if (!state.ready) return rows;
     let page = rows;
-    for (let i=0; current() && page.length===TP_CALL_QUEUE.batchSize && i<3; i++) {
+    for (let i=0; current() && page.length===TP_CALL_QUEUE.batchSize && i<pages-1; i++) {
       const highest = page.reduce((id,r)=>Math.max(id,r.id),after);
       if (highest <= after) throw new Error('TP_CALL_NO_PROGRESS');
       after = highest;
@@ -5131,15 +5357,40 @@
     return rows;
   }
 
+  // Classify once without awaiting a second lock between advancing the
+  // cursor and publishing the card. Only the cleanup may have to wait.
+  function earlierPhoneRows(rows) {
+    const outgoing = pruneRecentOutgoingCalls(loadJson(OUTGOING_CALL_RECENT_KEY,[]));
+    const earlier = [];
+    for (const row of rows) {
+      if (!knownPhoneTime(row) || row.createdAt < now() - TP_CALL_QUEUE.notificationMaxAgeMs) continue;
+      const index = row.queueTagged ? -1 : outgoing.findIndex(entry=>entry.phone===row.phone);
+      if (index < 0) earlier.push(row);
+      else earlier.push({...row,outgoingAt:outgoing.splice(index,1)[0].ts});
+    }
+    return earlier;
+  }
+
   // The primary card always belongs to the newest call. Independent earlier
   // events from the same poll retain their desktop alerts without replacing it.
-  async function earlierPhoneAlerts(rows, current, checkId) {
+  async function earlierPhoneAlerts(earlier, current, checkId) {
+    const outgoing = earlier.filter(row=>row.outgoingAt);
+    if (outgoing.length) await withCrossTabProcessLock('outgoing-call',()=>{
+      if (!current()) return;
+      const recent = pruneRecentOutgoingCalls(loadJson(OUTGOING_CALL_RECENT_KEY,[]));
+      const before = recent.length;
+      for (const row of outgoing) {
+        // A newer click on the same number is a different outgoing call.
+        const index = recent.findIndex(item=>item.phone===row.phone && item.ts===row.outgoingAt);
+        if (index >= 0) recent.splice(index,1);
+      }
+      if (recent.length < before) saveJson(OUTGOING_CALL_RECENT_KEY,recent);
+    });
+    const rows = earlier.filter(row=>!row.outgoingAt);
     if (!rows.length || !shouldShowIncomingCallOsNotification() || anotherPhoneWindowFocused() ||
         globalThis.Notification?.permission !== 'granted') return;
     await mapLimit(rows,2, async row => {
       if (!current() || !shouldShowIncomingCallOsNotification() || anotherPhoneWindowFocused()) return;
-      if (!row.queueTagged && await consumeRecentOutgoingCall(row.phone) !== false) return;
-      if (!current()) return;
       try {
         const matches = await fetchIncomingCallMatches(row.phone,checkId);
         if (!current() || !shouldShowIncomingCallOsNotification() || anotherPhoneWindowFocused()) return;
@@ -5154,32 +5405,59 @@
   // If a lookup spans another scheduled poll, one read may supersede that
   // lookup. Losing ownership invalidates the response, even on an A-B-A change.
   let outstandingPhoneLookup = null;
+  // A number lookup can finish while its follow-up GET is still running.
+  // Keep the read slot until that GET (including pagination) has settled.
+  let newerPhoneReadInFlight = false;
   async function checkNewerPhoneRows() {
     const job=outstandingPhoneLookup;
-    if (!job || job.checking || !job.current() || now()-job.start < TP_CALL_QUEUE.pollMs-100) return;
-    job.checking=true;
-    const started=now();
+    if (!job || newerPhoneReadInFlight || !job.current() || now()-job.start < TP_CALL_QUEUE.pollMs-100) return;
+    newerPhoneReadInFlight=true;
+    const started=now(), identity=incomingCallIdentityRequest;
     try {
-      const rows=await phoneBatch(job.email,job.current,job.checkId);
-      if (job === outstandingPhoneLookup && job.current() &&
-          rows.some(r=>r.phone && r.id>job.id && !job.excluded.has(r.id) && knownPhoneTime(r) &&
+      const rows=await phoneBatch(job.email,job.current,job.checkId,job.rows);
+      if (!job.current() || !rows.length) return;
+      const partial = rows.filter(r=>r.missingNumber || !knownPhoneTime(r));
+      if (job === outstandingPhoneLookup) {
+        job.rows = job.rows.concat(rows);
+        if (rows.some(r=>r.phone && r.id>job.id && !job.excluded.has(r.id) && knownPhoneTime(r) &&
             r.createdAt>=now()-TP_CALL_QUEUE.notificationMaxAgeMs)) {
-        job.interrupt(rows,started);
+          job.interrupt(job.rows,started);
+        } else {
+          for (const row of partial) job.remember(row);
+        }
+      } else if (partial.length) {
+        // The original lock has been released. Merge only new unresolved ids,
+        // never the old snapshot, cursor or retry state.
+        await withCrossTabProcessLock('incoming-call-queue',()=>{
+          const saved=loadJson(INCOMING_CALL_QUEUE_STATE_KEY,null);
+          if (!job.current() || saved?.email !== job.email) return;
+          const timeChecks=ensureIncomingCallQueueState(job.email).timeChecks || [];
+          for (const row of partial) {
+            if (row.id > saved.lastId && !timeChecks.some(c=>c.id===row.id) &&
+                timeChecks.length < 4*TP_CALL_QUEUE.batchSize) {
+              timeChecks.push({id:row.id,attempts:1,baseline:!saved.ready});
+            }
+          }
+          if (timeChecks.length) saveJson(INCOMING_CALL_QUEUE_STATE_KEY,{...saved,timeChecks});
+        });
       }
     } catch (error) {
-      if (job === outstandingPhoneLookup && job.current()) {
-        if (isIncomingCallLoginError(error)) {
-          clearIncomingCallAccess(++incomingCallIdentityRequest);
-          job.interrupt(null);
-        }
+      // A late login failure still matters after the lookup has finished,
+      // but cannot revoke a newer account confirmation.
+      if (!job.current() || incomingCallIdentityApplied > identity) return;
+      if (isIncomingCallLoginError(error)) {
+        clearIncomingCallAccess(++incomingCallIdentityRequest);
+        if (job === outstandingPhoneLookup) job.interrupt(null);
+        recordQueueFailure(job.email,'login');
+      } else {
         const delayed = temporaryReadError(error);
-        recordQueueFailure(job.email,isIncomingCallLoginError(error)?'login':'queue',delayed);
-        if (!isIncomingCallLoginError(error)) {
+        recordQueueFailure(job.email,'queue',delayed);
+        if (job === outstandingPhoneLookup) {
           job.queueFailure = {error:'queue',errorAt:now(),waiting:true,...(delayed ? {delayed:true} : {})};
-          paintIPnordicSetupStatus(delayed ? 'delayed' : 'error');
         }
+        paintIPnordicSetupStatus(delayed ? 'delayed' : 'error');
       }
-    } finally { job.checking=false; }
+    } finally { newerPhoneReadInFlight=false; }
   }
 
   // A retry is tied to one immutable queue id. While it waits, the query
@@ -5191,26 +5469,37 @@
     if (!current()) return 'stale';
     const state = ensureIncomingCallQueueState(email);
     const checks = new Map((state.timeChecks || []).map(c=>[c.id,c]));
+    const saved = loadJson(INCOMING_CALL_QUEUE_STATE_KEY,null);
+    const prior = saved?.retry;
+    const excluded = new Set(Array.isArray(saved?.ignored) ? saved.ignored.filter(id=>Number.isSafeInteger(id) && id>state.lastId) : []);
     const eligible = [], timeChecks = [];
     // The first page is descending and may contain only undated rows.
     // The next ascending read must never bring older, unseen calls to life.
-    const floor = !state.ready && rows.length === TP_CALL_QUEUE.batchSize
+    const floor = !state.ready && rows.length >= TP_CALL_QUEUE.batchSize
       ? Math.min(...rows.map(row => row.id)) - 1 : state.lastId;
-    let latestId = Math.max(state.lastId, floor), badTime = false;
+    let latestId = Math.max(state.lastId, floor), incomplete = '';
     // At most three scheduled rechecks. Persist only id, attempt and whether
     // the initial silent-start cutoff must still apply after correction.
-    const recheck = (id,previous) => {
-      badTime = true;
+    const recheck = (id,previous,reason='time') => {
+      incomplete ||= reason;
       const attempts = (previous?.attempts || 0) + 1;
       if (attempts <= 3) timeChecks.push({id,attempts,baseline:previous?.baseline ?? !state.ready});
-      else latestId = Math.max(latestId,id);
+      else {
+        // A failed lookup may hold the cursor back past the retry limit.
+        excluded.add(id);
+        latestId = Math.max(latestId,id);
+      }
     };
     for (const row of rows) {
       const previous = checks.get(row.id);
       if (row.id <= state.lastId && !previous) continue;
       checks.delete(row.id);
-      if (!knownPhoneTime(row)) {
-        recheck(row.id,previous);
+      if (excluded.has(row.id)) {
+        latestId = Math.max(latestId,row.id);
+        continue;
+      }
+      if (!knownPhoneTime(row) || row.missingNumber) {
+        recheck(row.id,previous,row.missingNumber?'missing':'time');
         continue;
       }
       if (!previous?.baseline || row.createdAt >= state.initializedAt-2000) eligible.push(row);
@@ -5218,9 +5507,6 @@
     }
     for (const c of checks.values()) recheck(c.id,c);
     const correctedEarlier = selectPendingIncomingCallRows(eligible.filter(r=>r.id<=state.lastId),{...state,lastId:0});
-    const saved = loadJson(INCOMING_CALL_QUEUE_STATE_KEY,null);
-    const prior = saved?.retry;
-    const excluded = new Set(Array.isArray(saved?.ignored) ? saved.ignored.filter(id=>Number.isSafeInteger(id) && id>state.lastId) : []);
     const seen = new Set();
     const pending = selectPendingIncomingCallRows(eligible,state).filter(r=>{
       if (excluded.has(r.id) || seen.has(r.id)) return false;
@@ -5228,21 +5514,21 @@
       return true;
     });
     const health = readPhoneHealth(email);
-    if (!badTime) {
+    if (!incomplete) {
       health.checkedAt = now();
       diagnostics.spConfirmed?.('queue',checkId);
     }
     delete health.delayed;
-    if (['queue','login','busy','time'].includes(health.error)) health.waiting = false;
+    if (['queue','login','busy','time','missing'].includes(health.error)) health.waiting = false;
     const save = (lastId, retry) => {
       if (!current()) return;
       const ignored = [...excluded].filter(id=>id>lastId);
       const ready = state.ready || lastId > state.lastId || (!retry && !ignored.length && !pending.length);
-      if (badTime && !health.waiting) phoneIssue(health,'time');
+      if (incomplete && !health.waiting) phoneIssue(health,incomplete);
       saveJson(INCOMING_CALL_QUEUE_STATE_KEY,{...state,email,ready,lastId,health,retry,
         timeChecks:timeChecks.length ? timeChecks : undefined,ignored:ignored.length?ignored:undefined});
     };
-    diagnostics.record('phone','snapshot',{checkId,outcome:badTime ? 'partial' : state.ready ? 'ok' : 'baseline',
+    diagnostics.record('phone','snapshot',{checkId,outcome:incomplete ? 'partial' : state.ready ? 'ok' : 'baseline',
       count:rows.length,pending:pending.length}, pending.length > 0);
     const missing = eligible.some(row=>!row.phone && row.id > state.lastId &&
       (state.ready || row.createdAt >= state.initializedAt - 2000) && row.createdAt >= now() - TP_CALL_QUEUE.notificationMaxAgeMs);
@@ -5259,7 +5545,8 @@
       const eventId = 'sharepoint:' + row.id;
       let cancel;
       const interrupted = new Promise(resolve=>{cancel=resolve});
-      const job = {id:row.id,email,checkId,start:started,current,excluded,checking:false,abandoned:false,
+      const job = {id:row.id,rows,email,checkId,start:started,current,excluded,abandoned:false,
+        remember(r) { recheck(r.id,undefined,r.missingNumber ? 'missing' : 'time'); },
         interrupt(rows,readAt) { this.readAt=readAt; this.abandoned=true; this.following=rows; cancel(null); }};
       const valid = () => current() && !job.abandoned;
       outstandingPhoneLookup = job;
@@ -5296,14 +5583,15 @@
       // nothing about a later failed attempt to check for a newer call.
       if (job.queueFailure) Object.assign(health,job.queueFailure);
       save(latestId);
-      const verification = markIPnordicVerified(email,eventId);
-      publishPhoneCard(result,row,verification);
-      const earlier = pending.filter(item=>item.id<row.id && item.id !== prior?.id);
-      return { earlier:earlier.concat(correctedEarlier) };
+      const verification = markIPnordicVerified(email,eventId,row.createdAt);
+      const others = pending.filter(item=>item.id<row.id && item.id !== prior?.id);
+      const earlier = earlierPhoneRows(others.concat(correctedEarlier));
+      publishPhoneCard(result,row,verification,earlier.filter(item=>!item.outgoingAt).length);
+      return {earlier};
     }
     if (prior?.id > latestId && !pending.length) save(state.lastId,prior);
     else save(latestId);
-    return correctedEarlier.length ? {earlier:correctedEarlier} : 'empty';
+    return correctedEarlier.length ? {earlier:earlierPhoneRows(correctedEarlier)} : 'empty';
   }
 
   // Only consecutive full queue and account timeouts in one clock session qualify.
@@ -5311,10 +5599,10 @@
   let priorPhoneQueueTimeout = null;
   async function pollIncomingCalls(recover) {
     const generation = getLeadershipGeneration();
-    if (generation && incomingCallPollInFlight && outstandingPhoneLookup) return checkNewerPhoneRows();
-    if (!generation || incomingCallPollInFlight) {
-      diagnostics.spSkip?.('queue',incomingCallPollInFlight ? 'inflight' : 'follower');
-      diagnostics.record('phone','skip',{outcome:incomingCallPollInFlight ? 'inflight' : 'follower'});
+    if (generation && incomingCallPollInFlight && outstandingPhoneLookup && !newerPhoneReadInFlight) return checkNewerPhoneRows();
+    if (!generation || incomingCallPollInFlight || newerPhoneReadInFlight) {
+      diagnostics.spSkip?.('queue',generation ? 'inflight' : 'follower');
+      diagnostics.record('phone','skip',{outcome:generation ? 'inflight' : 'follower'});
       return;
     }
     const previous = priorPhoneQueueTimeout;
@@ -5482,14 +5770,34 @@
   // failure in userscript storage so a different tab also pauses the queue.
   function mailBackupMarker() {
     const marker = GM_getValue(MAIL_PREFERENCE_PENDING, '');
-    return typeof marker === 'string' && /:(on|off)$/.test(marker) ? marker : '';
+    if (marker === '' || marker === undefined) return '';
+    return typeof marker === 'string' && /:(on|off)$/.test(marker) ? marker : 'invalid';
+  }
+  // null pauses both the reader and the outbox until the choice is confirmed.
+  // A single, valid copy is supported for older browser profiles.
+  function readMailChoice(expectedEpoch) {
+    try {
+      if (mailWriteFailed || localStorage.getItem(MAIL_PREFERENCE_PENDING) !== null || mailBackupMarker()) return null;
+      const local = localStorage.getItem(TP_MAIL_PUSH.key);
+      const mirror = GM_getValue(TP_MAIL_PUSH.key, undefined);
+      if (mirror !== undefined && typeof mirror !== 'boolean') return null;
+      if (local !== null && local !== 'true' && local !== 'false') return null;
+      const enabled = local === null ? mirror === true : local === 'true';
+      if (mirror !== undefined && mirror !== enabled) return null;
+      const raw = localStorage.getItem(MAIL_STATUS_KEY);
+      const state = raw === null ? {writtenAt:0} : JSON.parse(raw);
+      const epoch = state?.writtenAt;
+      if (!Number.isSafeInteger(epoch) || epoch < 0 || epoch > now() ||
+          (expectedEpoch !== undefined && epoch !== expectedEpoch)) return null;
+      if (state.statusText === (enabled ? 'fra' : 'til') || (!enabled && state.confirmed === true)) return null;
+      if (Object.hasOwn(state,'choiceId') && (typeof state.choiceId !== 'string' ||
+          !state.choiceId.endsWith(enabled ? ':on' : ':off'))) return null;
+      return enabled;
+    }
+    catch (_) { return null; }
   }
   function mailPreferenceBlocked() {
-    try {
-      return mailWriteFailed || localStorage.getItem(MAIL_PREFERENCE_PENDING) !== null ||
-        !!mailBackupMarker();
-    }
-    catch (_) { return true; }
+    return readMailChoice() === null;
   }
 
   function storeMailChoice(enabled) {
@@ -5501,12 +5809,7 @@
   }
 
   function getLocalMailPushEnabled() {
-    if (mailPreferenceBlocked()) return false;
-    try {
-      const value = localStorage.getItem(TP_MAIL_PUSH.key);
-      if (value === 'true' || value === 'false') return value === 'true';
-      return GM_getValue(TP_MAIL_PUSH.key, false) === true;
-    } catch (_) { return false; }
+    return readMailChoice() === true;
   }
 
   function paintMailPushUI(enabled, statusText, color, showLogin = false) {
@@ -5515,7 +5818,7 @@
     const blocked = mailPreferenceBlocked();
     if (blocked) {
       // The next deliberate click retries exactly the failed choice.
-      let choice = mailRetryChoice;
+      let choice = mailWriteFailed && mailRetryChoice;
       try {
         const pending = localStorage.getItem(MAIL_PREFERENCE_PENDING) || mailBackupMarker();
         if (pending) choice = pending.endsWith(':on');
@@ -5546,14 +5849,14 @@
 
   function paintSharedMailStatus() {
     const enabled = getLocalMailPushEnabled();
-    const state = loadJson(MAIL_STATUS_KEY, {});
+    const state = loadJson(MAIL_STATUS_KEY, {}) || {};
     const stale = enabled && (!state.checkedAt || state.checkedAt > now() || now() - state.checkedAt > TP_MAIL_PUSH.pollMs * 3);
     paintMailPushUI(enabled, !enabled ? 'fra' : stale ? 'afventer synk…' : state.statusText,
       stale ? '#888' : state.color, enabled && !stale && state.issue === 'login');
   }
 
   function publishMailStatus(enabled, error = null, written = false) {
-    const previous = loadJson(MAIL_STATUS_KEY, {});
+    const previous = loadJson(MAIL_STATUS_KEY, {}) || {};
     const issue = !error ? '' : isIncomingCallLoginError(error) ? 'login' : temporaryReadError(error) ? 'delayed' : 'failed';
     const state = {
       issue, confirmed:enabled && !written && !issue,
@@ -5587,12 +5890,16 @@
     return digest;
   }
 
+  function validMailId(id) {
+    return typeof id === 'string' && id.length <= 2048 && !!id.trim();
+  }
+
   function parseMailFeed(data) {
     const events = JSON.parse(data);
     if (!Array.isArray(events) || events.length > 50) throw new Error('Ukendt mailoversigt');
     const unique = new Map();
     for (const event of events) {
-      if (!event || typeof event.id !== 'string' || !event.id || event.id.length > 2048
+      if (!event || !validMailId(event.id)
           || typeof event.from !== 'string' || event.from.length > 256
           || typeof event.subject !== 'string' || event.subject.length > 200
           || typeof event.receivedAt !== 'string' || !Number.isFinite(Date.parse(event.receivedAt))
@@ -5608,23 +5915,30 @@
     return [...unique.values()];
   }
 
+  // The settings filter must identify at most one row. A complete empty
+  // result is distinct from an unverified response when clearing an old key.
+  function readSettingsRows(response, url, title) {
+    const json = requireCompleteSharePointRead(response, url);
+    const rows = json.value ?? json.d?.results;
+    if (!Array.isArray(rows) || rows.length > 1 || rows.some(row => row?.Title !== title) ||
+        [json,json.d].some(page => page && (
+          ['@odata.nextLink','odata.nextLink','__next'].some(key => Object.hasOwn(page,key)) ||
+          ['@odata.count','odata.count','__count'].some(key => Object.hasOwn(page,key) &&
+            ![rows.length,String(rows.length)].includes(page[key]))))) {
+      throw new Error('TP_SETTINGS_INCOMPLETE');
+    }
+    return rows;
+  }
+
   async function getMailPushSetting(checkId = diagnostics.nextCheck(), manual = false) {
     const filter = encodeURIComponent("Title eq '" + odataQuote(TP_MAIL_PUSH.itemTitle) + "'");
+    const url = spListBaseUrl() + '/items?$select=Id,Title,Enabled,SetupData&$filter=' + filter + '&$top=2';
     const response = await gmRequest({
-      spAuto:true, spManual:manual, trace:{step:'mail',checkId},
-      url: spListBaseUrl() + '/items?$select=Id,Enabled,SetupData&$filter=' + filter + '&$top=2',
+      url, spAuto:true, spManual:manual, trace:{step:'mail',checkId},
       headers: { 'Accept': 'application/json;odata=nometadata' }
     });
-    const json = readPhoneSharePointJson(response);
-    // Both supported OData envelopes must describe exactly one complete row.
-    // Never use a partial page to advance the personal mail cursor.
-    const rows = json?.value ?? json?.d?.results;
-    const incomplete = [json, json?.d].some(page => page && (
-      ['@odata.nextLink','odata.nextLink','__next','error','odata.error','@odata.error'].some(key => Object.hasOwn(page,key)) ||
-      ['@odata.count','odata.count','__count'].some(key => Object.hasOwn(page,key) && ![1,'1'].includes(page[key]))
-    ));
-    if (response.status !== 200 || /^content-range:/im.test(response.responseHeaders || '') || incomplete || (Object.hasOwn(json,'value') && Object.hasOwn(json,'d'))
-        || !Array.isArray(rows) || rows.length !== 1 || rows[0]?.Enabled !== true || typeof rows[0].SetupData !== 'string') {
+    const rows = readSettingsRows(response,url,TP_MAIL_PUSH.itemTitle);
+    if (rows.length !== 1 || rows[0].Enabled !== true || typeof rows[0].SetupData !== 'string') {
       throw new Error('Individuel mailoversigt er ikke klar');
     }
     return { events: parseMailFeed(rows[0].SetupData) };
@@ -5671,25 +5985,35 @@
     }
   }
 
-  function processMailFeed(events, recipient, epoch) {
-    const previous = loadJson(MAIL_FEED_STATE_KEY, {});
+  function currentMailFeed(recipient, epoch) {
+    return !!recipient && recipient === pushRecipientId() && readMailChoice(epoch) === true;
+  }
+
+  function processMailFeed(events, recipient, epoch, current = () => currentMailFeed(recipient,epoch)) {
+    const previous = loadJson(MAIL_FEED_STATE_KEY, {}) || {};
+    const ids = previous.ids;
     const baseline = previous.recipient !== recipient || previous.epoch !== epoch
-      || !previous.checkedAt || previous.checkedAt > now() || now() - previous.checkedAt > MAIL_MAX_AGE_MS;
-    const seen = new Set(Array.isArray(previous.ids) ? previous.ids : []);
+      || !Number.isSafeInteger(previous.checkedAt) || previous.checkedAt <= 0 ||
+      previous.checkedAt > now() || now() - previous.checkedAt > MAIL_MAX_AGE_MS ||
+      !Array.isArray(ids) || ids.length > 256 || !ids.every(validMailId) || new Set(ids).size !== ids.length;
+    const seen = new Set(baseline ? [] : ids);
     for (const event of events) {
       const age = now() - Date.parse(event.receivedAt);
       if (!baseline && !seen.has(event.id) && age >= -60000 && age <= MAIL_MAX_AGE_MS) {
+        if (!current()) return false;
         enqueueNotification('mail', TP_MAIL_PUSH.key, {
           title: 'Ny mail til mail@ajourcare.dk',
           body: 'Fra: ' + event.from + '\nEmne: ' + event.subject
-        }, [recipient + ':' + event.id]);
+        }, [recipient + ':' + event.id], [], recipient, epoch);
       }
       seen.add(event.id);
     }
     // Keep only identifiers, not sender names, subjects or message bodies.
+    if (!current()) return false;
     localStorage.setItem(MAIL_FEED_STATE_KEY, JSON.stringify({
       recipient, epoch, checkedAt: now(), ids: [...seen].slice(-256)
     }));
+    return true;
   }
 
   // A new recipient needs an immediate silent baseline. A warm feed can give
@@ -5804,14 +6128,13 @@
     tpMailRefreshInFlight = true;
     try {
       await withCrossTabProcessLock('mail-state', async () => {
-        const current = () => isCurrentLeadership(leadership) && getLocalMailPushEnabled()
-          && generation === tpMailRefreshGeneration && recipient === pushRecipientId()
-          && epoch === (loadJson(MAIL_STATUS_KEY, {}).writtenAt || 0);
+        const current = () => isCurrentLeadership(leadership) && generation === tpMailRefreshGeneration
+          && currentMailFeed(recipient,epoch);
         if (!current()) return;
         try {
           const setting = await getMailPushSetting(checkId,manual);
           if (!current()) return;
-          processMailFeed(setting.events, recipient, epoch);
+          if (!processMailFeed(setting.events, recipient, epoch, current) || !current()) return;
           publishMailStatus(true);
           diagnostics.spConfirmed?.('mail',checkId);
           diagnostics.record('mail','snapshot',{checkId,outcome:'ok'});
@@ -6134,11 +6457,12 @@
     const finishTest = verification => {
       if (backdrop.hidden || !verification || !backdrop._tpTestTimer || remainingTestMs() <= 0
         || !Number.isSafeInteger(verification.verifiedAt) || verification.verifiedAt > now()
-        || (verification.verifiedAt === backdrop._tpPreviousTest?.verifiedAt
-          && verification.eventId === backdrop._tpPreviousTest.eventId)
+        || !Number.isSafeInteger(verification.createdAt) || verification.createdAt <= backdrop._tpTestStartedAt
+        || verification.createdAt > verification.verifiedAt
+        || typeof verification.eventId !== 'string' || !/^sharepoint:[1-9]\d*$/.test(verification.eventId)
+        || verification.eventId === backdrop._tpPreviousTest?.eventId
         || !isIncomingCallAccountCurrent(backdrop._tpTestAccount)
-        || normalizeText(verification.email).toLocaleLowerCase('da') !== backdrop._tpTestAccount.email
-        || verification.verifiedAt < backdrop._tpTestStartedAt) return false;
+        || normalizeText(verification.email).toLocaleLowerCase('da') !== backdrop._tpTestAccount.email) return false;
       diagnostics.record('phone','test',{outcome:'ok',durationMs:now()-backdrop._tpTestStartedAt},true);
       clearInterval(backdrop._tpTestTimer);
       backdrop._tpTestTimer = null;
@@ -6759,7 +7083,7 @@
     }
 
     function accessError(error) {
-      return error?.status === 401 || error?.status === 403 ? failure('HANDOVER_ACCESS') : error;
+      return error?.status === 401 || error?.status === 403 || error?.message === 'SP_LOGIN_REQUIRED' ? failure('HANDOVER_ACCESS') : error;
     }
 
     async function read(url,badge=false,step='handover') {
@@ -8446,7 +8770,8 @@
     path.setAttribute('d','M10 3a2 2 0 1 1 4 0v.4a7 7 0 0 1 5 6.7V14l2 3v1H3v-1l2-3v-3.9a7 7 0 0 1 5-6.7zM9 20h6a3 3 0 0 1-6 0');
     icon.append(path);bell.append(icon);
     button.append(badge,bell);
-    let busy=false,version=0,backoff=0,retryAt=0,verified=null;
+    let busy=null,version=0,backoff=0,retryAt=0,verified=null;
+    let lastBadgeIdentity=null;
     let active=null,staleDisplay=false,nextDue=Infinity;
 
     // One daily snapshot in the userscript's private storage. Only an opaque
@@ -8524,22 +8849,55 @@
       }
     }
 
-    async function poll(checkUser=identity) {
+    // Only the routine check of an already verified, recent indicator can
+    // yield. Keep its original minute as the basis for the next check.
+    async function yieldToSlowRead(start,current,stamp) {
+      for (let step=0;step<3;step++) {
+        const remaining=750-(Date.now()-start);
+        if (remaining<=0) break;
+        await new Promise(resolve=>setTimeout(resolve,Math.min(250,remaining)));
+        const elapsed=Date.now()-start;
+        if (!current() || elapsed<0 || elapsed>=10000 || stamp!==read()?.stamp) {
+          diagnostics.badgeDelay?.('cancelled',Math.max(0,elapsed));
+          return false;
+        }
+        if (!diagnostics.slowAutomaticRead()) {
+          diagnostics.badgeDelay?.('released',elapsed);
+          return true;
+        }
+      }
+      diagnostics.badgeDelay?.('limit',Date.now()-start);
+      return true;
+    }
+
+    async function poll(checkUser=identity,routine=false) {
       if (busy || document.hidden || !button.isConnected || button.getAttribute('aria-expanded')==='true') return;
       const start=Date.now(),date=today(),leader=getLeadershipGeneration();
       if (!leader || start<retryAt) return;
-      const ticket=version;
-      const current=()=>ticket===version && date===today() && isCurrentLeadership(leader)
-        && !document.hidden && button.getAttribute('aria-expanded')==='false';
-      busy=true;
+      const ticket=version, request={waiting:false};
+      const current=()=>busy===request && ticket===version && date===today() && isCurrentLeadership(leader)
+        && button.isConnected && !document.hidden && button.getAttribute('aria-expanded')==='false';
+      busy=request;
       let previous;
       try {
         previous=read();
         if (!previous) paint(null);
         if (previous && start>=previous.at && start-previous.at<interval) return;
+        // A fresh cache written by another tab cannot refresh this tab's
+        // identity or vouch for a new leader after a handover.
+        if (routine && previous && !previous.blocked && verified===previous.userId && !backoff && !staleDisplay &&
+            lastBadgeIdentity?.leader===leader && lastBadgeIdentity.userId===verified &&
+            start>=lastBadgeIdentity.at && start-lastBadgeIdentity.at<90000 &&
+            start-previous.at>=interval && start-previous.at<90000 &&
+            typeof diagnostics!=='undefined' && diagnostics.slowAutomaticRead?.()) {
+          request.waiting=true;
+          if (!await yieldToSlowRead(start,current,previous.stamp) || !current()) return;
+          request.waiting=false;
+        }
         const {id:userId}=await checkUser();
         if (!current() || previous?.stamp!==read()?.stamp) return;
         verified=userId;
+        lastBadgeIdentity={userId,leader,at:Date.now()};
         const prior=previous?.userId===userId?previous:null;
         if (!prior) paint(null);
         const snapshot=await store.getNoteActivity(date,userId,prior?.reminders?prior.token:null,true);
@@ -8560,7 +8918,7 @@
           try { const row=read();paint(row?.userId===verified&&!row.blocked?row:null,true); }
           catch { paint(null,true); }
         }
-      } finally {busy=false;}
+      } finally {if (busy===request) busy=null;}
     }
 
     // Keep only sorted deadlines in the private cache, never a task, author or note body.
@@ -8621,10 +8979,16 @@
         try { if (read()?.stamp!==event.newValue) setTimeout(sync,250); } catch {}
       }
     });
+    // A real open or resume takes priority, even if the user closes the
+    // panel or hides the page again before the next 250 ms check.
+    function cancelDelay() { if (busy?.waiting) busy=null; }
+    button.addEventListener('click',cancelDelay,true);
     document.addEventListener('visibilitychange',()=>{
+      cancelDelay();
       // Followers never poll. Recheck the account before restoring cached signals on return.
       ++version;
       verified=null;
+      lastBadgeIdentity=null;
       paint(null);
       if (document.hidden) return;
       let request;
@@ -8635,7 +8999,7 @@
     function tick() {
       if (active && active.date!==today()) paint(null);
       if (active && Date.now()>=nextDue) paint(active,staleDisplay);
-      poll();
+      poll(identity,true);
     }
     setTimeout(()=>{tick();setInterval(tick,10000);},2000);
     return {displayed,newIds,capture};
@@ -11961,11 +12325,7 @@ async function weeklyReportDependencies({site,request,digest,checkAccess,readRan
       try {
         const response = await gmRequest({url,trace:{step:'drift',checkId:diagnostics.nextCheck()},headers:{Accept:'application/json;odata=nometadata','Cache-Control':'no-cache'}});
         if (!current()) return;
-        if (response.status !== 200 || !response.finalUrl || new URL(response.finalUrl).href !== new URL(url).href) throw new Error('Unconfirmed');
-        const result = JSON.parse(response.responseText);
-        const email = result?.Email ?? result?.d?.Email;
-        if (typeof email !== 'string' || email.length>254 || !/^[^\s@<>\u0000-\u001f]+@[^\s@<>\u0000-\u001f]+\.[^\s@<>\u0000-\u001f]+$/u.test(email)
-          || (result?.d?.Email && result.d.Email !== email)) throw new Error('Unconfirmed');
+        const email = sharePointAccountEmail(response,url);
         value.textContent = email;
         when.textContent = 'Bekræftet kl. ' + new Date().toLocaleTimeString('da-DK');
         confirmedEmail = email.toLowerCase();
@@ -11976,7 +12336,7 @@ async function weeklyReportDependencies({site,request,digest,checkAccess,readRan
         refreshTimer = setInterval(refresh,TP_CALL_QUEUE.pollMs);
         refresh();
       } catch (error) {
-        if (current()) value.textContent = [401,403].includes(error?.status) ? 'Log ind på SharePoint' : 'Kunne ikke bekræfte kontoen';
+        if (current()) value.textContent = isIncomingCallLoginError(error) ? 'Log ind på SharePoint' : 'Kunne ikke bekræfte kontoen';
       } finally { if (current()) button.disabled = false; }
     }
     button.addEventListener('click',check);
@@ -12001,7 +12361,7 @@ async function weeklyReportDependencies({site,request,digest,checkAccess,readRan
     }
     const recent = phoneStatusFresh(health.checkedAt,current);
     flag.textContent = health.waiting ? (health.delayed ? 'Forsinket · prøver igen' : 'Kræver kontrol')
-      : recent ? 'Forbindelse OK' : 'Afventer kontrol';
+      : recent ? 'Kø læst' : 'Afventer kontrol';
     if (recent && !health.waiting) {
       flag.dataset.current = 'true';
       flag.title = 'SharePoint svarer. Seneste modtagne opkald vises under Indgående opkald.';
@@ -12037,16 +12397,22 @@ async function weeklyReportDependencies({site,request,digest,checkAccess,readRan
 
   function paintDriftMail(line) {
     const mail = loadJson(MAIL_STATUS_KEY,{}) || {}, enabled = getLocalMailPushEnabled();
-    const recent = mail.checkedAt>0 && mail.checkedAt<=now() && now()-mail.checkedAt<=TP_MAIL_PUSH.pollMs*3;
+    clearTimeout(line._tpMailExpiry);
+    const age = now()-mail.checkedAt;
+    const recent = Number.isSafeInteger(mail.checkedAt) && mail.checkedAt>0 &&
+      age>=0 && age<=TP_MAIL_PUSH.pollMs*3;
     const flag = line.querySelector('span'), detail = line.querySelector('small');
     const status = mailPreferenceBlocked() ? 'Valg ikke gemt' : !enabled ? 'Fra' : !recent ? 'Afventer' : mail.issue === 'login' ? 'Log ind på SharePoint'
       : mail.issue === 'delayed' ? 'Forsinket · prøver igen'
       : mail.issue || mail.showLogin || mail.statusText === 'fejl' ? 'Kontrol fejlede'
-      : mail.statusText === 'til' && mail.confirmed !== false ? 'Til' : 'Afventer';
+      : mail.statusText === 'til' && mail.confirmed === true ? 'Opdateret' : 'Afventer';
     flag.textContent = status;
-    flag.dataset.current = String(status === 'Til');
+    flag.dataset.current = String(status === 'Opdateret');
+    if (recent && enabled) line._tpMailExpiry = setTimeout(()=>{
+      if (line.isConnected) paintDriftMail(line);
+    },TP_MAIL_PUSH.pollMs*3-age+1);
     detail.textContent = recent && enabled && status !== 'Afventer'
-      ? 'Status kl. '+new Date(mail.checkedAt).toLocaleTimeString('da-DK') : 'Dit personlige valg';
+      ? (status === 'Opdateret' ? 'Mailoversigt tjekket kl. ' : 'Status kl. ')+new Date(mail.checkedAt).toLocaleTimeString('da-DK') : 'Dit personlige valg';
   }
 
   function driftHistory(row, job) {
@@ -12164,8 +12530,9 @@ async function weeklyReportDependencies({site,request,digest,checkAccess,readRan
       !available?'Køen kunne ikke læses':expired ? expired + ' udløbet' + (count>expired ? ' · ' + (count-expired) + ' øvrige' : '') : count ? count+' i kø eller til kontrol':'Ingen kendte afsendelser afventer',available&&!count);
     const mail = add('Mailnotifikationer','Afventer','Dit personlige valg');
     mail.id = 'tpDriftMail';
+    dialog.addEventListener('close',()=>clearTimeout(mail._tpMailExpiry),{once:true});
     paintDriftMail(mail);
-    const phone = add('Telefon','Afventer konto','IPnordic');
+    const phone = add('Telefon','Afventer konto','Opkaldskø i SharePoint');
     const envelope=document.getElementById('tpHandoverBtn')?.title;
     add('Overlevering',/Kunne ikke opdatere/.test(envelope||'')?'Afventer':'Konvolut',envelope||'Ingen bekræftet status');
     add('Ugerapport',weeklyStatusLabels[weeklyStatus] || 'Ukendt','Seneste status i denne fane',['current','published'].includes(weeklyStatus),week);
