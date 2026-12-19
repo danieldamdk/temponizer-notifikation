@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Temponizer -> Pushover + Toast + Mail + SMS + Quick "Intet Svar" (AjourCare)
 // @namespace    ajourcare.dk
-// @version      8.0.17
+// @version      8.0.18
 // @description  Notifikation ved nye indgaaende vikarbeskeder, interesse og IPnordic-opkald, Pushover/Toast, Mail-status, SMS, hurtig telefonregistrering, vikaroverblik og autorisationskontrol.
 // @match        https://ajourcare.temponizer.dk/*
 // @grant        GM_xmlhttpRequest
@@ -24,7 +24,7 @@
 
 (() => {
   'use strict';
-  const TP_VERSION = '8.0.17';
+  const TP_VERSION = '8.0.18';
   const IS_TEST = globalThis.__TP_TEST_MODE__ === true;
 
   const PUSHOVER_CONFIG_KEY = 'tpPushoverAppConfigV1';
@@ -14444,6 +14444,23 @@ async function weeklyReportDependencies({site,request,digest,checkAccess,readRan
     };
     openSubtab();
   }
+  function profileHeadingMatches(anchor, fullName) {
+    if (!fullName) return false;
+    const parts = [...anchor.childNodes].filter(n => !n.matches?.('small,button,svg,[aria-hidden="true"]') &&
+      (n.matches?.('a') || normalizeText(n.textContent)));
+    // The profile can end with a phone link, a profession and an empty status span.
+    // Never strip a possible surname merely because it is wrapped in a span.
+    const phone = parts.at(-2), badge = parts.at(-1);
+    if (badge?.matches?.('span') && !badge.childElementCount && phone?.matches?.('a') && !normalizeText(phone.textContent)) {
+      const icon = phone.querySelector(':scope > img:only-child');
+      const file = icon?.getAttribute('src')?.split(/[?#]/,1)[0].split('/').pop();
+      const profession = /^(?:SSA|SSH|SPL|Sygeplejerske|Sundhedshjælper|Social- og sundheds(?:assistent|hjælper))$/i;
+      const roles = normalizeText(badge.textContent).split(/\s*[/,;|+]\s*/);
+      if (file === 'phone.png' && roles.every(role => profession.test(role))) parts.pop();
+    }
+    return normalizeAuthorizationName(parts.map(n => n.textContent).join(' ')) === fullName;
+  }
+
   function profileCompletionTarget() {
     const url = new URL(location.href);
     const workerId = url.searchParams.get('vikar_id');
@@ -14460,11 +14477,7 @@ async function weeklyReportDependencies({site,request,digest,checkAccess,readRan
     if (!name.value?.trim() || !number.value?.trim() || !anchor.getClientRects().length ||
         anchor.closest('[hidden],[aria-hidden="true"]') || getComputedStyle(anchor).visibility !== 'visible') return null;
     const label = normalizeAuthorizationName(Array.from(anchor.childNodes,n=>n.textContent).join(' '));
-    const fullName = normalizeAuthorizationName(name.value);
-    // A separate profession badge must not hide a different or longer name.
-    const nameParts = [...anchor.childNodes].filter(n=>!n.matches?.('small,button,svg,[aria-hidden="true"]'));
-    const titleName = normalizeAuthorizationName(nameParts.map(n=>n.textContent).join(' '));
-    if (!fullName || titleName !== fullName) return null;
+    if (!profileHeadingMatches(anchor, normalizeAuthorizationName(name.value))) return null;
     // The personnel number is not vikar_id. Use it only to detect changes.
     if (!workerProfileIdsMatch(main, workerId)) return null;
     return {workerId, main, anchor, label, name, number};
