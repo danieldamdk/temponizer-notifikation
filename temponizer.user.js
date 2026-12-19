@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Temponizer -> Pushover + Toast + Mail + SMS + Quick "Intet Svar" (AjourCare)
 // @namespace    ajourcare.dk
-// @version      8.0.18
+// @version      8.0.19
 // @description  Notifikation ved nye indgaaende vikarbeskeder, interesse og IPnordic-opkald, Pushover/Toast, Mail-status, SMS, hurtig telefonregistrering, vikaroverblik og autorisationskontrol.
 // @match        https://ajourcare.temponizer.dk/*
 // @grant        GM_xmlhttpRequest
@@ -24,7 +24,7 @@
 
 (() => {
   'use strict';
-  const TP_VERSION = '8.0.18';
+  const TP_VERSION = '8.0.19';
   const IS_TEST = globalThis.__TP_TEST_MODE__ === true;
 
   const PUSHOVER_CONFIG_KEY = 'tpPushoverAppConfigV1';
@@ -14448,8 +14448,9 @@ async function weeklyReportDependencies({site,request,digest,checkAccess,readRan
     if (!fullName) return false;
     const parts = [...anchor.childNodes].filter(n => !n.matches?.('small,button,svg,[aria-hidden="true"]') &&
       (n.matches?.('a') || normalizeText(n.textContent)));
-    // The profile can end with a phone link, a profession and an empty status span.
-    // Never strip a possible surname merely because it is wrapped in a span.
+    // The trailing gift stays in textContent even when hidden. Keep any name text.
+    const status = parts.at(-1);
+    if (status?.matches?.('span') && /^🎁\uFE0F?$/.test(normalizeText(status.textContent))) parts.pop();
     const phone = parts.at(-2), badge = parts.at(-1);
     if (badge?.matches?.('span') && !badge.childElementCount && phone?.matches?.('a') && !normalizeText(phone.textContent)) {
       const icon = phone.querySelector(':scope > img:only-child');
